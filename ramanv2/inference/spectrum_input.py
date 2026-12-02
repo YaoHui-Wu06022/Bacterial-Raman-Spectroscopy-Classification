@@ -11,7 +11,6 @@ import torch
 
 from ramanv2.data.arc_data import list_arc_data_paths, read_arc_data
 from ramanv2.common.paths import build_natural_key
-from ramanv2.core.input_spec import InputSpec
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.spectra.bad_bands import build_valid_mask
 
@@ -70,12 +69,8 @@ def list_spectrum_paths(input_dir: Path | str) -> list[Path]:
     return list_arc_data_paths(input_dir, key=lambda path: build_natural_key(path.name))
 
 
-def build_inference_preprocessor(
-    input_spec: InputSpec,
-    device: torch.device | str,
-) -> InputPreprocessor:
-    """构建独立推理复用的确定性输入预处理器。"""
-    return InputPreprocessor(input_spec, device)
+# 旧入口保留为同一个预处理器，内部调用直接使用 InputPreprocessor。
+build_inference_preprocessor = InputPreprocessor
 
 
 def preprocess_spectrum_path(

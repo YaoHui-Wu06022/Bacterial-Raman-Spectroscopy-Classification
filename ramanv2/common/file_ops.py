@@ -288,7 +288,16 @@ def write_json(path: Path | str, payload: Any) -> Path:
     return write_text_atomic(path, text)
 
 
+def append_json_line(path: Path | str, payload: Any) -> None:
+    """以 UTF-8 向日志追加一条完整的 JSON 记录。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
 __all__ = [
+    "append_json_line",
     "create_temporary_path",
     "file_sha256",
     "publish_directory",

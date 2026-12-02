@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.data.arc_data import read_arc_data
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import create_temporary_path, publish_directory, write_json
@@ -26,7 +27,6 @@ from ramanv2.data.folder_cosmic import (
 )
 from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.inference.spectrum_input import (
-    build_inference_preprocessor,
     list_spectrum_paths,
 )
 from ramanv2.inference.votes import aggregate_top1_votes
@@ -124,7 +124,7 @@ def run_unlabeled_inference(
         DataBuildConfig(),
         reference_axis,
     )
-    preprocessor = build_inference_preprocessor(predictor.input_spec, predictor.device)
+    preprocessor = InputPreprocessor(predictor.input_spec, predictor.device)
 
     result_dir = result_root / source.name
     temporary = result_root / f".{source.name}_building_{uuid4().hex}"

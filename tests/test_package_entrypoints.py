@@ -212,6 +212,51 @@ def test_preflight_scans_on_request_and_reconfirms_changed_plan(tmp_path, monkey
     assert submitted == [current_plan]
 
 
+def test_acquisition_builds_train_and_test_on_demand(tmp_path, monkeypatch):
+    from ramanv2.data.builders import train_test
+    from ramanv2.data.datasets import DatasetRegistry, DatasetSpec
+    from ramanv2.data.hierarchy_spec import HierarchySpec
+
+    spec = DatasetSpec(
+        "PB", "Fixture", tmp_path, tmp_path / "fixture", ((900.0, 940.0),), HierarchySpec.flat(),
+        label_source={"kind": "folder_prefix", "levels": {"prefix": "prefix"}, "prefix_level": "prefix"},
+    )
+    context = page_context.build_page_context(spec.dataset_id, DatasetRegistry((spec,), spec.dataset_id), tmp_path)
+    profile = context.profile()
+    train_dir = context.profile_dir(profile) / profile.root_train_clean
+    test_dir = context.profile_dir(profile) / profile.root_test
+    axis = np.linspace(200, 2000, 240)
+    values = 200 + axis / 10 + 30 * np.exp(-((axis - 1000) / 20) ** 2)
+    for index in range(8):
+        write_arc_data(context.init_root / "A" / "A20240101_01" / f"cell{index}.arc_data", axis, values)
+    write_arc_data(context.init_test_root / "B20240102_01" / "cell1.arc_data", axis, values)
+    monkeypatch.setattr(train_test, "_resolve_build_worker_count", lambda: 1)
+
+    page = AppTest.from_string(
+        "import streamlit as st\n"
+        "from ramanv2.ui.page_views.dataset_acquisition import render_dataset_acquisition_page\n"
+        "render_dataset_acquisition_page(st.session_state.context)\n"
+    )
+    page.session_state["context"] = context
+    page.run()
+    assert not page.exception
+    assert not train_dir.exists() and not test_dir.exists()
+
+    page.button(key="build_processed_train").click().run()
+    assert not page.exception and not page.error
+    assert context.training_dir(profile) == train_dir
+    assert len(list((train_dir / "A").glob("*.arc_data"))) == 8
+    assert not test_dir.exists()
+
+    page.button(key="build_processed_test").click().run()
+    assert not page.exception and not page.error
+    test_path, = (test_dir / "B").glob("*.arc_data")
+    wavenumbers, _ = read_arc_data(test_path)
+    assert wavenumbers.size == 995
+    assert wavenumbers[0] == 400 and wavenumbers[-1] == 1800
+    assert not ((900 <= wavenumbers) & (wavenumbers <= 940)).any()
+
+
 def test_sample_inference_loads_only_selected_folder_csv(tmp_path, monkeypatch):
     from ramanv2.ui.page_views import sample_inference
 

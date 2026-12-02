@@ -199,7 +199,7 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
     from ramanv2.common.file_ops import read_json
     from ramanv2.evaluation import pca_svm
     from ramanv2.evaluation.independent_test import evaluate_test_set
-    from ramanv2.evaluation.slot_flow import format_test_report
+    from ramanv2.evaluation import slot_flow
 
     experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, hierarchical)
     run_dir = experiment / slot
@@ -216,7 +216,20 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
     monkeypatch.setattr(
         pca_svm, "load_experiment_data_context", lambda source: load_experiment_data_context(source, train_dir)
     )
-    validation = pca_svm.evaluate_baseline_run(run_dir, level_name, spec)
+    if not hierarchical:
+        loaded_sources = []
+
+        def load_context(source, target_train_dir):
+            loaded_sources.append((source, target_train_dir))
+            return load_experiment_data_context(source, target_train_dir)
+
+        monkeypatch.setattr(slot_flow, "load_experiment_data_context", load_context)
+        bundle = slot_flow.evaluate_slot_bundle(run_dir, device="cpu", baseline_spec=spec, train_dir=train_dir)
+        assert loaded_sources == [(run_dir, train_dir)]
+        assert bundle.model_metrics["summary"]["support"] == bundle.baseline_metrics["summary"]["support"]
+        validation = bundle.baseline_result_dir
+    else:
+        validation = pca_svm.evaluate_baseline_run(run_dir, level_name, spec)
     assert (validation / "metrics.json").is_file()
     assert (run_dir / "pca_svm.joblib").is_file()
 
@@ -236,7 +249,7 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
         assert metrics["folder"]["folder_count"] == 2
         assert (result_dir / "confusion_matrix.png").is_file()
     assert sample_lists[0] == sample_lists[1]
-    assert "PCA-SVM" in format_test_report(report, baseline_enable=True)
+    assert "PCA-SVM" in slot_flow.format_test_report(report, baseline_enable=True)
 
 
 def test_level_summary_writes_parent_known_and_cascade_reports(tmp_path, monkeypatch):

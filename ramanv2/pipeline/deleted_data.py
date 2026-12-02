@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from ramanv2.data.arc_data import (
     read_arc_data,
 )
 from ramanv2.data.naming import BEAD_FOLDER_NAME, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, parse_folder_prefix
+from ramanv2.common.file_ops import append_json_line, remove_empty_parent_directories
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import invalidate_calibration_report
 from ramanv2.data.dataset_mapping import DatasetMapping, build_prefix_to_genus
@@ -142,22 +142,6 @@ def scan_deleted_folders(data_root: Path | str) -> list[DeletedFolder]:
     return records
 
 
-def _append_log(path: Path, payload: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as file:
-        file.write(json.dumps(payload, ensure_ascii=False) + "\n")
-
-
-def _prune_empty_directories(directories: set[Path], root: Path) -> None:
-    """删除移动光谱后留下的空文件夹，保留根目录。"""
-    for parent in sorted(directories, key=lambda item: len(item.parts), reverse=True):
-        while parent != root and root in parent.parents:
-            if not parent.is_dir() or any(parent.iterdir()):
-                break
-            parent.rmdir()
-            parent = parent.parent
-
-
 def _restore_bead_spectra(
     data_root: Path,
     shift_root: Path,
@@ -202,8 +186,9 @@ def _restore_bead_spectra(
 
         for source in sources.values():
             source.unlink()
-        _prune_empty_directories({source.parent for source in sources.values()}, data_root)
-        _append_log(
+        for parent in {source.parent for source in sources.values()}:
+            remove_empty_parent_directories(parent, data_root)
+        append_json_line(
             Path(state_path).resolve().parent / RESTORE_LOG_NAME,
             {
                 "operation": "restore_bead",
@@ -326,9 +311,10 @@ def restore_deleted_spectra(
 
         for path in source_raw.values():
             path.unlink()
-        _prune_empty_directories({path.parent for path in source_raw.values()}, root)
+        for parent in {path.parent for path in source_raw.values()}:
+            remove_empty_parent_directories(parent, root)
 
-        _append_log(
+        append_json_line(
             Path(state_path).resolve().parent / RESTORE_LOG_NAME,
             {
                 "operation": "restore",
@@ -399,7 +385,8 @@ def purge_deleted_spectra(
 
     for path in paths.values():
         path.unlink()
-    _prune_empty_directories({path.parent for path in paths.values()}, root)
+    for parent in {path.parent for path in paths.values()}:
+        remove_empty_parent_directories(parent, root)
 
     # 整日期已无任何数据（活动或可恢复）时，仿射结论与清洗记录一并作废，
     # 否则该日期会以“待增量建 init”的形式残留在页面上。
@@ -411,7 +398,7 @@ def purge_deleted_spectra(
             state.affine_completed_dates.discard(date_name)
         write_pipeline_state(state_path, state)
 
-    _append_log(
+    append_json_line(
         Path(state_path).resolve().parent / RESTORE_LOG_NAME,
         {
             "operation": "purge",

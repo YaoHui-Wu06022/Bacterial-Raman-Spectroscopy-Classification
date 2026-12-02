@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from ramanv2.common.file_ops import write_json
+from ramanv2.common.file_ops import append_json_line, write_json
 from ramanv2.training.train_spec import ExecutionSpec, MixupSpec, TrainingSpec
 from ramanv2.common.device import resolve_device
 from ramanv2.training.checkpoint import (
@@ -662,8 +661,7 @@ def write_training_metrics(
         "early_stop_score": score,
         "skipped_batches": epoch_result["skipped_batches"],
     }
-    with path.open("a", encoding="utf-8") as file:
-        file.write(json.dumps(values, ensure_ascii=False) + "\n")
+    append_json_line(path, values)
 
 
 def _raise_if_model_parameters_are_nonfinite(model: torch.nn.Module, epoch: int) -> None:

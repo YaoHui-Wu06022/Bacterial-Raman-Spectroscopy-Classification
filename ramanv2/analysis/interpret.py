@@ -99,14 +99,10 @@ def umap_slot(
 
 def build_slot_task(context: ExperimentDataContext, level_name: str) -> AnalysisTask:
     """从明确模型槽位构建唯一的分析任务。"""
-    run_entry = resolve_run_entry(context)
-    if run_entry.level_name != level_name:
-        raise ValueError(
-            f"模型槽位属于 {run_entry.level_name}，不能按 {level_name} 分析"
-        )
+    run_entry = resolve_run_entry(context, level_name, action="分析")
     return _build_task(
         context,
-        level_name,
+        run_entry.level_name,
         run_entry.parent_id,
         run_entry.values,
         run_entry.run_dir,

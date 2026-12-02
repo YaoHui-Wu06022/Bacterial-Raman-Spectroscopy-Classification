@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +24,7 @@ from ramanv2.data.arc_data import iter_arc_data_paths
 from ramanv2.data.naming import ANALYSIS_DELETE_RELATIVE, BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import (
+    append_json_line,
     move_files,
     preserve_paths,
     remove_empty_parent_directories,
@@ -32,7 +32,6 @@ from ramanv2.common.file_ops import (
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.pipeline.cleaning import scan_date_names, scan_review_folders
-from ramanv2.pipeline.state import invalidate_downstream
 from ramanv2.pipeline.lineage import (
     lineage_path,
     record_analysis_removal,
@@ -41,6 +40,7 @@ from ramanv2.pipeline.calibration import load_date_affine_parameters
 from ramanv2.pipeline.state import (
     COMMIT_LOG_NAME,
     PipelineState,
+    invalidate_downstream,
     write_pipeline_state,
 )
 from ramanv2.pipeline.supplement import scan_supplement_plan
@@ -304,15 +304,6 @@ def _plot_evidence(
     plt.close(figure)
 
 
-def _mark_full_init_pending(state: PipelineState) -> None:
-    """补充数据没有日期键，只能把全量 init 整体标记为待重建。"""
-    report = state.dataset_builds.get("full_init")
-    if isinstance(report, dict):
-        report["status"] = "pending"
-        report["supplement_pending"] = True
-    state.dataset_builds.pop("latest", None)
-
-
 def execute_analysis_removal(
     data_root: Path | str,
     shift_root: Path | str,
@@ -357,7 +348,7 @@ def execute_analysis_removal(
         *sorted(shift_folders),
         *sorted(extra_folders),
     ]
-    working = PipelineState.from_payload(state.to_payload())
+    working = state.copy()
     total = len(targets)
 
     if progress_callback is not None:
@@ -402,10 +393,7 @@ def execute_analysis_removal(
             },
             key=build_natural_key,
         )
-        if dates:
-            invalidate_downstream(working, dates)
-        if any(target.extra_source is not None for target in targets):
-            _mark_full_init_pending(working)
+        invalidate_downstream(working, dates, supplement_enable=any(target.extra_source is not None for target in targets))
         write_pipeline_state(state_file, working)
 
         for folder in sorted(cosmic_folders, key=str):
@@ -433,8 +421,7 @@ def execute_analysis_removal(
                 "extra_data": len(extra_paths),
             },
         }
-        with (metadata_dir / COMMIT_LOG_NAME).open("a", encoding="utf-8") as file:
-            file.write(json.dumps(commit_payload, ensure_ascii=False) + "\n")
+        append_json_line(metadata_dir / COMMIT_LOG_NAME, commit_payload)
 
         removal_payload = {
             "committed_at": timestamp,
@@ -456,8 +443,7 @@ def execute_analysis_removal(
                 for target in targets
             ],
         }
-        with (metadata_dir / ANALYSIS_REMOVAL_LOG_NAME).open("a", encoding="utf-8") as file:
-            file.write(json.dumps(removal_payload, ensure_ascii=False) + "\n")
+        append_json_line(metadata_dir / ANALYSIS_REMOVAL_LOG_NAME, removal_payload)
 
     state.__dict__.update(working.__dict__)
     return {

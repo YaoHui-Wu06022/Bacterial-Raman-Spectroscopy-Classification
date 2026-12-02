@@ -11,7 +11,7 @@ from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import DatasetSpec
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
-from ramanv2.pipeline import dataset_sync, db, init_builder, supplement
+from ramanv2.pipeline import calibration, dataset_sync, db, init_builder, supplement
 from ramanv2.pipeline.lineage import initialize_folder_lineage, load_folder_lineage, record_manual_move, write_folder_lineage
 from ramanv2.pipeline.state import PipelineState, invalidate_downstream, load_pipeline_state, pipeline_state_path_for_spec, write_pipeline_state
 
@@ -99,6 +99,35 @@ def test_full_init_stages_supplements_and_records_results(init_paths):
     assert state.dataset_builds["full_init"] == report
     lineage = load_folder_lineage(spec.cosmic_dir)
     assert Path(lineage["folders"][selection[0]]["outputs"]["test"]).is_dir()
+
+
+def test_offset_and_transfer_keep_the_same_test_counts(init_paths, monkeypatch):
+    spec, state, path, _, selection = init_paths
+    source, = selection
+    date = source.split("/")[0]
+    run_full_init_fixture(init_paths)
+    axis = np.linspace(400, 1800, 16)
+    write_arc_data(spec.cosmic_dir / source / "cell2.arc_data", axis, axis)
+    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"B": {"genus": "G", "prefix": "B"}})
+    result = calibration.run_folder_offset(
+        spec.cosmic_dir, spec.shift_dir, spec.init_dir, mapping, state, path, source, 0.5, spec.fig_dir,
+    )
+    assert result["test_updated"]
+    report = state.dataset_builds["full_init"]
+    assert report["test_files"] == report["test_source_files"] == report["test_output_files"] == 2
+    assert report["date_stats"][date]["output_files"] == 3
+
+    def save_plot(_init_root, output_root, _groups):
+        target = output_root / "B.png"
+        target.write_bytes(b"fixture")
+        return [target]
+
+    monkeypatch.setattr(dataset_sync, "build_prefix_plots_for_groups", save_plot)
+    dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
+    report = state.dataset_builds["full_init"]
+    assert report["test_files"] == report["date_stats"][date]["test_files"] == 0
+    assert report["selected_test_folders"] == []
+    assert report["init_output_files"] == report["count"]["file_count"] == 4
 
 
 def test_date_update_publishes_test_only_date_and_is_repeatable(init_paths, monkeypatch):

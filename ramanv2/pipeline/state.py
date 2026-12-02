@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -117,6 +118,10 @@ class PipelineState:
     dataset_builds: dict[str, dict[str, object]] = field(default_factory=dict)
     updated_at: str | None = None
 
+    def copy(self) -> "PipelineState":
+        """为发布事务隔离工作状态，包括嵌套的构建报告与清洗记录。"""
+        return self.from_payload(deepcopy(self.to_payload()))
+
     def to_payload(self) -> dict[str, object]:
         return {
             "version": PIPELINE_STATE_VERSION,
@@ -195,13 +200,17 @@ def set_full_init_pending_dates(report: dict, dates: set[str]) -> None:
 def invalidate_downstream(
     state: PipelineState,
     date_names: list[str] | tuple[str, ...] | set[str],
+    *,
+    supplement_enable: bool = False,
 ) -> dict[str, object]:
     """源谱变化只标记 init 待重建；保留审核结论及已有 Profile 产物、记录。"""
     dates = {str(name) for name in date_names}
-    if dates:
+    if dates or supplement_enable:
         state.init_generated_dates.difference_update(dates)
         report = state.dataset_builds.get("full_init")
         if isinstance(report, dict):
+            if supplement_enable:
+                report["supplement_pending"] = True
             set_full_init_pending_dates(report, set(report.get("pending_dates", [])) | dates)
         state.dataset_builds.pop("latest", None)
     return {"invalidated_dates": sorted(dates)}

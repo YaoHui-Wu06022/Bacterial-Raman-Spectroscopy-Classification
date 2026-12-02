@@ -13,6 +13,7 @@ from uuid import uuid4
 import numpy as np
 import torch
 
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_directory
 from ramanv2.experiments.run_manifest import load_hierarchy_meta
@@ -38,7 +39,6 @@ from ramanv2.experiments.run_manifest import entry_model_exists, has_model_path
 from ramanv2.spectra.axis import build_wn_ref
 from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.inference.spectrum_input import (
-    build_inference_preprocessor,
     list_spectrum_paths,
     preprocess_spectrum_path,
     resolve_input_dirs,
@@ -78,7 +78,7 @@ def run_independent_inference(
         predictor = load_predictor(experiment_dir, target_device, level_name)
     elif predictor.run_dir is not None:
         raise ValueError("inference_result 只记录级联预测，请从实验根加载模型")
-    preprocessor = build_inference_preprocessor(predictor.input_spec, target_device)
+    preprocessor = InputPreprocessor(predictor.input_spec, target_device)
     test_dir = _resolve_test_dir(predictor, input_dir)
     input_dirs = resolve_input_dirs(test_dir, one_dir)
     expected_hierarchy = resolve_hierarchy_from_meta(predictor.meta)
@@ -93,9 +93,7 @@ def run_independent_inference(
         selected_names = {str(name) for name in folder_names}
         for row in selection_rows:
             row["selected"] = row["folder"] in selected_names
-        input_dirs = [path for path in input_dirs if path.name in selected_names]
-    else:
-        input_dirs = [path for path in input_dirs if path.name in selected_names]
+    input_dirs = [path for path in input_dirs if path.name in selected_names]
     if not selected_names:
         raise FileNotFoundError(f"没有属于当前模型标签空间的推理文件夹：{test_dir}")
     if folder_names is not None and not input_dirs:

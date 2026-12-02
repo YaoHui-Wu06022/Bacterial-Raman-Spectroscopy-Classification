@@ -24,11 +24,11 @@ from ramanv2.evaluation.metrics_report import write_baseline_report, write_pca_s
 from ramanv2.experiments.data_context import (
     ExperimentDataContext,
     load_experiment_data_context,
-    resolve_level_name,
     resolve_run_class_ids,
     resolve_run_entry,
 )
 from ramanv2.experiments.run_context import BASELINE_VAL_RESULT_DIR_NAME
+from ramanv2.experiments.run_manifest import RunEntry
 
 
 _BASELINE_MODEL_FILE_NAME = "pca_svm.joblib"
@@ -53,12 +53,12 @@ def evaluate_baseline_run(
 ) -> Path:
     """在一个模型槽位的类别空间中拟合并评估 PCA-SVM。"""
     context = load_experiment_data_context(source_dir)
-    run_entry = resolve_run_entry(context)
-    level_name = resolve_level_name(context, level_name)
-    if run_entry.level_name != level_name:
-        raise ValueError(
-            f"模型槽位属于 {run_entry.level_name}，不能按 {level_name} 评估"
-        )
+    return evaluate_baseline_slot(context, resolve_run_entry(context, level_name), spec)
+
+
+def evaluate_baseline_slot(context: ExperimentDataContext, run_entry: RunEntry, spec: BaselineSpec) -> Path:
+    """使用已加载的训练与验证切分拟合并发布 PCA-SVM 基线。"""
+    level_name = run_entry.level_name
     class_ids = resolve_run_class_ids(context, run_entry)
     train_indices = _select_class_indices(context, context.train_indices, level_name, class_ids)
     validation_indices = _select_class_indices(context, context.validation_indices, level_name, class_ids)

@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
 from ramanv2.experiments.run_manifest import load_hierarchy_meta
 from ramanv2.data.labels import normalize_level_name
@@ -34,7 +35,6 @@ from ramanv2.evaluation.independent_test import (
     compute_folder_metrics,
     resolve_preprocessed_test_dir,
 )
-from ramanv2.inference.spectrum_input import build_inference_preprocessor
 from ramanv2.inference.predictor import load_predictor
 from ramanv2.experiments.run_manifest import (
     find_model_slot_dirs,
@@ -248,7 +248,7 @@ def _write_cascade_val_report(
 ) -> None:
     """对验证集执行从顶层到本层的级联预测并写标准 val_result。"""
     predictor = load_predictor(context.experiment_dir, device, level_name)
-    preprocessor = build_inference_preprocessor(context.input_spec, predictor.device)
+    preprocessor = InputPreprocessor(context.input_spec, predictor.device)
     class_names = context.dataset_index.get_class_names(level_name)
     name_to_id = {name: index for index, name in enumerate(class_names)}
     paths: list[str] = []

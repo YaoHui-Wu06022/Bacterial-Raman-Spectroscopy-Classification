@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
 
 from ramanv2.data.arc_data import (
-    count_arc_data,
     has_arc_data,
     iter_arc_data_paths,
 )
@@ -17,6 +15,7 @@ from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, 
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import preserve_paths, publish_file, rename_directory, remove_path
 from ramanv2.pipeline.init_builder import build_init_datasets, spectrum_file_entries
+from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.dataset_mapping import DatasetMapping
@@ -103,7 +102,7 @@ def _run_dataset_transfer(
     if len(parts) != 2 or len(parts[0]) != 8 or not parts[0].isascii() or not parts[0].isdigit() or not parts[1] or parts[1] in {".", ".."} or "\\" in parts[1]:
         raise ValueError("文件夹必须是 日期/文件夹")
     date_name, folder_name = parts
-    working = PipelineState.from_payload(deepcopy(state.to_payload()))
+    working = state.copy()
     report = working.dataset_builds.get("full_init")
     if not isinstance(report, dict) or not init_root.is_dir():
         raise ValueError("请先生成 init，缺少来源分流记录")
@@ -168,20 +167,6 @@ def _run_dataset_transfer(
         target = init_parent / source.name
     if target.exists():
         raise FileExistsError(f"目标文件夹已存在：{target}")
-    summary = summarize_dataset(init_root)
-    if to_test_enable:
-        summary["file_count"] -= len(filenames)
-        summary["folder_count"] -= 1
-        summary["genus_count"] -= int(
-            not any(
-                not path.is_relative_to(source)
-                for path in iter_arc_data_paths(init_parent, recursive=True)
-            )
-        )
-    else:
-        summary["file_count"] += len(filenames)
-        summary["folder_count"] += 1
-        summary["genus_count"] += int(not has_arc_data(init_parent, recursive=True))
     figure_root = init_root.parent / "fig_init"
     plot_path = figure_root / group_key / f"{prefix}.png"
     snapshots = [source, target if target.parent.exists() else target.parent, plot_path, lineage_path(data_root), state_file]
@@ -207,11 +192,10 @@ def _run_dataset_transfer(
                 "source": source_id, "source_name": folder_name, "target": target.name,
                 "genus": genus, "date": date_name, "file_count": len(filenames),
             }]
-            report["selected_test_folders"] = sorted(set(report.get("selected_test_folders", [])) | {source_id}, key=build_natural_key)
         else:
             report["test_exports"] = [other for other in exports if other is not entry]
-            report["selected_test_folders"] = [value for value in report.get("selected_test_folders", []) if value != source_id]
-        _refresh_dataset_counts(report, init_root, summary)
+        report["count"] = summarize_dataset(init_root)
+        update_init_report_counts(report, report["count"]["file_count"])
         date_stats = report.get("date_stats", {}).get(date_name)
         if date_stats is not None:
             date_stats["test_files"] = sum(
@@ -222,22 +206,6 @@ def _run_dataset_transfer(
         write_pipeline_state(state_file, working)
     state.__dict__.update(working.__dict__)
     return {"source_id": source_id, "target_dir": str(target), "spectrum_count": len(filenames)}
-
-
-def _refresh_dataset_counts(report: dict, init_root: Path, summary: dict | None = None) -> None:
-    """同步 init 统计和本次构建保留的测试分流。"""
-    exports = report.get("test_exports", [])
-    report["count"] = summarize_dataset(init_root) if summary is None else summary
-    init_count = report["count"]["file_count"]
-    test_count = sum(int(entry["file_count"]) for entry in exports)
-    for key in ("source_files", "output_files"):
-        report[key] = init_count + test_count
-    for key in ("init_source_files", "init_output_files"):
-        report[key] = init_count
-    for key in ("test_files", "test_output_files", "test_source_files"):
-        report[key] = test_count
-    report["test_folders"] = sorted({entry["target"] for entry in exports if int(entry["file_count"]) > 0}, key=build_natural_key)
-    report["test_folder_count"] = len(report["test_folders"])
 
 
 def _test_exports_by_source(report: dict) -> dict[str, dict]:
@@ -389,7 +357,6 @@ def _merge_date_init_report(previous: dict, update: dict, dates: set[str]) -> di
     merged["test_exports"] = [
         entry for entry in previous.get("test_exports", []) if entry["date"] not in dates
     ] + update["test_exports"]
-    merged["selected_test_folders"] = sorted(_test_exports_by_source(merged), key=build_natural_key)
     merged.update(init_root=update["init_root"], test_root=update["test_root"])
     return merged
 
@@ -414,7 +381,7 @@ def run_date_dataset_update(
     data_root = Path(data_root).resolve()
     shift_root = Path(shift_root).resolve()
     init_root = Path(init_root).resolve()
-    working = PipelineState.from_payload(deepcopy(state.to_payload()))
+    working = state.copy()
     report = working.dataset_builds.get("full_init")
     if not isinstance(report, dict) or not init_root.is_dir():
         raise ValueError("请先生成全量 init")
@@ -439,7 +406,8 @@ def run_date_dataset_update(
 
     def record_report(update: dict) -> None:
         merged = _merge_date_init_report(report, update, set(dates))
-        _refresh_dataset_counts(merged, init_root)
+        merged["count"] = summarize_dataset(init_root)
+        update_init_report_counts(merged, merged["count"]["file_count"])
         pending = set(report.get("pending_dates", [])) - set(dates)
         sources = set(merged["source_dates"])
         pending.update(

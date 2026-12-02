@@ -8,6 +8,7 @@ import streamlit as st
 
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
 from ramanv2.core.config import InputConfig
+from ramanv2.data.builders.train_test import build_test, build_train
 from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.plots.prefix import PrefixPlotConfig, build_prefix_plots
@@ -38,6 +39,7 @@ from ramanv2.ui.read_cache import (
 from ramanv2.ui.page_state import (
     INVALIDATE_DATASET,
     INVALIDATE_SPECTRA,
+    INVALIDATE_TRAINING,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     load_page_state,
@@ -538,32 +540,20 @@ def _sync_test_selection(
     scope_changed = st.session_state.get(version_key) != scope
     previous_defaults = set(st.session_state.get(defaults_key, []))
     current_candidates = set(candidates)
-    default_sources = _default_test_sources(context, candidates)
+    defaults = set(_default_test_sources(context, candidates))
 
     # 首次初始化或默认规则升级时直接采用当前规则的默认选择。
     if scope_changed:
-        selected = default_sources
+        selected = defaults
         suppressed_defaults: set[str] = set()
     else:
-        selected = [
-            value
-            for value in st.session_state.get(selection_key, [])
-            if value in candidates
-        ]
-        suppressed_defaults = set(st.session_state.get(suppressed_key, []))
-        # 只记录仍然存在但被用户从选择中移除的旧默认项；候选已消失时，
-        # 允许候选变化后由新的默认文件夹接替它。
-        suppressed_defaults.update(
-            value
-            for value in previous_defaults & current_candidates
-            if value not in selected
-        )
+        selected = set(st.session_state.get(selection_key, [])) & current_candidates
+        selected.difference_update(previous_defaults - defaults)
+        suppressed_defaults = set(st.session_state.get(suppressed_key, [])) & defaults
+        suppressed_defaults.update((previous_defaults & defaults) - selected)
         suppressed_defaults.difference_update(selected)
 
-    defaults = set(default_sources)
-    selected_set = set(selected)
-    selected_set.update(defaults - suppressed_defaults)
-    st.session_state[selection_key] = sorted(selected_set, key=build_natural_key)
+    st.session_state[selection_key] = sorted(selected | (defaults - suppressed_defaults), key=build_natural_key)
     st.session_state[defaults_key] = sorted(defaults, key=build_natural_key)
     st.session_state[suppressed_key] = sorted(suppressed_defaults, key=build_natural_key)
     st.session_state[version_key] = scope
@@ -648,6 +638,34 @@ def _render_supplement_preflight(
         disabled=catalog is None or plan is None or bool(plan.errors),
     )
     return scope, plan, confirmed
+
+
+def _render_processed_dataset_build(context: PageContext, train_source_count: int, test_source_count: int) -> None:
+    """使用现有构建器将已分流的光谱预处理到训练和独测读取的目录。"""
+    profile = context.profile()
+    base_dir = context.profile_dir(profile)
+    input_config = InputConfig(bad_bands=context.bad_bands)
+    st.subheader("生成训练集与独立测试集")
+    st.caption(
+        f"{profile.root_init} → {profile.root_train_clean}，{profile.root_init_test} → {profile.root_test}。"
+        f"预处理区间 {input_config.cut_min:g}–{input_config.cut_max:g} cm⁻¹，"
+        f"插值网格 {input_config.target_points} 点。"
+    )
+    columns = st.columns(2)
+    for column, (label, target, source_count, builder) in zip(columns, (
+        ("生成训练集", profile.root_train_clean, train_source_count, build_train),
+        ("生成独立测试集", profile.root_test, test_source_count, build_test),
+    )):
+        if not column.button(f"{label}（{target}）", key=f"build_processed_{target}", disabled=not source_count, width="stretch"):
+            continue
+        try:
+            with st.spinner(f"正在{label}…"):
+                builder(profile, base_dir, input_config=input_config, hierarchy=context.hierarchy)
+            invalidate_ui_cache(*INVALIDATE_TRAINING)
+            count = count_arc_data(base_dir / target, recursive=True)
+            st.success(f"已写入 {target}，共 {count} 条光谱。")
+        except UI_ACTION_ERRORS as error:
+            render_action_error(label, error)
 
 
 def render_dataset_acquisition_page(context: PageContext) -> None:
@@ -829,15 +847,15 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
 
     if catalog is None:
         st.info("请先修复分类 Excel")
-        return
-
-    _render_prefix_plot_section(
-        context.init_root,
-        context.fig_root,
-        "full_init",
-        InputConfig(bad_bands=context.bad_bands),
-        flat=context.hierarchy.is_flat,
-        hierarchy=context.hierarchy,
-    )
-    _render_affine_compensation(context, state, catalog)
+    else:
+        _render_prefix_plot_section(
+            context.init_root,
+            context.fig_root,
+            "full_init",
+            InputConfig(bad_bands=context.bad_bands),
+            flat=context.hierarchy.is_flat,
+            hierarchy=context.hierarchy,
+        )
+        _render_affine_compensation(context, state, catalog)
+    _render_processed_dataset_build(context, full_summary["file_count"], test_summary["file_count"])
 

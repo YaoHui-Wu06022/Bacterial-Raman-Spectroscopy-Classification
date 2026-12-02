@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import math
 import shutil
-from copy import deepcopy
 from datetime import datetime, timezone
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from ramanv2.common import file_ops
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
+from ramanv2.data.count import summarize_dataset
 from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directory, write_json
 from ramanv2.data.naming import BEAD_FOLDER_NAME, CANONICAL_FOLDER_PATTERN, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
@@ -22,8 +22,9 @@ from ramanv2.data.calibration.affine import (
     build_corrected_folder,
     load_calibration_report,
 )
-from ramanv2.pipeline.lineage import lineage_path, load_folder_lineage, write_folder_lineage, record_affine_approval, record_output_path
-from ramanv2.pipeline.init_builder import build_test_folder, build_spectrum_folder
+from ramanv2.pipeline.lineage import apply_output_path, lineage_path, load_folder_lineage, write_folder_lineage, record_affine_approval, record_output_path
+from ramanv2.pipeline.init_builder import build_spectrum_folder
+from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.plots.prefix import build_prefix_plots_for_groups
 from ramanv2.data.profiles import TEST_ROOT_NAME
@@ -80,7 +81,7 @@ def run_date_rebuild(
     """仅复用参数重建所选日期的 shift；下游沿用已有待同步标记。"""
     if load_date_affine_parameters(shift_root, date_name) is None:
         raise ValueError("缺少已确认的仿射参数，请先完成该日期校准")
-    working = PipelineState.from_payload(deepcopy(state.to_payload()))
+    working = state.copy()
     snapshots = [shift_root / date_name, lineage_path(data_root), state_file]
     with file_ops.preserve_paths(snapshots):
         rebuilt = rebuild_shift_data(data_root, shift_root, [date_name])[0]
@@ -128,69 +129,63 @@ def run_folder_offset(
     parameters = load_date_affine_parameters(shift_root, date_name)
     if parameters is None:
         raise ValueError("缺少已确认的仿射参数")
-    working = PipelineState.from_payload(deepcopy(state.to_payload()))
+    working = state.copy()
     previous = working.dataset_builds.get("full_init")
     if not isinstance(previous, dict):
         raise ValueError("缺少 init 来源清单，请先重建全量 init")
     test_export = next((entry for entry in previous.get("test_exports", []) if entry.get("source") == source_id), None)
-    test_target = None
+    plot_groups = set()
     if test_export is not None:
         test_root = Path(previous.get("test_root") or init_root.parent / TEST_ROOT_NAME).resolve()
         target_name = str(test_export["target"])
-        test_target = (test_root / target_name).resolve()
-        if not target_name or target_name in {".", ".."} or "/" in target_name or "\\" in target_name or test_target.parent != test_root:
+        target = (test_root / target_name).resolve()
+        if not target_name or target_name in {".", ".."} or "/" in target_name or "\\" in target_name or target.parent != test_root:
             raise ValueError("无效的 init_test 输出文件夹")
-        if test_target.is_relative_to(init_root.resolve()) or init_root.resolve().is_relative_to(test_target):
+        if target.is_relative_to(init_root.resolve()) or init_root.resolve().is_relative_to(target):
             raise ValueError("init_test 输出不能覆盖 init")
-    init_target = None
-    plot_groups = set()
-    if test_target is None:
+    else:
         record = load_folder_lineage(root).get("folders", {}).get(source_id, {})
         output = record.get("outputs", {}).get("init")
         if not output:
             raise ValueError("缺少该文件夹的 init 来源记录，请先按日期更新")
-        init_target = Path(output).resolve()
-        match = CANONICAL_FOLDER_PATTERN.fullmatch(init_target.name)
-        if init_root.resolve() not in init_target.parents or not match or match.group(2) != date_name:
+        target = Path(output).resolve()
+        match = CANONICAL_FOLDER_PATTERN.fullmatch(target.name)
+        if init_root.resolve() not in target.parents or not match or match.group(2) != date_name:
             raise ValueError("该文件夹的 init 输出路径无效")
-        if not init_target.is_dir():
+        if not target.is_dir():
             raise ValueError("该文件夹尚未生成 init，请先按日期更新")
-        group_key = init_target.parent.relative_to(init_root.resolve()).as_posix()
+        group_key = target.parent.relative_to(init_root.resolve()).as_posix()
         plot_groups = {(group_key, match.group(1).upper())}
-    old_count = count_arc_data(init_target) if init_target is not None else 0
-    snapshots = [*folders, shift_root / date_name / folder_name, lineage_path(root), state_file]
-    snapshots.append(test_target if test_target is not None else init_target)
+    old_count = int(test_export["file_count"]) if test_export is not None else count_arc_data(target)
+    init_files = previous.get("init_output_files")
+    source_files = previous.get("source_files")
+    snapshots = [*folders, shift_root / date_name / folder_name, lineage_path(root), state_file, target]
     snapshots.extend(figure_root / genus / f"{prefix}.png" for genus, prefix in plot_groups)
     with file_ops.preserve_paths(snapshots):
         result = apply_folder_affine_compensation(root, date_name, {folder_name: delta})
         rebuild_shift_folder(root, shift_root, date_name, folder_name)
-        if test_target is not None:
-            count = build_test_folder(shift_root / date_name / folder_name, test_target)
-            change = count - int(test_export["file_count"])
+        count = build_spectrum_folder(shift_root / date_name / folder_name, target)
+        change = count - old_count
+        payload = load_folder_lineage(root)
+        if test_export is not None:
             test_export["file_count"] = count
-            for key in ("source_files", "output_files", "test_files", "test_output_files", "test_source_files", "test_output_files"):
-                if key in previous:
-                    previous[key] += change
-            for key in ("source_files", "output_files", "test_files"):
-                stats = previous.get("date_stats", {}).get(date_name, {})
-                if key in stats:
-                    stats[key] += change
-            record_output_path(root, date_name, folder_name, test_path=str(test_target))
+            apply_output_path(payload, date_name, folder_name, test_path=str(target))
             result["test_updated"] = True
         else:
-            count = build_spectrum_folder(shift_root / date_name / folder_name, init_target)
-            change = count - old_count
-            for key in ("source_files", "output_files", "init_source_files", "init_output_files"):
-                if key in previous:
-                    previous[key] += change
-            stats = previous.get("date_stats", {}).get(date_name, {})
-            for key in ("source_files", "output_files"):
-                if key in stats:
-                    stats[key] += change
             if isinstance(previous.get("count"), dict):
                 previous["count"]["file_count"] += change
             build_prefix_plots_for_groups(init_root, figure_root, plot_groups)
-        payload = load_folder_lineage(root)
+        stats = previous.get("date_stats", {}).get(date_name, {})
+        fields = ("source_files", "output_files", "test_files") if test_export is not None else ("source_files", "output_files")
+        for field in stats.keys() & set(fields):
+            stats[field] += change
+        if init_files is None:
+            init_files = summarize_dataset(init_root)["file_count"]
+        elif test_export is None:
+            init_files += change
+        update_init_report_counts(
+            previous, init_files, source_files=source_files + change if source_files is not None else None,
+        )
         payload["folders"][source_id]["init_pending"] = False
         write_folder_lineage(root, payload)
         pending = set(previous.get("pending_dates", []))

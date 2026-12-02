@@ -14,6 +14,7 @@ from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.datasets import resolve_project_root_for_dataset_dir
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import resolve_selection
+from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.pipeline.lineage import (
     initialize_folder_lineage,
     lineage_path,
@@ -208,12 +209,9 @@ def _rebuild_full_init_report(
     folders = payload.get("folders", {})
     test_exports: list[dict[str, object]] = []
     date_stats: dict[str, dict[str, int]] = {}
-    test_folders: set[str] = set()
-    selected: list[str] = []
     referenced: set[Path] = set()
     source_files = 0
     init_files = 0
-    test_files = 0
     if isinstance(folders, dict):
         for source_id, record in folders.items():
             if not isinstance(record, dict):
@@ -242,11 +240,8 @@ def _rebuild_full_init_report(
             if test_path:
                 target = Path(test_path)
                 count = count_arc_data(target)
-                test_files += count
                 stats["output_files"] += count
                 stats["test_files"] += count
-                test_folders.add(target.name)
-                selected.append(str(source_id))
                 test_exports.append(
                     {
                         "source": str(source_id),
@@ -259,7 +254,7 @@ def _rebuild_full_init_report(
                 )
     dates = sorted(date_stats, key=build_natural_key)
     direct_folders, direct_files = _direct_init_folders(init_root, referenced, hierarchy)
-    return {
+    report = {
         "status": "ready",
         "mode": "full",
         "rebuilt_from_disk": True,
@@ -268,24 +263,16 @@ def _rebuild_full_init_report(
         "skipped_dates": [],
         "date_status": {name: {"status": "eligible"} for name in dates},
         "conflict_dates": [],
-        "source_files": source_files,
-        "output_files": init_files + test_files,
-        "init_source_files": source_files - test_files,
-        "init_output_files": init_files,
         "direct_init_folders": direct_folders,
         "direct_init_files": direct_files,
         "init_disk_files": init_files + direct_files,
         "date_stats": date_stats,
         "init_root": str(init_root),
         "test_root": str(test_root) if test_root is not None else None,
-        "test_files": test_files,
-        "test_folders": sorted(test_folders, key=build_natural_key),
-        "test_folder_count": len(test_folders),
-        "test_output_files": test_files,
-        "test_source_files": test_files,
         "test_exports": sorted(test_exports, key=lambda entry: build_natural_key(str(entry["source"]))),
-        "selected_test_folders": sorted(selected, key=build_natural_key),
     }
+    update_init_report_counts(report, init_files, source_files=source_files, include_empty_test_folders=True)
+    return report
 
 
 def rebuild_pipeline_records(

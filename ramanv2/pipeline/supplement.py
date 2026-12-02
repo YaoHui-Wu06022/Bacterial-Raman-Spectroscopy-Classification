@@ -182,7 +182,7 @@ def run_full_init(
             raise ValueError("补充数据校验失败：" + "；".join(errors))
         supplement_groups = tuple((group.source_dir, group.target_relative) for group in plan.groups)
 
-    working = PipelineState.from_payload(state.to_payload())
+    working = state.copy()
 
     def record_report(report: dict[str, object]) -> None:
         working.dataset_builds["full_init"] = annotate_dataset_build(report, spec)

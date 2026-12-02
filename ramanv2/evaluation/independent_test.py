@@ -31,7 +31,6 @@ from ramanv2.experiments.run_context import (
 )
 from ramanv2.inference.spectrum_input import (
     INFERENCE_SAMPLES_PER_FOLDER,
-    build_inference_preprocessor,
     list_spectrum_paths,
     sample_folder_spectra,
 )
@@ -107,7 +106,7 @@ def evaluate_test_set(
         raise RuntimeError(f"测试集没有属于 {run_entry.run_dir} 类别范围的样本")
 
     predictor = load_predictor(run_entry.run_dir, target_device, level_name)
-    preprocessor = build_inference_preprocessor(context.input_spec, predictor.device)
+    preprocessor = InputPreprocessor(context.input_spec, predictor.device)
     predictions = _predict_indices(predictor, preprocessor, sample_paths, indices)
     truth = [local_by_global[int(labels[int(index)])] for index in indices]
     predicted = [local_by_global[int(item)] for item in predictions]

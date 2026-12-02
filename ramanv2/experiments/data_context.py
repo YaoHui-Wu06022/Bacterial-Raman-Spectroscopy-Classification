@@ -85,9 +85,16 @@ def resolve_level_name(context: ExperimentDataContext, level_value: str) -> str:
     return context.dataset_index.resolve_level_name(level_value)
 
 
-def resolve_run_entry(context: ExperimentDataContext) -> RunEntry:
-    """从当前实验数据上下文定位模型槽位。"""
-    return find_run_entry(context.experiment_dir, context.meta, context.source_dir)
+def resolve_run_entry(
+    context: ExperimentDataContext, level_name: str | None = None, *, action: str = "评估",
+) -> RunEntry:
+    """定位模型槽位，并校验调用方指定的层级。"""
+    entry = find_run_entry(context.experiment_dir, context.meta, context.source_dir)
+    if level_name is not None:
+        level = resolve_level_name(context, level_name)
+        if entry.level_name != level:
+            raise ValueError(f"模型槽位属于 {entry.level_name}，不能按 {level} {action}")
+    return entry
 
 
 def resolve_run_class_ids(context: ExperimentDataContext, run_entry: RunEntry) -> list[int]:

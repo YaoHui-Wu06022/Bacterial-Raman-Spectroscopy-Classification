@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +10,7 @@ from ramanv2.data.arc_data import iter_arc_data_paths
 from ramanv2.data.naming import BEAD_FOLDER_NAME, DATE_PATTERN, MANUAL_DELETE_RELATIVE, PIPELINE_RESERVED_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import (
+    append_json_line,
     move_files,
     preserve_paths,
     remove_empty_parent_directories,
@@ -279,10 +279,6 @@ def complete_folder(state: CleaningState, folder: ReviewFolder) -> None:
     refresh_completed_dates(state)
 
 
-def _remove_empty_parents(source: Path, root: Path) -> None:
-    remove_empty_parent_directories(source.parent, root)
-
-
 def commit_paths(
     root_dir: Path | str,
     state: PipelineState,
@@ -314,7 +310,7 @@ def commit_paths(
     snapshots = [lineage_path(root), Path(state_path), Path(state_path).parent / COMMIT_LOG_NAME]
     snapshots.extend(root / date for date in dates)
     snapshots.extend(target_root / date for date in dates)
-    working = PipelineState.from_payload(state.to_payload())
+    working = state.copy()
     cleaning = working.cleaning
     with preserve_paths(snapshots):
         initialize_folder_lineage(root)
@@ -324,7 +320,7 @@ def commit_paths(
         # 小球谱直接永久删除，不写人工删除记录；失败时由日期级快照整体回滚。
         for relative in purged:
             (root / relative).unlink()
-            _remove_empty_parents(root / relative, root)
+            remove_empty_parent_directories((root / relative).parent, root)
         reasons = {}
         purged_set = set(purged)
         for relative in normalized:
@@ -340,18 +336,16 @@ def commit_paths(
                 path_reasons.add(reason)
             reasons[relative] = sorted(path_reasons)
         for relative in moved:
-            _remove_empty_parents(root / relative, root)
+            remove_empty_parent_directories((root / relative).parent, root)
         invalidate_downstream(working, dates)
         refresh_completed_dates(cleaning)
         write_pipeline_state(state_path, working)
         if moved or purged:
-            log_path = Path(state_path).parent / COMMIT_LOG_NAME
-            with log_path.open("a", encoding="utf-8") as file:
-                timestamp = datetime.now().astimezone().isoformat()
-                payload = {"committed_at": timestamp, "paths": moved, "reasons": reasons}
-                if purged:
-                    payload["purged_paths"] = purged
-                file.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            timestamp = datetime.now().astimezone().isoformat()
+            payload = {"committed_at": timestamp, "paths": moved, "reasons": reasons}
+            if purged:
+                payload["purged_paths"] = purged
+            append_json_line(Path(state_path).parent / COMMIT_LOG_NAME, payload)
     state.__dict__.update(working.__dict__)
     missing_set = set(missing)
     return CommitResult(tuple(relative for relative in normalized if relative not in missing_set), tuple(missing))
@@ -365,7 +359,7 @@ def commit_folder_items(
 ) -> CommitResult:
     """整夹归档到 cosmic/delete/folder_delete，只标记 init 待重建。"""
     root = Path(root_dir).resolve()
-    working = PipelineState.from_payload(state.to_payload())
+    working = state.copy()
     source = root / folder.date_name / folder.folder_name
     manual = root / MANUAL_DELETE_RELATIVE / folder.date_name / folder.folder_name
     archive = root / "delete" / "folder_delete" / folder.date_name / folder.folder_name

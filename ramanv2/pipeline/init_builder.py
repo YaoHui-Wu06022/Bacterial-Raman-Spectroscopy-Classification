@@ -24,6 +24,7 @@ from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import TEST_ROOT_NAME
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.pipeline.lineage import apply_output_path, initialize_folder_lineage, lineage_path, load_folder_lineage, write_folder_lineage
+from ramanv2.pipeline.init_report import update_init_report_counts
 
 
 BuildMode = Literal["full", "incremental", "replace_dates"]
@@ -289,6 +290,7 @@ def build_init_datasets(
                 if progress_callback is not None:
                     progress_callback(group.date_name, processed_source_files, total_to_copy)
 
+        init_files = 0
         for group in groups:
             stats = date_stats[group.date_name]
             stats["folder_count"] += 1
@@ -296,9 +298,8 @@ def build_init_datasets(
             stats["output_files"] += len(group.files)
             if group.is_test:
                 stats["test_files"] += len(group.files)
-        source_files = output_files = sum(stats["source_files"] for stats in date_stats.values())
-        test_files = sum(stats["test_files"] for stats in date_stats.values())
-        test_folders = {group.target_name for group in groups if group.is_test}
+            else:
+                init_files += len(group.files)
         test_exports = [
             {
                 "source": group.source_id,
@@ -319,21 +320,12 @@ def build_init_datasets(
             "skipped_dates": skipped_dates,
             "date_status": date_status,
             "conflict_dates": [],
-            "source_files": source_files,
-            "output_files": output_files,
-            "init_source_files": source_files - test_files,
-            "init_output_files": output_files - test_files,
             "date_stats": date_stats,
             "init_root": str(full_root),
             "test_root": str(resolved_test_root) if resolved_test_root is not None else None,
-            "test_files": test_files,
-            "test_folders": sorted(test_folders, key=build_natural_key),
-            "test_folder_count": len(test_folders),
-            "test_source_files": test_files,
-            "test_output_files": test_files,
             "test_exports": test_exports,
-            "selected_test_folders": sorted((entry["source"] for entry in test_exports), key=build_natural_key),
         }
+        update_init_report_counts(report, init_files)
         if mode == "replace_dates":
             report["updated_folder_count"] = len(directories)
         if supplement_groups is not None:
