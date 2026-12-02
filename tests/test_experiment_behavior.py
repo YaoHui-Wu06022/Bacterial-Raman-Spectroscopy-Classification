@@ -123,6 +123,47 @@ def test_test_folder_tie_keeps_first_label():
     assert summary["correct_ratio"] == 0.5
     assert summary["folder_correct"]
 
+@pytest.mark.parametrize("prefix", ["", "AB20231221_01_"])
+def test_independent_test_samples_ten_distinct_cells(tmp_path, monkeypatch, prefix):
+    from random import Random
+
+    from ramanv2.evaluation.independent_test import _scan_test_set
+    from ramanv2.inference import spectrum_input
+
+    monkeypatch.setattr(spectrum_input, "random", Random(42))
+    folder = tmp_path / "AB"
+    folder.mkdir()
+    cell_by_filename = {}
+    for cell in range(1, 13):
+        for cell_name, repeat in ((f"cell{cell:02d}", "000"), (f"CELL{cell}", "001")):
+            filename = f"{prefix}{cell_name}_Area01_{repeat}.arc_data"
+            (folder / filename).touch()
+            cell_by_filename[filename] = cell
+
+    _, paths, _ = _scan_test_set(tmp_path)
+
+    assert len(paths) == 10
+    assert len({cell_by_filename[path.name] for path in paths}) == 10
+
+
+def test_test_sampling_keeps_same_number_from_distinct_source_folders():
+    from ramanv2.inference.spectrum_input import sample_folder_spectra
+
+    filenames = (
+        "AB20231221_01_cell1_Area01_000.arc_data",
+        "AB20231221_01_cell1_Area01_001.arc_data",
+        "AB20231221_02_cell1_Area01_000.arc_data",
+        "scan1.arc_data",
+    )
+    items = [(name, Path(name)) for name in filenames]
+
+    sampled = {name for name, _ in sample_folder_spectra(items)}
+
+    assert len(sampled) == 3
+    assert sampled.issuperset(filenames[2:])
+    assert set(sample_folder_spectra(items, limit=None)) == set(items)
+
+
 def test_independent_metrics_only_count_covered_classes(tmp_path):
     experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, False)
     test_dir = tmp_path / "test"
@@ -140,6 +181,62 @@ def test_independent_metrics_only_count_covered_classes(tmp_path):
     assert result["class_count"] == 3
     validation = evaluate_model_run(run_dir, "level_1", "cpu", train_dir)
     assert (validation / "val_eval_results.csv").is_file()
+
+
+@pytest.mark.parametrize(
+    ("hierarchical", "slot", "folders"),
+    [
+        (False, "level_1", ("A", "C")),
+        (True, "level_1", ("AA", "BA")),
+        (True, "level_2/level_2_0", ("AA", "AB", "BA")),
+    ],
+)
+def test_independent_baseline_reuses_validation_fit_and_samples(
+    tmp_path, monkeypatch, hierarchical, slot, folders
+):
+    from csv import DictReader
+
+    from ramanv2.common.file_ops import read_json
+    from ramanv2.evaluation import pca_svm
+    from ramanv2.evaluation.independent_test import evaluate_test_set
+    from ramanv2.evaluation.slot_flow import format_test_report
+
+    experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, hierarchical)
+    run_dir = experiment / slot
+    level_name = slot.split("/")[0]
+    test_dir = tmp_path / "test"
+    axis = np.linspace(400, 1800, 32)
+    for index, path in enumerate(sorted(train_dir.rglob("*.arc_data")), start=1):
+        write_arc_data(path, axis, intensity + index * np.sin(intensity / (index + 2)))
+    for folder in folders:
+        for cell in (1, 2):
+            write_arc_data(test_dir / folder / f"cell{cell}.arc_data", axis, intensity + cell)
+
+    spec = pca_svm.BaselineSpec()
+    monkeypatch.setattr(
+        pca_svm, "load_experiment_data_context", lambda source: load_experiment_data_context(source, train_dir)
+    )
+    validation = pca_svm.evaluate_baseline_run(run_dir, level_name, spec)
+    assert (validation / "metrics.json").is_file()
+    assert (run_dir / "pca_svm.joblib").is_file()
+
+    def fail_if_fitted(*args, **kwargs):
+        pytest.fail("Independent test should reuse the validation baseline")
+
+    monkeypatch.setattr(pca_svm, "_fit_baseline", fail_if_fitted)
+    report = evaluate_test_set(run_dir, "cpu", test_dir, 1, train_dir, baseline_spec=spec)
+    model_dir = Path(report["result_dir"])
+    baseline_dir = Path(report["baseline_result_dir"])
+    sample_lists = []
+    for result_dir in (model_dir, baseline_dir):
+        with (result_dir / "test_eval_results.csv").open(encoding="utf-8", newline="") as stream:
+            sample_lists.append([(row["path"], row["label_true"]) for row in DictReader(stream)])
+        metrics = read_json(result_dir / "metrics.json")
+        assert metrics["summary"]["support"] == 2
+        assert metrics["folder"]["folder_count"] == 2
+        assert (result_dir / "confusion_matrix.png").is_file()
+    assert sample_lists[0] == sample_lists[1]
+    assert "PCA-SVM" in format_test_report(report, baseline_enable=True)
 
 
 def test_level_summary_writes_parent_known_and_cascade_reports(tmp_path, monkeypatch):

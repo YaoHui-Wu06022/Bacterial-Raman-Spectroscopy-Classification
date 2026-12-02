@@ -14,7 +14,7 @@ from ramanv2.data.arc_data import (
     list_arc_data_paths,
     read_arc_data,
 )
-from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, parse_folder_prefix
+from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, is_supplement_source_dir, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.pipeline.init_builder import build_full_init
 from ramanv2.data.dataset_mapping import DatasetMapping
@@ -66,7 +66,7 @@ def scan_supplement_plan(
     errors: list[str] = []
     if root.is_dir():
         for folder in sorted(
-            (path for path in root.iterdir() if path.is_dir() and not path.name.startswith(".")),
+            (path for path in root.iterdir() if is_supplement_source_dir(path)),
             key=lambda path: build_natural_key(path.name),
         ):
             # 预检只需要计数：单次 scandir 同时统计直接光谱与嵌套光谱，避免排序和二次遍历。
@@ -186,6 +186,7 @@ def run_full_init(
 
     def record_report(report: dict[str, object]) -> None:
         working.dataset_builds["full_init"] = annotate_dataset_build(report, spec)
+        working.init_generated_dates = set(report["source_dates"])
         write_pipeline_state(state_path, working)
 
     report = build_full_init(
@@ -202,4 +203,5 @@ def run_full_init(
         state_path=state_path,
     )
     state.dataset_builds = working.dataset_builds
+    state.init_generated_dates = working.init_generated_dates
     return report

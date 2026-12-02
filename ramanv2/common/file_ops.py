@@ -140,9 +140,9 @@ def publish_directory(temp_path: Path | str, target_path: Path | str) -> Path:
 
 
 @contextmanager
-def publish_directories(directories: dict[Path, Path]):
-    """发布一组临时目录，在调用方完成登记前保留原目录备份。"""
-    pairs = [(target.resolve(), temp.resolve()) for target, temp in directories.items()]
+def publish_directories(directories: dict[Path, Path | None]):
+    """发布目录或移除指定目录，在登记完成前保留原目录备份。"""
+    pairs = [(target.resolve(), temp.resolve() if temp is not None else None) for target, temp in directories.items()]
     backups: list[tuple[Path, Path]] = []
     published: list[Path] = []
     try:
@@ -152,8 +152,9 @@ def publish_directories(directories: dict[Path, Path]):
                 backup = create_temporary_path(target)
                 rename_directory(target, backup)
                 backups.append((target, backup))
-            rename_directory(temporary, target)
-            published.append(target)
+            if temporary is not None:
+                rename_directory(temporary, target)
+                published.append(target)
         yield
     except Exception:
         for target in reversed(published):
@@ -166,7 +167,7 @@ def publish_directories(directories: dict[Path, Path]):
             remove_path(backup)
     finally:
         for _, temporary in pairs:
-            if temporary.exists():
+            if temporary is not None and temporary.exists():
                 remove_path(temporary)
 
 

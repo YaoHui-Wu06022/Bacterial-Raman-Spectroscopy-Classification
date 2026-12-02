@@ -87,9 +87,10 @@ def _read_metrics(result_dir: Path) -> dict[str, Any]:
     return json.loads((result_dir / "metrics.json").read_text(encoding="utf-8"))
 
 
-def format_test_report(report: dict[str, Any]) -> str:
-    """把独立测试结果字典格式化为可读文本。"""
-    result_dir = Path(report["result_dir"])
+def format_test_report(report: dict[str, Any], *, baseline_enable: bool = False) -> str:
+    """统一格式化模型或 PCA-SVM 的独立测试报告。"""
+    result_key = "baseline_result_dir" if baseline_enable else "result_dir"
+    result_dir = Path(report[result_key])
     metrics = _read_metrics(result_dir)
     header = (
         f"slot_dir = {report['run_dir']}  level_name = {report['level_name']}  "
@@ -98,8 +99,8 @@ def format_test_report(report: dict[str, Any]) -> str:
     return header + build_result_summary(
         metrics,
         report["level_name"],
-        "model",
-        title="模型独立测试",
+        "pca_svm" if baseline_enable else "model",
+        title="PCA-SVM 基线独立测试" if baseline_enable else "模型独立测试",
     ).rstrip()
 
 

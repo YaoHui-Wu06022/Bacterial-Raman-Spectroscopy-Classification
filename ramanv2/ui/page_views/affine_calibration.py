@@ -16,14 +16,13 @@ from ramanv2.pipeline.calibration import (
     run_date_rebuild,
     run_identity_affine,
 )
-from ramanv2.pipeline.cleaning import commit_date_items, reconcile_cleaning_records, scan_review_folders
+from ramanv2.pipeline.cleaning import reconcile_cleaning_records
 from ramanv2.pipeline.lineage import has_active_source_folders, lineage_path, load_folder_lineage
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.read_cache import cached_calibration_reports
 from ramanv2.ui.page_context import PageContext
 from ramanv2.ui.page_state import (
     INVALIDATE_CLEANING_AFFINE_DATASET,
-    INVALIDATE_CLEANING_DATASET,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     load_page_state,
@@ -183,7 +182,7 @@ def _collect_folder_changes(data_root: str, lineage_modified_ns: int) -> list[di
 
 def _render_date_rebuild_section(context: PageContext, state) -> None:
     """按日期复用已有参数，只更新对应 shift 数据。"""
-    with st.expander("按日期更新", expanded=False):
+    with st.expander("按日期更新 shift_data", expanded=False):
         render_flash("affine_date_rebuild")
         shift_date_names = [
             path.name for path in sorted(context.shift_root.glob("*"))
@@ -313,11 +312,11 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
         if not dates:
             st.info("没有可复用的日期")
             return
-        st.caption("复用已有参数，更新所选日期的 shift")
+        st.caption("复用仿射参数更新 shift_data。init 与 init_test 在「数据集获取」同步。")
         if skipped_targets:
             st.caption("缺少 cosmic 数据，暂无法更新：" + "、".join(skipped_targets))
         if update_targets and st.button(
-            f"一键更新全部待更新日期（{len(update_targets)} 个）",
+            f"更新全部待同步的 shift 日期（{len(update_targets)} 个）",
             key="affine_rebuild_pending_confirm",
             width="stretch",
         ):
@@ -353,20 +352,13 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
                     )
                 status.update(label=f"已处理 {total} 个日期", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_CLEANING_AFFINE_DATASET)
-            set_flash(
-                "affine_date_rebuild",
-                f"已更新 {len(rebuilt_dates)} 个日期的 shift（{spectrum_total} 条光谱）；"
-                "init 可到「数据集获取」更新",
-            )
+            message = f"已更新 {len(rebuilt_dates)} 个日期的 shift（{spectrum_total} 条光谱）。"
             if failures:
-                set_flash(
-                    "affine_date_rebuild",
-                    "以下日期更新失败：" + "；".join(failures),
-                    kind="error",
-                )
+                message += " 更新失败：" + "；".join(failures)
+            set_flash("affine_date_rebuild", message, kind="warning" if failures else "success")
             st.rerun()
         selected = st.selectbox("选择更新日期", dates, key="affine_rebuild_date")
-        if not st.button("更新所选日期", key="affine_rebuild_date_confirm", width="stretch"):
+        if not st.button("更新所选日期的 shift_data", key="affine_rebuild_date_confirm", width="stretch"):
             return
         try:
             with st.spinner(f"正在更新 {selected} 的 shift_data……"):
@@ -568,29 +560,4 @@ def render_affine_calibration_page(context: PageContext) -> None:
                 st.warning("；".join(str(error) for error in report["errors"]))
             if status in {"needs_review", "error"}:
                 st.error("该日期未通过校准，不能进入后续流程")
-                if st.button("整日期移除", key=f"remove-failed-calibration-{date_name}", width="stretch"):
-                    folders = scan_review_folders(context.data_root, [date_name])
-                    with st.spinner(f"正在移除失败日期 {date_name} 的全部原始光谱……"):
-                        result = commit_date_items(
-                            context.data_root,
-                            state,
-                            context.state_file,
-                            tuple(folders),
-                        )
-                    state.affine_completed_dates.discard(date_name)
-                    invalidate_ui_cache(*INVALIDATE_CLEANING_DATASET)
-                    write_page_state(context, state)
-                    if result.missing_paths:
-                        set_flash(
-                            "affine_date_rebuild",
-                            f"{len(result.missing_paths)} 条光谱已不存在，其余已移除",
-                            kind="warning",
-                        )
-                    else:
-                        set_flash(
-                            "affine_date_rebuild",
-                            f"已移除 {date_name} 的 {len(result.moved_paths)} 条原始光谱"
-                            "（小球直删，其余移入人工删除）",
-                        )
-                    st.rerun()
             _render_images(report)

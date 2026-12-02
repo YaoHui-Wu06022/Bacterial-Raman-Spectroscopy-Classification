@@ -119,7 +119,7 @@ def test_cli_handlers_and_streamlit_pages(tmp_path, monkeypatch, capsys):
             main([*command, "--help"])
         assert help_exit.value.code == 0
 
-    for key in ("\u6570\u636e\u6e05\u6d17", "\u4eff\u5c04\u6821\u51c6", "\u6570\u636e\u96c6\u83b7\u53d6", "\u7ed3\u679c\u5206\u6790", "\u6837\u672c\u63a8\u7406"):
+    for key in app.PAGE_NAMES:
         page = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20)
         page.session_state["active_page"] = key
         page.run()

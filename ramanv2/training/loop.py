@@ -30,6 +30,7 @@ from ramanv2.training.losses import (
     compute_linear_weight,
 )
 from ramanv2.training.optimizer import build_optimizer, build_scheduler
+from ramanv2.training.sampler import SourceBalancedBatchSampler
 from ramanv2.training.split import TrainTask
 from ramanv2.training.validation import evaluate_validation_loader, map_local_targets
 
@@ -99,6 +100,8 @@ def run_train_loop(
     diagnostic_written_enable = False
     try:
         for epoch in range(start_epoch, train_spec.epochs + 1):
+            if isinstance(train_loader.batch_sampler, SourceBalancedBatchSampler):
+                train_loader.batch_sampler.set_epoch(epoch)
             _apply_training_mode(model, apply_training_mode)
             _update_ema_class_weights(criterion, train_state, train_spec, epoch)
             align_weight, supcon_weight = _compute_auxiliary_weights(train_spec, epoch)

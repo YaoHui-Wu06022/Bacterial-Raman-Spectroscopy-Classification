@@ -309,6 +309,7 @@ def _mark_full_init_pending(state: PipelineState) -> None:
     report = state.dataset_builds.get("full_init")
     if isinstance(report, dict):
         report["status"] = "pending"
+        report["supplement_pending"] = True
     state.dataset_builds.pop("latest", None)
 
 

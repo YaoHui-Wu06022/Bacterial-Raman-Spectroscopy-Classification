@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+from matplotlib.artist import setp
+from matplotlib.figure import Figure
 from sklearn.metrics import classification_report, confusion_matrix
 
 from ramanv2.common.file_ops import write_json
@@ -88,18 +89,16 @@ def write_pca_scatter(
     if features is None or labels is None or features.shape[1] < 2:
         return None
     path = Path(result_dir) / "pca_scatter.png"
-    figure = plt.figure(figsize=(8, 6))
+    figure = Figure(figsize=(8, 6))
+    axis = figure.subplots()
     for class_id, class_name in enumerate(class_names):
         mask = labels == class_id
         if mask.any():
-            plt.scatter(features[mask, 0], features[mask, 1], s=12, alpha=0.6, label=class_name)
-    plt.xlabel("PC1")
-    plt.ylabel("PC2")
-    plt.title("PCA scatter")
-    plt.legend(fontsize=7, ncol=2)
-    plt.tight_layout()
+            axis.scatter(features[mask, 0], features[mask, 1], s=12, alpha=0.6, label=class_name)
+    axis.set(xlabel="PC1", ylabel="PC2", title="PCA scatter")
+    axis.legend(fontsize=7, ncol=2)
+    figure.tight_layout()
     figure.savefig(path, dpi=300)
-    plt.close(figure)
     return path
 
 
@@ -222,8 +221,10 @@ def _write_confusion_matrix(path: Path, matrix: np.ndarray, class_names: Sequenc
     )
     display_names = shorten_class_names(class_names)
     annotation_size, tick_size = resolve_confusion_matrix_font_sizes(len(display_names))
-    figure = plt.figure(figsize=resolve_confusion_matrix_figsize(display_names))
-    axis = sns.heatmap(
+    # 报告只需保存图片，直接构建画布，兼容无 GUI 的训练与 Notebook 环境。
+    figure = Figure(figsize=resolve_confusion_matrix_figsize(display_names))
+    axis = figure.subplots()
+    sns.heatmap(
         normalized,
         cmap="Blues",
         xticklabels=display_names,
@@ -233,6 +234,7 @@ def _write_confusion_matrix(path: Path, matrix: np.ndarray, class_names: Sequenc
         annot_kws={"size": annotation_size},
         square=True,
         cbar_kws={"fraction": 0.035, "pad": 0.025, "aspect": 35},
+        ax=axis,
     )
     colorbar = axis.collections[0].colorbar
     if colorbar is not None:
@@ -241,9 +243,9 @@ def _write_confusion_matrix(path: Path, matrix: np.ndarray, class_names: Sequenc
         spine.set_visible(True)
         spine.set_color("black")
         spine.set_linewidth(1.0)
-    plt.xticks(rotation=45, ha="right", fontsize=tick_size)
-    plt.yticks(rotation=0, fontsize=tick_size)
-    plt.tight_layout()
+    setp(axis.get_xticklabels(), rotation=45, ha="right", fontsize=tick_size)
+    setp(axis.get_yticklabels(), rotation=0, fontsize=tick_size)
+    figure.tight_layout()
     figure.subplots_adjust(
         left=max(
             figure.subplotpars.left,
@@ -262,4 +264,3 @@ def _write_confusion_matrix(path: Path, matrix: np.ndarray, class_names: Sequenc
             ]
         )
     figure.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close(figure)

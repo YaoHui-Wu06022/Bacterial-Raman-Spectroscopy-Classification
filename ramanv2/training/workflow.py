@@ -41,6 +41,7 @@ from ramanv2.modeling.model_spec import ModelSpec, build_model_spec
 from ramanv2.training.loop import TrainArtifacts, TrainResult, run_train_loop
 from ramanv2.training.optimizer import build_loader
 from ramanv2.training.run_context import RunContext, open_run_context
+from ramanv2.training.sampler import SourceBalancedBatchSampler
 from ramanv2.training.snapshot import save_or_validate_train_archive
 from ramanv2.training.split import (
     TrainTask,
@@ -299,10 +300,22 @@ def _run_train_task(
 ) -> TrainResult:
     """构建一个模型及其数据 loader，并执行单任务训练循环。"""
     device = _resolve_loader_device(runtime_spec)
+    train_indices = train_task.train_indices.tolist()
+    batch_sampler = None
+    if train_spec.train_loader.source_balanced_sampling_enable:
+        dataset_index = train_dataset.dataset_index
+        batch_sampler = SourceBalancedBatchSampler(
+            dataset_index.samples[train_indices].tolist(),
+            dataset_index.level_labels[train_indices, -1].tolist(),
+            train_spec.train_loader.batch_size,
+            train_spec.seed,
+        )
+        run_context.write_log("[Sampler] 按菌种、来源和测量编号组织训练 batch")
     train_loader = build_loader(
-        Subset(train_dataset, train_task.train_indices.tolist()),
+        Subset(train_dataset, train_indices),
         train_spec.train_loader,
         device,
+        batch_sampler=batch_sampler,
     )
     validation_loader = build_loader(
         Subset(validation_dataset, train_task.val_indices.tolist()),

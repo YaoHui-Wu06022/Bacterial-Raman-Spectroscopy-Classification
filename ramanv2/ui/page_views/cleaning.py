@@ -32,11 +32,9 @@ from ramanv2.pipeline.cleaning import (
     SPECIAL_FOLDER_NAMES,
     ReviewFolder,
     SpectrumItem,
-    commit_date_items,
     commit_folder_items,
     commit_paths,
     complete_folder,
-    discard_removed_date,
     discard_removed_folder,
     refresh_completed_dates,
     reconcile_cleaning_records,
@@ -174,11 +172,10 @@ def _load_current_date(
     context: PageContext,
     state: PipelineState,
     date_name: str,
-    force_enable: bool = False,
 ) -> dict[str, ReviewFolder]:
     cached = st.session_state.get(DATE_CACHE_KEY)
     cached_date = st.session_state.get(DATE_CACHE_NAME_KEY)
-    if not force_enable and cached_date == date_name and isinstance(cached, dict):
+    if cached_date == date_name and isinstance(cached, dict):
         return cached
     folders = scan_review_folders(
         context.data_root,
@@ -1043,8 +1040,7 @@ def _render_current_folder(
             state = load_page_state(context)
             _commit_current_folder(context, state, dates, catalog, current_folder)
             st.rerun()
-        row = st.columns(2)
-        if row[0].button("文件夹移除", width="stretch"):
+        if st.button("文件夹移除", width="stretch"):
             state = load_page_state(context)
             result = commit_folder_items(context.data_root, state, context.state_file, current_folder)
             if result.missing_paths:
@@ -1061,32 +1057,6 @@ def _render_current_folder(
                 )
                 write_page_state(context, state)
                 st.rerun()
-        if row[1].button("日期移除", width="stretch"):
-            state = load_page_state(context)
-            # 日期移除必须重新读取磁盘，不能使用审核过程中已把完成文件夹路径清空的页面缓存。
-            date_catalog = _load_current_date(
-                context,
-                state,
-                current_date,
-                force_enable=True,
-            )
-            result = commit_date_items(
-                context.data_root,
-                state,
-                context.state_file,
-                tuple(date_catalog.values()),
-            )
-            if result.missing_paths:
-                st.warning(f"有 {len(result.missing_paths)} 条文件不存在")
-            discard_removed_date(state.cleaning, current_date)
-            # 整日期移除后，旧的校正和 init 结果不再满足流水线门禁。
-            state.affine_completed_dates.discard(current_date)
-            state.cleaning.current_date_name = _next_pending_date(dates, state)
-            state.cleaning.current_folder_key = None
-            _clear_date_cache()
-            invalidate_ui_cache(*INVALIDATE_CLEANING_DATASET)
-            write_page_state(context, state)
-            st.rerun()
 
     items = _folder_page_items(current_folder, page_index)
     page_paths = {item.relative_path for item in items}

@@ -11,9 +11,9 @@ from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import DatasetSpec
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
-from ramanv2.pipeline import db, init_builder, supplement
-from ramanv2.pipeline.lineage import initialize_folder_lineage, load_folder_lineage
-from ramanv2.pipeline.state import PipelineState, load_pipeline_state, pipeline_state_path_for_spec, write_pipeline_state
+from ramanv2.pipeline import dataset_sync, db, init_builder, supplement
+from ramanv2.pipeline.lineage import initialize_folder_lineage, load_folder_lineage, record_manual_move, write_folder_lineage
+from ramanv2.pipeline.state import PipelineState, invalidate_downstream, load_pipeline_state, pipeline_state_path_for_spec, write_pipeline_state
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def init_paths(tmp_path):
     for root in (spec.cosmic_dir, spec.shift_dir):
         for group in ("A1", "B1"):
             write_arc_data(root / date / group / "cell1.arc_data", axis, axis)
-    write_json(spec.shift_dir / date / "shift" / "affine.json", {"status": "manual_approved"})
+    write_json(spec.shift_dir / date / "shift" / "affine.json", {"status": "manual_approved", "scale": 1.0, "offset": 0.0})
     extra = tmp_path / "extra"
     write_arc_data(extra / "cell1.arc_data", axis, axis)
     plan = supplement.SupplementPlan(
@@ -99,6 +99,123 @@ def test_full_init_stages_supplements_and_records_results(init_paths):
     assert state.dataset_builds["full_init"] == report
     lineage = load_folder_lineage(spec.cosmic_dir)
     assert Path(lineage["folders"][selection[0]]["outputs"]["test"]).is_dir()
+
+
+def test_date_update_publishes_test_only_date_and_is_repeatable(init_paths, monkeypatch):
+    spec, state, path, plan, _ = init_paths
+    date = "20240101"
+    sources = [f"{date}/A1", f"{date}/B1"]
+    supplement.run_full_init(spec, state, path, None, selected_test_folders=sources, plan=plan)
+    name = "cell2.arc_data"
+    axis = np.linspace(400, 1800, 16)
+    for root in (spec.cosmic_dir, spec.shift_dir):
+        write_arc_data(root / sources[0] / name, axis, axis)
+    lineage = load_folder_lineage(spec.cosmic_dir)
+    lineage["folders"][sources[0]]["init_pending"] = True
+    write_folder_lineage(spec.cosmic_dir, lineage)
+    invalidate_downstream(state, [date])
+    renamed = []
+    rename = file_ops.rename_directory
+
+    def record_rename(source, target):
+        renamed.append(target)
+        return rename(source, target)
+
+    monkeypatch.setattr(file_ops, "rename_directory", record_rename)
+    for index in range(2):
+        renamed.clear()
+        result = dataset_sync.run_date_dataset_update(
+            spec.cosmic_dir, spec.shift_dir, spec.init_dir, None, state, path, [date],
+            hierarchy=spec.hierarchy,
+        )
+        report = load_pipeline_state(path).dataset_builds["full_init"]
+        assert report["status"] == "ready"
+        assert not report["pending_dates"]
+        assert result["spectrum_count"] == report["test_files"] == 3
+        assert report["date_stats"][date]["folder_count"] == 2
+        assert set(report["selected_test_folders"]) == set(sources)
+        assert [row["status"] for row in dataset_sync.collect_date_update_candidates(
+            spec.cosmic_dir, spec.shift_dir, spec.init_dir, report,
+        )] == ["ready"]
+        assert (spec.init_dir / "G" / "A20230101_01" / "cell1.arc_data").exists()
+        assert not load_folder_lineage(spec.cosmic_dir)["folders"][sources[0]]["init_pending"]
+        if index == 0:
+            assert renamed and all(target.parent == spec.init_test_dir for target in renamed)
+        else:
+            assert not renamed
+
+
+def test_date_update_does_not_reintroduce_removed_source_and_rolls_back(init_paths, monkeypatch):
+    spec, state, path, _, selection = init_paths
+    date = "20240101"
+    first = f"{date}/A1"
+    removed = f"{first}/cell1.arc_data"
+    run_full_init_fixture(init_paths)
+    (spec.cosmic_dir / removed).unlink()
+    record_manual_move(spec.cosmic_dir, [removed], "folder_remove")
+    invalidate_downstream(state, [date])
+    write_pipeline_state(path, state)
+    old_database = path.read_bytes()
+    old_init = spec.init_dir / "G" / "A20240101_01" / "cell1.arc_data"
+    assert old_init.is_file()
+
+    def fail_state_write(*args):
+        write_pipeline_state(*args)
+        raise RuntimeError("forced failure")
+
+    def update():
+        return dataset_sync.run_date_dataset_update(
+            spec.cosmic_dir, spec.shift_dir, spec.init_dir, None, state, path, [date],
+            hierarchy=spec.hierarchy,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset_sync, "write_pipeline_state", fail_state_write)
+        with pytest.raises(RuntimeError, match="forced failure"):
+            update()
+    assert old_init.is_file()
+    assert path.read_bytes() == old_database
+
+    update()
+    assert not old_init.exists()
+    report = load_pipeline_state(path).dataset_builds["full_init"]
+    assert report["status"] == "ready"
+    assert report["selected_test_folders"] == selection
+    record = load_folder_lineage(spec.cosmic_dir)["folders"][first]
+    assert not record["init_pending"]
+    assert record["outputs"]["init"] is None
+
+
+def test_date_update_keeps_other_source_number_and_supplement_pending(init_paths):
+    spec, state, path, plan, _ = init_paths
+    date, new_date = "20240101", "20240102"
+    old_test = f"{date}/A2"
+    new_test = f"{new_date}/B1"
+    axis = np.linspace(400, 1800, 16)
+    for root in (spec.cosmic_dir, spec.shift_dir):
+        write_arc_data(root / old_test / "cell1.arc_data", axis, axis)
+    supplement.run_full_init(spec, state, path, None, selected_test_folders=[old_test], plan=plan)
+    saved_test = spec.init_test_dir / "A20240101_02" / "cell1.arc_data"
+    assert saved_test.is_file()
+
+    removed = f"{date}/A1/cell1.arc_data"
+    (spec.cosmic_dir / removed).unlink()
+    (spec.shift_dir / removed).unlink()
+    for root in (spec.cosmic_dir, spec.shift_dir):
+        write_arc_data(root / new_test / "cell1.arc_data", axis, axis)
+    write_json(spec.shift_dir / new_date / "shift" / "affine.json", {"status": "manual_approved", "scale": 1, "offset": 0})
+    invalidate_downstream(state, [date])
+    state.dataset_builds["full_init"]["supplement_pending"] = True
+    result = dataset_sync.run_date_dataset_update(
+        spec.cosmic_dir, spec.shift_dir, spec.init_dir, None, state, path, [date, new_date], [new_test],
+        hierarchy=spec.hierarchy,
+    )
+    report = load_pipeline_state(path).dataset_builds["full_init"]
+    assert result["updated_folder_count"] == 2
+    assert saved_test.is_file()
+    assert {entry["target"] for entry in report["test_exports"]} == {"A20240101_02", "B20240102_01"}
+    assert report["status"] == "pending"
+    assert report["supplement_pending"] and not report["pending_dates"]
 
 
 @pytest.mark.parametrize("failure_step", ["supplement", "second_target", "state"])

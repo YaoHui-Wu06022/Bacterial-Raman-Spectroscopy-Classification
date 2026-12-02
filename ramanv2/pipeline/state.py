@@ -184,6 +184,14 @@ def _read_dict(value: object, name: str) -> dict[str, dict[str, object]]:
     return result
 
 
+def set_full_init_pending_dates(report: dict, dates: set[str]) -> None:
+    """只结清已发布日期，保留补充数据的全量重建状态。"""
+    if report.get("status") == "pending" and not report.get("pending_dates"):
+        report["supplement_pending"] = True
+    report["pending_dates"] = sorted(dates)
+    report["status"] = "pending" if dates or report.get("supplement_pending") else "ready"
+
+
 def invalidate_downstream(
     state: PipelineState,
     date_names: list[str] | tuple[str, ...] | set[str],
@@ -194,8 +202,7 @@ def invalidate_downstream(
         state.init_generated_dates.difference_update(dates)
         report = state.dataset_builds.get("full_init")
         if isinstance(report, dict):
-            report["status"] = "pending"
-            report["pending_dates"] = sorted(set(report.get("pending_dates", [])) | dates)
+            set_full_init_pending_dates(report, set(report.get("pending_dates", [])) | dates)
         state.dataset_builds.pop("latest", None)
     return {"invalidated_dates": sorted(dates)}
 
@@ -207,5 +214,6 @@ __all__ = [
     "PipelineState",
     "invalidate_downstream",
     "load_pipeline_state",
+    "set_full_init_pending_dates",
     "write_pipeline_state",
 ]

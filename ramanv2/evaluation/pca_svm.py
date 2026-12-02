@@ -1,18 +1,26 @@
-"""PCA-SVM 验证集 baseline。"""
+"""验证集与独立测试共用的 PCA-SVM 基线。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from pickle import UnpicklingError
+from tempfile import TemporaryDirectory
 from typing import Sequence
 
+import joblib
 import numpy as np
+from sklearn import __version__ as sklearn_version
 from sklearn.decomposition import PCA
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-from ramanv2.experiments.run_context import BASELINE_VAL_RESULT_DIR_NAME
+from ramanv2.common.file_ops import publish_directories, publish_file
+from ramanv2.data.arc_data import load_arc_intensity
 from ramanv2.data.runtime.input import InputPreprocessor
+from ramanv2.evaluation.metrics_report import write_baseline_report, write_pca_scatter
 from ramanv2.experiments.data_context import (
     ExperimentDataContext,
     load_experiment_data_context,
@@ -20,7 +28,10 @@ from ramanv2.experiments.data_context import (
     resolve_run_class_ids,
     resolve_run_entry,
 )
-from ramanv2.evaluation.metrics_report import write_baseline_report, write_pca_scatter
+from ramanv2.experiments.run_context import BASELINE_VAL_RESULT_DIR_NAME
+
+
+_BASELINE_MODEL_FILE_NAME = "pca_svm.joblib"
 
 
 @dataclass(frozen=True)
@@ -52,53 +63,107 @@ def evaluate_baseline_run(
     train_indices = _select_class_indices(context, context.train_indices, level_name, class_ids)
     validation_indices = _select_class_indices(context, context.validation_indices, level_name, class_ids)
     class_names = [context.dataset_index.get_class_names(level_name)[index] for index in class_ids]
-    train_features, train_labels, validation_labels, predictions, pca = _fit_predict(
-        context,
-        level_name,
-        train_indices,
-        validation_indices,
-        class_ids,
-        spec,
+    train_features, train_labels = _extract_features(
+        context, train_indices, level_name, class_ids, spec.all_channels_enable
     )
+    validation_features, validation_labels = _extract_features(
+        context, validation_indices, level_name, class_ids, spec.all_channels_enable
+    )
+    baseline = _fit_baseline(train_features, train_labels, spec)
+    predictions = baseline.predict(validation_features)
+    train_pca = baseline[:-1].transform(train_features)
     result_dir = run_entry.run_dir / BASELINE_VAL_RESULT_DIR_NAME
-    output_dir = write_baseline_report(result_dir, class_names, validation_labels, predictions)
-    _write_pca_summary(output_dir, pca)
-    write_pca_scatter(output_dir, train_features, train_labels, class_names)
-    return output_dir
+    fit_key = _compute_fit_key(context, level_name, train_indices, class_ids, spec)
+    with TemporaryDirectory(dir=run_entry.run_dir) as temporary:
+        staged_dir = Path(temporary) / result_dir.name
+        write_baseline_report(staged_dir, class_names, validation_labels, predictions)
+        _write_pca_summary(staged_dir, baseline.named_steps["pca"])
+        write_pca_scatter(staged_dir, train_pca, train_labels, class_names)
+        with publish_directories({result_dir: staged_dir}):
+            _save_baseline(run_entry.run_dir / _BASELINE_MODEL_FILE_NAME, fit_key, baseline)
+    return result_dir
 
 
-def _fit_predict(
+def predict_baseline_test(
+    context: ExperimentDataContext,
+    run_dir: Path,
+    level_name: str,
+    class_ids: Sequence[int],
+    sample_paths: Sequence[Path],
+    spec: BaselineSpec,
+) -> np.ndarray:
+    """在调用方已抽取的独立测试谱上预测，复用训练条件一致的拟合产物。"""
+    train_indices = _select_class_indices(context, context.train_indices, level_name, class_ids)
+    fit_key = _compute_fit_key(context, level_name, train_indices, class_ids, spec)
+    model_path = run_dir / _BASELINE_MODEL_FILE_NAME
+    baseline = _load_baseline(model_path, fit_key)
+    if baseline is None:
+        train_features, train_labels = _extract_features(
+            context, train_indices, level_name, class_ids, spec.all_channels_enable
+        )
+        baseline = _fit_baseline(train_features, train_labels, spec)
+        _save_baseline(model_path, fit_key, baseline)
+
+    preprocessor = InputPreprocessor(context.input_spec, "cpu")
+    test_features = np.stack(
+        [
+            _extract_spectrum_features(preprocessor, load_arc_intensity(path), spec.all_channels_enable)
+            for path in sample_paths
+        ]
+    )
+    return baseline.predict(test_features)
+
+
+def _fit_baseline(features: np.ndarray, labels: np.ndarray, spec: BaselineSpec) -> Pipeline:
+    """仅用训练数据拟合标准化器、PCA 和 SVM。"""
+    components = spec.pca_components
+    if isinstance(components, int):
+        components = min(components, *features.shape)
+    baseline = make_pipeline(
+        StandardScaler(),
+        PCA(n_components=components, random_state=spec.random_state),
+        SVC(C=spec.svm_c, kernel=spec.svm_kernel, gamma=spec.svm_gamma),
+    )
+    return baseline.fit(features, labels)
+
+
+def _compute_fit_key(
     context: ExperimentDataContext,
     level_name: str,
     train_indices: np.ndarray,
-    validation_indices: np.ndarray,
     class_ids: Sequence[int],
     spec: BaselineSpec,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, PCA]:
-    """提取特征后完成标准化、PCA、SVM 训练与验证预测。"""
-    train_features, train_labels = _extract_features(
-        context,
-        train_indices,
-        level_name,
-        class_ids,
-        spec.all_channels_enable,
-    )
-    validation_features, validation_labels = _extract_features(
-        context,
-        validation_indices,
-        level_name,
-        class_ids,
-        spec.all_channels_enable,
-    )
-    scaler = StandardScaler()
-    train_standard = scaler.fit_transform(train_features)
-    validation_standard = scaler.transform(validation_features)
-    pca = PCA(n_components=spec.pca_components, random_state=spec.random_state)
-    train_pca = pca.fit_transform(train_standard)
-    validation_pca = pca.transform(validation_standard)
-    svm = SVC(C=spec.svm_c, kernel=spec.svm_kernel, gamma=spec.svm_gamma)
-    svm.fit(train_pca, train_labels)
-    return train_pca, train_labels, validation_labels, svm.predict(validation_pca), pca
+) -> str:
+    """对训练划分、类别顺序和原始强度做指纹，识别同路径下改过的光谱。"""
+    settings = (sklearn_version, context.input_spec, level_name, tuple(class_ids), spec)
+    digest = sha256(repr(settings).encode("utf-8"))
+    level_index = context.dataset_index.head_name_to_idx[level_name]
+    digest.update(train_indices.tobytes())
+    digest.update(context.dataset_index.level_labels[train_indices, level_index].tobytes())
+    for index in train_indices:
+        intensity = context.dataset_index.get_raw_intensity(int(index))
+        digest.update(intensity.size.to_bytes(8, "little"))
+        digest.update(intensity.tobytes())
+    return digest.hexdigest()
+
+
+def _load_baseline(path: Path, fit_key: str) -> Pipeline | None:
+    """仅加载模型槽位内由本项目生成的基线；缺失或损坏时由调用方重新拟合。"""
+    try:
+        saved = joblib.load(path)
+    except (AttributeError, EOFError, ImportError, OSError, UnpicklingError, ValueError):
+        return None
+    if isinstance(saved, dict) and saved.get("fit_key") == fit_key:
+        return saved.get("baseline")
+    return None
+
+
+def _save_baseline(path: Path, fit_key: str, baseline: Pipeline) -> None:
+    """完整保存拟合管道后再替换槽位内的旧产物。"""
+    with TemporaryDirectory(dir=path.parent) as temporary:
+        staged_path = Path(temporary) / path.name
+        joblib.dump({"fit_key": fit_key, "baseline": baseline}, staged_path)
+        publish_file(staged_path, path)
 
 
 def _extract_features(
@@ -116,16 +181,22 @@ def _extract_features(
     labels: list[int] = []
     for sample_index in indices:
         global_label = int(context.dataset_index.level_labels[sample_index, level_index])
-        if global_label not in local_by_global:
-            continue
-        values = preprocessor.preprocess_intensity(
-            context.dataset_index.get_raw_intensity(int(sample_index))
-        )[0].cpu().numpy()
-        features.append(values.reshape(-1) if all_channels_enable else values[0])
+        intensity = context.dataset_index.get_raw_intensity(int(sample_index))
+        features.append(_extract_spectrum_features(preprocessor, intensity, all_channels_enable))
         labels.append(local_by_global[global_label])
     if not features:
         raise RuntimeError("筛选后没有有效样本")
     return np.stack(features), np.asarray(labels, dtype=np.int64)
+
+
+def _extract_spectrum_features(
+    preprocessor: InputPreprocessor,
+    intensity: np.ndarray,
+    all_channels_enable: bool,
+) -> np.ndarray:
+    """复用确定性光谱预处理，按基线配置选择主通道或全部通道。"""
+    values = preprocessor.preprocess_intensity(intensity)[0].cpu().numpy()
+    return values.reshape(-1) if all_channels_enable else values[0]
 
 
 def _select_class_indices(

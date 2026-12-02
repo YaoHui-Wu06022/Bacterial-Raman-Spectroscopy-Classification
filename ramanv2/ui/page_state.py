@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import streamlit as st
 
 from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
-from ramanv2.pipeline.lineage import lineage_path, load_pipeline_progress
+from ramanv2.pipeline.lineage import load_pipeline_progress
 from ramanv2.ui.page_context import PageContext
 
 
@@ -84,21 +82,24 @@ def render_action_error(label: str, error: Exception) -> None:
 
 @st.cache_data(show_spinner=False)
 def _cached_pipeline_progress(
-    data_root: str, state_path: str, state_modified_ns: int, lineage_modified_ns: int,
+    data_root: str, state_path: str, revision: int,
 ) -> PipelineState:
     """缓存同一 SQLite 版本下的流水线门禁。"""
     return load_pipeline_progress(data_root, state_path)
 
 
+def pipeline_revision(context: PageContext) -> int:
+    """流程状态、来源走向和默认名单存于同一 SQLite 文件。"""
+    state_file = context.state_file
+    return state_file.stat().st_mtime_ns if state_file.is_file() else 0
+
+
 def load_page_state(context: PageContext) -> PipelineState:
     """读取业务门禁；数据库变更后自动失效页面缓存。"""
-    state_file = context.state_file
-    lineage_file = lineage_path(context.data_root)
     return _cached_pipeline_progress(
         str(context.data_root.resolve()),
-        str(state_file),
-        state_file.stat().st_mtime_ns if state_file.is_file() else 0,
-        lineage_file.stat().st_mtime_ns if lineage_file.is_file() else 0,
+        str(context.state_file),
+        pipeline_revision(context),
     )
 
 

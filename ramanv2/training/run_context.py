@@ -9,6 +9,7 @@ from typing import TextIO
 
 from ramanv2.experiments.run_context import (
     ANALYSIS_RESULT_DIR_NAME,
+    BASELINE_TEST_RESULT_DIR_NAME,
     BASELINE_VAL_RESULT_DIR_NAME,
     CHECKPOINT_FILE_NAME,
     DIAGNOSTIC_FILE_NAME,
@@ -81,6 +82,7 @@ def _clear_derived_results(run_dir: Path) -> None:
     for name in (
         VAL_RESULT_DIR_NAME,
         BASELINE_VAL_RESULT_DIR_NAME,
+        BASELINE_TEST_RESULT_DIR_NAME,
         TEST_RESULT_DIR_NAME,
         ANALYSIS_RESULT_DIR_NAME,
     ):

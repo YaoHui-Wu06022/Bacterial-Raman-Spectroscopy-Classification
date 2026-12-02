@@ -63,10 +63,15 @@ def write_shared_config(path: Path | str, config: Config) -> None:
     write_yaml_dict(path, config.to_dict())
 
 
+def _restore_optional_training_defaults(values: Mapping[str, Any]) -> dict[str, Any]:
+    """旧快照缺少采样开关时保留原来的随机采样。"""
+    return {"source_balanced_sampling_use": False, **values}
+
+
 def assert_shared_compatible(config: Config, shared_values: Mapping[str, Any]) -> None:
     """确认当前完整配置与实验根已有快照一致。"""
     validate_label_schema(shared_values)
-    shared = dict(shared_values)
+    shared = _restore_optional_training_defaults(shared_values)
     current = config.to_dict()
     mismatches = [
         f"{key}: {shared.get(key)!r} != {value!r}"
@@ -89,7 +94,9 @@ def load_run_snapshot(
         raise FileNotFoundError(f"缺少实验配置快照：{shared_path}")
     values = read_yaml_dict(shared_path)
     validate_label_schema(values)
-    return RunSnapshot(build_config(values), experiment_path, run_path)
+    return RunSnapshot(
+        build_config(_restore_optional_training_defaults(values)), experiment_path, run_path
+    )
 
 
 def resolve_experiment_dir(

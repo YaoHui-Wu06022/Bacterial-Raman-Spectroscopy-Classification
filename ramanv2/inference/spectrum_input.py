@@ -17,14 +17,17 @@ from ramanv2.spectra.bad_bands import build_valid_mask
 
 
 INFERENCE_SAMPLES_PER_FOLDER = 10
-_CELL_NAME_PATTERN = re.compile(r"^cell(\d+)", re.IGNORECASE)
+_CELL_NAME_PATTERN = re.compile(r"(?:^|_)cell(\d+)", re.IGNORECASE)
 
 
 def _cell_key(file_name: str) -> str:
-    """提取 cell 编号作为去重键；非 cell 文件按文件名独立成组。"""
+    """按来源和 cell 编号去重；非 cell 文件按文件名独立成组。"""
     stem = Path(file_name).stem
-    match = _CELL_NAME_PATTERN.match(stem)
-    return f"cell{int(match.group(1))}" if match else stem.lower()
+    match = _CELL_NAME_PATTERN.search(stem)
+    if match is None:
+        return stem.lower()
+    cell_prefix = stem[:match.start(1)].lower()
+    return f"{cell_prefix}{int(match.group(1))}"
 
 
 def sample_folder_spectra(

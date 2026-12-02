@@ -521,36 +521,6 @@ def _record_has_data(root: Path, record: dict[str, object]) -> bool:
     return (root / date_name / folder_name).is_dir()
 
 
-def clear_test_routes(
-    data_root: Path | str,
-    source_ids: list[str] | tuple[str, ...] | set[str],
-) -> dict[str, object]:
-    """清除指定文件夹的 test 分流，保留已有 init 产物。"""
-    payload = load_folder_lineage(data_root)
-    folders = payload.get("folders", {})
-    if not isinstance(folders, dict):
-        return {"cleared": [], "count": 0}
-    now = datetime.now(timezone.utc).isoformat()
-    cleared = []
-    for source_id in sorted(set(str(value) for value in source_ids)):
-        record = folders.get(source_id)
-        if not isinstance(record, dict):
-            continue
-        outputs = record.get("outputs")
-        if not isinstance(outputs, dict) or not outputs.get("test"):
-            continue
-        outputs["test"] = None
-        record.setdefault("history", []).append(
-            {"operation": "test_route_cleared", "recorded_at": now}
-        )
-        record["updated_at"] = now
-        cleared.append(source_id)
-    if cleared:
-        payload["updated_at"] = now
-        write_folder_lineage(data_root, payload)
-    return {"cleared": cleared, "count": len(cleared)}
-
-
 def _record_reviewed(record: dict[str, object]) -> bool:
     """文件夹是否已完成清洗审核；旧记录没有 reviewed 时沿用原状态推断。"""
     if record.get("folder_status") == "folder_deleted":
@@ -747,7 +717,6 @@ def _move_folder_contents(source_folder: Path, target_folder: Path) -> list[tupl
 __all__ = [
     "FOLDER_DELETE_RELATIVE",
     "apply_output_path",
-    "clear_test_routes",
     "has_active_source_folders",
     "initialize_folder_lineage",
     "lineage_path",

@@ -27,7 +27,7 @@ from ramanv2.pipeline.init_builder import build_test_folder, build_spectrum_fold
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.plots.prefix import build_prefix_plots_for_groups
 from ramanv2.data.profiles import TEST_ROOT_NAME
-from ramanv2.pipeline.state import PipelineState, invalidate_downstream, write_pipeline_state
+from ramanv2.pipeline.state import PipelineState, invalidate_downstream, set_full_init_pending_dates, write_pipeline_state
 
 
 def run_affine_calibration(
@@ -189,16 +189,15 @@ def run_folder_offset(
                     stats[key] += change
             if isinstance(previous.get("count"), dict):
                 previous["count"]["file_count"] += change
-            payload = load_folder_lineage(root)
-            payload["folders"][source_id]["init_pending"] = False
-            write_folder_lineage(root, payload)
-            pending = set(previous.get("pending_dates", []))
-            if not any(record.get("date") == date_name and record.get("init_pending") for record in payload["folders"].values()):
-                pending.discard(date_name)
-                working.init_generated_dates.add(date_name)
-            previous["pending_dates"] = sorted(pending)
-            previous["status"] = "pending" if pending else "ready"
             build_prefix_plots_for_groups(init_root, figure_root, plot_groups)
+        payload = load_folder_lineage(root)
+        payload["folders"][source_id]["init_pending"] = False
+        write_folder_lineage(root, payload)
+        pending = set(previous.get("pending_dates", []))
+        if not any(record["date"] == date_name and record.get("init_pending") for record in payload["folders"].values()):
+            pending.discard(date_name)
+            working.init_generated_dates.add(date_name)
+        set_full_init_pending_dates(previous, pending)
         working.dataset_builds.pop("affine_compensations", None)
         write_pipeline_state(state_file, working)
     state.__dict__.update(working.__dict__)

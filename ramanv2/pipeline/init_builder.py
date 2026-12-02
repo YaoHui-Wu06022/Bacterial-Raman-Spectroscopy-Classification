@@ -12,12 +12,13 @@ from typing import Callable, Literal, Mapping
 
 from ramanv2.data.arc_data import (
     has_arc_data,
+    is_arc_data_name,
     list_arc_data_paths,
     parse_raw_arc_data,
 )
 from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, DATE_PATTERN, SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
-from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, publish_directory, read_json, remove_path
+from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, publish_directory, read_json
 from ramanv2.data.count import summarize_dataset
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import TEST_ROOT_NAME
@@ -41,6 +42,10 @@ class _SourceGroup:
     @property
     def genus(self) -> str:
         return str(self.level_values.get("level_1", ""))
+
+    @property
+    def source_id(self) -> str:
+        return f"{self.date_name}/{self.source_name}"
 
 
 class InitBuildConflictError(FileExistsError):
@@ -130,7 +135,7 @@ def build_spectrum_folder(source_folder: Path, target_folder: Path, filenames: s
     temporary.mkdir()
     try:
         for path in files:
-            _copy_source_file(path, [temporary / path.name])
+            _copy_source_file(path, temporary / path.name)
         publish_directory(temporary, target)
     finally:
         if temporary.exists():
@@ -154,8 +159,10 @@ def build_init_datasets(
     supplement_groups: tuple[tuple[Path, Path], ...] | None = None,
     record_report: Callable[[dict[str, object]], None] | None = None,
     state_path: Path | None = None,
+    previous_test_targets: Mapping[str, str] | None = None,
+    protected_init_folders: tuple[str, ...] = (),
 ) -> dict[str, object]:
-    """按批准日期构建 init；replace_dates 仅替换已生成日期及已导出的测试组。"""
+    """构建 init；按日期发布只替换有变化的来源组。"""
     if mode not in {"full", "incremental", "replace_dates"}:
         raise ValueError("mode 必须是 full、incremental 或 replace_dates")
     if mode == "replace_dates" and date_names is None:
@@ -192,62 +199,46 @@ def build_init_datasets(
         str(item).replace("\\", "/") for item in selected_test_folders
     }
     cosmic_root = source_root.parent / "cosmic_data"
-    # 旧测试组名仅用于 replace_dates 清理已存在的旧测试目录，不再参与命名。
-    test_target_names = {
-        source_id: Path(record["outputs"]["test"]).name
-        for source_id, record in load_folder_lineage(cosmic_root)["folders"].items()
-        if record.get("outputs", {}).get("test")
-    } if mode == "replace_dates" else {}
+    has_cosmic = cosmic_root.is_dir()
     for date_name in eligible_dates:
-        groups.extend(
-            _collect_source_groups(
-                source_root / date_name,
-                hierarchy,
-                selected_keys,
-            )
-        )
-    if cosmic_root.is_dir():
-        # cosmic 活动区是准据；不能因旧 shift 或旧走向记录让已删谱回流。
-        active_groups = []
-        for group in groups:
-            files = tuple(path for path in group.files if (cosmic_root / group.date_name / group.source_name / path.name).is_file())
-            if files:
-                active_groups.append(replace(group, files=files))
-        groups = active_groups
+        groups.extend(_collect_source_groups(
+            source_root / date_name, hierarchy, selected_keys,
+            cosmic_date=cosmic_root / date_name if has_cosmic else None,
+        ))
     if not publish_test_enable:
         groups = [group for group in groups if not group.is_test]
-    if not groups:
+    if not groups and (mode != "replace_dates" or not eligible_dates):
         raise ValueError("没有可发布的来源组：请检查 shift、affine 与测试集选择")
+
     destination_roots = {"__all__": full_root}
     if resolved_test_root is not None:
         destination_roots["__test__"] = resolved_test_root
-    replaced_init_dirs: list[Path] = []
-    replaced_test_names: set[str] = set()
+    replaced: set[Path] = set()
     if mode == "replace_dates":
-        replaced_init_dirs = [
-            path.relative_to(full_root)
-            for path in full_root.glob("*/*")
+        test_targets = previous_test_targets or {}
+        training_targets = {
+            source_id: Path(path).name
+            for source_id, record in load_folder_lineage(cosmic_root)["folders"].items()
+            if record["date"] in eligible_dates and (path := record.get("outputs", {}).get("init"))
+        }
+        groups = _keep_target_names(groups, {**training_targets, **test_targets})
+        old_test_names = set(test_targets.values())
+        init_pattern = "*/" * hierarchy.directory_depth + "*"
+        replaced.update(
+            path for path in full_root.glob(init_pattern)
             if path.is_dir() and (match := CANONICAL_FOLDER_PATTERN.fullmatch(path.name))
             and match.group(2) in eligible_dates
-        ]
-        if not replaced_init_dirs:
-            destination_roots.pop("__all__", None)
-        if resolved_test_root is not None:
-            replaced_test_names = {
-                name for key in selected_keys
-                if "/" in key and key.split("/", 1)[0] in eligible_dates
-                for name in [test_target_names.get(key, key.split("/", 1)[1])]
-                if (resolved_test_root / name).is_dir()
-            }
-            if any(Path(name).name != name or name in {".", ".."} for name in replaced_test_names):
-                raise ValueError("无效的 init_test 输出文件夹")
-            if not replaced_test_names:
-                destination_roots.pop("__test__", None)
-        groups = [
-            group for group in groups
-            if (group.is_test and f"{group.date_name}/{group.source_name}" in test_target_names)
-            or (not group.is_test and replaced_init_dirs)
-        ]
+        )
+        replaced.difference_update(full_root / path for path in protected_init_folders)
+        if resolved_test_root is not None and resolved_test_root.is_dir():
+            replaced.update(
+                path for path in resolved_test_root.iterdir()
+                if path.is_dir() and (
+                    path.name in old_test_names
+                    or ((match := CANONICAL_FOLDER_PATTERN.fullmatch(path.name)) is not None
+                        and match.group(2) in eligible_dates)
+                )
+            )
     _validate_test_group_targets(groups)
     if mode == "incremental":
         conflicts = _find_incremental_conflicts(eligible_dates, groups, destination_roots, hierarchy)
@@ -255,48 +246,63 @@ def build_init_datasets(
             raise InitBuildConflictError(conflicts)
 
     temporary_roots = _create_temporary_roots(destination_roots, mode)
-    source_files = 0
-    output_files = 0
     date_stats: dict[str, dict[str, int]] = {
         date_name: {"source_files": 0, "output_files": 0, "folder_count": 0, "test_files": 0}
         for date_name in eligible_dates
     }
-    test_files = 0
-    test_folders: set[str] = set()
-    total_source_files = sum(len(group.files) for group in groups)
     processed_source_files = 0
     try:
-        if mode == "replace_dates":
-            for relative in replaced_init_dirs:
-                remove_path(temporary_roots["__all__"] / relative)
-            for name in replaced_test_names:
-                remove_path(temporary_roots["__test__"] / name)
-        plans = [(group, _resolve_destinations(group, temporary_roots, hierarchy)) for group in groups]
+        directories = {target: None for target in sorted(replaced)}
+        copies = {}
+        targets: set[Path] = set()
+        for group in groups:
+            kind = "__test__" if group.is_test else "__all__"
+            if kind not in destination_roots:
+                raise ValueError("测试目录需要配置 test_root")
+            relative = _target_relative(group, hierarchy)
+            target = destination_roots[kind] / relative
+            if target in targets:
+                raise InitBuildConflictError([str(target)])
+            targets.add(target)
+            staged = temporary_roots[kind] / relative
+            if mode == "replace_dates":
+                if target.exists() and target not in replaced:
+                    raise InitBuildConflictError([str(target)])
+                if spectrum_file_entries(target) == _file_entries(group.files):
+                    directories.pop(target, None)
+                else:
+                    directories[target] = staged
+                    copies[staged] = group
+            else:
+                copies[staged] = group
+
+        total_to_copy = sum(len(group.files) for group in copies.values())
         with ThreadPoolExecutor(max_workers=_copy_worker_count()) as executor:
             futures = {
-                executor.submit(_copy_group_files, group, destinations): group
-                for group, destinations in plans
+                executor.submit(_copy_group_files, group, target): group
+                for target, group in copies.items()
             }
             for future in as_completed(futures):
+                future.result()
                 group = futures[future]
-                counts = future.result()
-                date_stats[group.date_name]["folder_count"] += 1
-                date_stats[group.date_name]["source_files"] += len(group.files)
-                source_files += len(group.files)
-                for target_name, count in counts.items():
-                    output_files += count
-                    date_stats[group.date_name]["output_files"] += count
-                    if target_name == "__test__":
-                        test_files += count
-                        test_folders.add(group.target_name)
-                        date_stats[group.date_name]["test_files"] += count
                 processed_source_files += len(group.files)
                 if progress_callback is not None:
-                    progress_callback(group.date_name, processed_source_files, total_source_files)
+                    progress_callback(group.date_name, processed_source_files, total_to_copy)
+
+        for group in groups:
+            stats = date_stats[group.date_name]
+            stats["folder_count"] += 1
+            stats["source_files"] += len(group.files)
+            stats["output_files"] += len(group.files)
+            if group.is_test:
+                stats["test_files"] += len(group.files)
+        source_files = output_files = sum(stats["source_files"] for stats in date_stats.values())
+        test_files = sum(stats["test_files"] for stats in date_stats.values())
+        test_folders = {group.target_name for group in groups if group.is_test}
         test_exports = [
             {
-                "source": f"{group.date_name}/{group.source_name or group.source_dir.name}",
-                "source_name": group.source_name or group.source_dir.name,
+                "source": group.source_id,
+                "source_name": group.source_name,
                 "target": group.target_name,
                 "genus": group.genus,
                 "date": group.date_name,
@@ -326,8 +332,10 @@ def build_init_datasets(
             "test_source_files": test_files,
             "test_output_files": test_files,
             "test_exports": test_exports,
-            "selected_test_folders": sorted(selected_keys or set(), key=build_natural_key),
+            "selected_test_folders": sorted((entry["source"] for entry in test_exports), key=build_natural_key),
         }
+        if mode == "replace_dates":
+            report["updated_folder_count"] = len(directories)
         if supplement_groups is not None:
             report["supplement"] = _copy_supplement_groups(
                 temporary_roots["__all__"], supplement_groups
@@ -338,40 +346,49 @@ def build_init_datasets(
         metadata_paths = [lineage_path(cosmic_root)] if cosmic_root.is_dir() else []
         if state_path is not None:
             metadata_paths.append(state_path)
-        directories = {target: temporary_roots[name] for name, target in destination_roots.items()}
+        if mode != "replace_dates":
+            directories = {target: temporary_roots[name] for name, target in destination_roots.items()}
         with preserve_paths(metadata_paths), publish_directories(directories):
-            if cosmic_root.is_dir():
-                payload = (
-                    initialize_folder_lineage(cosmic_root, mapping)
-                    if mode == "full" else load_folder_lineage(cosmic_root)
+            if has_cosmic:
+                payload = initialize_folder_lineage(
+                    cosmic_root, mapping, date_names=set(eligible_dates) if mode != "full" else None,
                 )
+                records = payload["folders"]
+                source_ids = {group.source_id for group in groups}
+                for source_id, record in records.items():
+                    if record["date"] in eligible_dates and source_id not in source_ids:
+                        record["outputs"]["init"] = None
+                        if publish_test_enable:
+                            record["outputs"]["test"] = None
+                        record["init_pending"] = False
                 for group in groups:
                     relative = _target_relative(group, hierarchy)
-                    if group.is_test:
+                    kind = "__test__" if group.is_test else "__all__"
+                    role, other = ("test", "init") if group.is_test else ("init", "test")
+                    target = destination_roots[kind] / relative
+                    current = records.get(group.source_id, {})
+                    outputs = current.get("outputs", {})
+                    if (
+                        target in directories or outputs.get(role) != str(target)
+                        or (publish_test_enable and outputs.get(other))
+                    ):
                         apply_output_path(
-                            payload,
-                            group.date_name,
-                            group.source_name or group.source_dir.name,
-                            test_path=str(resolved_test_root / relative) if resolved_test_root is not None else None,
+                            payload, group.date_name, group.source_name,
+                            **{f"{role}_path": str(target)},
                         )
-                        continue
-                    apply_output_path(
-                        payload,
-                        group.date_name,
-                        group.source_name or group.source_dir.name,
-                        init_path=str(full_root / relative),
-                    )
-                for record in payload.get("folders", {}).values():
-                    if record.get("date") in eligible_dates and (mode != "replace_dates" or replaced_init_dirs):
-                        record["init_pending"] = False
+                    record = records[group.source_id]
+                    if publish_test_enable:
+                        record["outputs"][other] = None
+                    record["init_pending"] = False
                 write_folder_lineage(cosmic_root, payload)
             if record_report is not None:
                 record_report(report)
         return report
-    except Exception:
+    finally:
         for temporary in temporary_roots.values():
-            shutil.rmtree(temporary, ignore_errors=True)
-        raise
+            if temporary.exists():
+                shutil.rmtree(temporary, ignore_errors=True)
+
 
 
 def _select_date_names(source_root: Path, date_names: object) -> list[str]:
@@ -382,12 +399,38 @@ def _select_date_names(source_root: Path, date_names: object) -> list[str]:
     return sorted(set(names), key=build_natural_key)
 
 
+def _keep_target_names(groups: list[_SourceGroup], previous: Mapping[str, str]) -> list[_SourceGroup]:
+    """日期内已有来源保持编号，新来源避开已占用的编号。"""
+    retained = {}
+    for group in groups:
+        target = previous.get(group.source_id, "")
+        prefix, _, number = target.rpartition("_")
+        if prefix == group.target_name.rsplit("_", 1)[0] and number.isascii() and number.isdigit():
+            retained[group.source_id] = target
+    occupied = set(retained.values())
+    if len(occupied) != len(retained):
+        raise InitBuildConflictError(sorted(occupied))
+    result = []
+    for group in groups:
+        name = retained.get(group.source_id)
+        if name is None:
+            prefix, number = group.target_name.rsplit("_", 1)
+            index = int(number)
+            name = group.target_name
+            while name in occupied:
+                index += 1
+                name = f"{prefix}_{index:02d}"
+            occupied.add(name)
+        result.append(replace(group, target_name=name))
+    return result
+
+
 def _collect_source_groups(
     date_dir: Path,
     hierarchy: HierarchySpec,
     selected_test_folders: set[str],
     *,
-    source_folder_names: set[str] | None = None,
+    cosmic_date: Path | None = None,
 ) -> list[_SourceGroup]:
     # 统一计数器：按来源前缀在日期内递增，先编号再分流到 init 或 init_test。
     prefix_counts: dict[str, int] = {}
@@ -395,10 +438,9 @@ def _collect_source_groups(
     for source_dir in sorted(date_dir.iterdir(), key=lambda path: build_natural_key(path.name)):
         if not source_dir.is_dir() or source_dir.name in SPECIAL_FOLDER_NAMES or source_dir.name.startswith("."):
             continue
-        if source_folder_names is not None and source_dir.name not in source_folder_names:
-            continue
         files = tuple(
-            list_arc_data_paths(source_dir, key=lambda path: build_natural_key(path.name))
+            path for path in list_arc_data_paths(source_dir, key=lambda path: build_natural_key(path.name))
+            if cosmic_date is None or (cosmic_date / source_dir.name / path.name).is_file()
         )
         if not files:
             continue
@@ -423,19 +465,6 @@ def _collect_source_groups(
             source_name=source_dir.name,
         ))
     return groups
-
-
-def _resolve_destinations(
-    group: _SourceGroup,
-    temporary_roots: dict[str, Path],
-    hierarchy: HierarchySpec,
-) -> list[tuple[str, Path]]:
-    target_relative = _target_relative(group, hierarchy)
-    if group.is_test:
-        if "__test__" not in temporary_roots:
-            raise ValueError("测试目录需要配置 test_root")
-        return [("__test__", temporary_roots["__test__"] / target_relative)]
-    return [("__all__", temporary_roots["__all__"] / target_relative)]
 
 
 def _validate_output_roots(
@@ -516,7 +545,7 @@ def _create_temporary_roots(destination_roots: dict[str, Path], mode: BuildMode)
             temporary = create_temporary_path(root)
             temporary.mkdir(parents=True, exist_ok=False)
             temporary_roots[name] = temporary
-            if mode in {"incremental", "replace_dates"} and root.exists():
+            if mode == "incremental" and root.exists():
                 if not root.is_dir():
                     raise NotADirectoryError(f"输出目录不是目录：{root}")
                 shutil.copytree(root, temporary, dirs_exist_ok=True, copy_function=_link_or_copy_file)
@@ -536,29 +565,36 @@ def _link_or_copy_file(source: str, target: str) -> str:
     return target
 
 
-def _copy_source_file(source: Path, targets: list[Path]) -> None:
-    """读取一次源谱并校验，再写入全部目标；文件夹补偿已在 cosmic 源谱阶段写入，这里不再叠加。"""
+def _file_entries(paths) -> tuple[tuple[str, int, int], ...]:
+    entries = []
+    for path in paths:
+        stat = path.stat()
+        entries.append((path.name, stat.st_size, stat.st_mtime_ns))
+    return tuple(sorted(entries))
+
+
+def spectrum_file_entries(folder: Path) -> tuple[tuple[str, int, int], ...]:
+    """用于比较源谱与复制产物；复制时保留原文件修改时间。"""
+    if not folder.is_dir():
+        return ()
+    with os.scandir(folder) as entries:
+        return _file_entries(entry for entry in entries if entry.is_file() and is_arc_data_name(entry.name))
+
+
+def _copy_source_file(source: Path, target: Path) -> None:
+    """校验源谱后按原字节写入临时目录。"""
     data = source.read_bytes()
     wavenumbers, intensities, _ = parse_raw_arc_data(data.decode("utf-8", errors="ignore"))
     if not wavenumbers.size or wavenumbers.size != intensities.size:
         raise ValueError(f"无效光谱：{source}")
-    for target in targets:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        shutil.copystat(source, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    shutil.copystat(source, target)
 
 
-def _copy_group_files(group: _SourceGroup, destinations: list[tuple[str, Path]]) -> dict[str, int]:
-    """把一个来源组写入各目标目录，返回每个目标新增的光谱数。"""
-    counts = {name: 0 for name, _ in destinations}
-    for source_path in group.files:
-        _copy_source_file(
-            source_path,
-            [destination / source_path.name for _, destination in destinations],
-        )
-        for name, _ in destinations:
-            counts[name] += 1
-    return counts
+def _copy_group_files(group: _SourceGroup, destination: Path) -> None:
+    for source in group.files:
+        _copy_source_file(source, destination / source.name)
 
 
 def _copy_worker_count() -> int:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
 
-from ramanv2.common.file_ops import read_json, write_json
+from ramanv2.common.file_ops import publish_files, read_json, write_json
 from ramanv2.common.paths import normalize_relpath
 from ramanv2.experiments.run_context import TRAIN_SPLIT_FILE_NAME, VALIDATION_SPLIT_FILE_NAME
 
@@ -30,8 +31,12 @@ def save_split_files(
         normalize_relpath(Path(dataset.samples[index]).relative_to(root_dir))
         for index in val_indices
     ]
-    write_json(target_dir / TRAIN_SPLIT_FILE_NAME, train_files)
-    write_json(target_dir / VALIDATION_SPLIT_FILE_NAME, val_files)
+    # 双方清单完整写入后一起发布，避免重复构建中途失败而留下混合切分。
+    with TemporaryDirectory(dir=target_dir) as temporary:
+        stage = Path(temporary)
+        train_path = write_json(stage / TRAIN_SPLIT_FILE_NAME, train_files)
+        val_path = write_json(stage / VALIDATION_SPLIT_FILE_NAME, val_files)
+        publish_files({target_dir / train_path.name: train_path, target_dir / val_path.name: val_path})
 
 
 def load_split_files(

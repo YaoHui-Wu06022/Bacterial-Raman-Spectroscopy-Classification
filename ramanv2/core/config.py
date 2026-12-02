@@ -83,6 +83,7 @@ class TrainingConfig:
     epochs: int = 80
     patience: int = 50
     batch_size: int = 64
+    source_balanced_sampling_use: bool = True
     # -1 表示按 CPU 核数自动解析（上限见 training.train_spec.MAX_LOADER_WORKERS），0 表示不用额外进程。
     train_loader_num_workers: int = -1
     val_loader_num_workers: int = -1
@@ -96,10 +97,10 @@ class TrainingConfig:
     scheduler_t_max: int | None = None
     scheduler_eta_min: float = 1e-5
     # 辅助损失仅在对应开关启用时参与总损失。
-    use_align_loss: bool = False
+    use_align_loss: bool = True
     align_loss_weight: float = 0.01
     align_start: int = 20
-    align_end: int = 50
+    align_end: int = 40
     use_supcon_loss: bool = True
     supcon_loss_weight: float = 0.01
     supcon_tau: float = 0.12

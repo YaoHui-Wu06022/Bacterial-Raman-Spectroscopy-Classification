@@ -385,36 +385,11 @@ def commit_folder_items(
     return CommitResult(paths, ())
 
 
-def commit_date_items(
-    root_dir: Path | str,
-    state: PipelineState,
-    state_path: Path | str,
-    folders: list[ReviewFolder] | tuple[ReviewFolder, ...],
-) -> CommitResult:
-    """立即移除当前日期的普通与小球光谱：普通谱进人工删除区，小球谱直接永久删除。"""
-    paths = [path for folder in folders for path in folder.relative_paths]
-    mark_paths(state.cleaning, paths, "date_remove")
-    result = commit_paths(root_dir, state, state_path, paths, reason="date_remove")
-    root = Path(root_dir).resolve()
-    date_names = {folder.date_name for folder in folders}
-    for folder in folders:
-        remove_empty_parent_directories(root / folder.date_name / folder.folder_name, root)
-    for date_name in date_names:
-        remove_empty_parent_directories(root / date_name, root)
-        discard_removed_date(state.cleaning, date_name)
-    # 整日期移除后该日期已消失，其 shift 输出由重建入口清理；审核结论保持原样。
-    invalidate_downstream(state, date_names)
-    # commit_paths 已经保存过移动记录；目录清理后再保存一次，确保状态落盘顺序完整。
-    write_pipeline_state(state_path, state)
-    return result
-
-
 __all__ = [
     "CommitResult",
     "ReviewFolder",
     "SPECIAL_FOLDER_NAMES",
     "SpectrumItem",
-    "commit_date_items",
     "commit_folder_items",
     "commit_paths",
     "complete_folder",

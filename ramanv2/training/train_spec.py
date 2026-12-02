@@ -22,6 +22,7 @@ class LoaderSpec:
     pin_memory_enable: bool
     persistent_workers_enable: bool
     prefetch_factor: int
+    source_balanced_sampling_enable: bool = False
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,9 @@ def _build_loader_spec(training_config: TrainingConfig, shuffle_enable: bool) ->
         pin_memory_enable=bool(training_config.loader_pin_memory),
         persistent_workers_enable=bool(training_config.loader_persistent_workers),
         prefetch_factor=int(training_config.loader_prefetch_factor),
+        source_balanced_sampling_enable=(
+            shuffle_enable and bool(training_config.source_balanced_sampling_use)
+        ),
     )
 
 

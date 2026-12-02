@@ -17,7 +17,7 @@ from ramanv2.pipeline.cleaning import scan_date_names
 
 
 @st.cache_data(show_spinner=False)
-def cached_dataset_summary(root_dir: str, version: int) -> dict[str, int | bool]:
+def cached_dataset_summary(root_dir: str, version: int | tuple[int, int]) -> dict[str, int | bool]:
     """缓存数据集统计；版本由页面写入操作主动递增。"""
     del version
     return summarize_dataset(Path(root_dir))
@@ -27,7 +27,7 @@ def cached_dataset_summary(root_dir: str, version: int) -> dict[str, int | bool]
 def cached_dataset_hierarchy_summary(
     root_dir: str,
     hierarchy_payload: str,
-    version: int,
+    version: int | tuple[int, int],
 ) -> dict[str, object]:
     """按 profile 层级缓存类别计数；层级配置变化时签名随之失效。"""
     del version

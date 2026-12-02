@@ -21,7 +21,6 @@ from ramanv2.pipeline.dataset_sync import (
     run_init_to_test,
     run_test_to_init,
 )
-from ramanv2.pipeline.lineage import clear_test_routes, lineage_path, load_folder_lineage
 from ramanv2.pipeline.supplement import (
     SupplementPlan,
     run_full_init,
@@ -42,10 +41,10 @@ from ramanv2.ui.page_state import (
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     load_page_state,
+    pipeline_revision,
     render_action_error,
     render_flash,
     set_flash,
-    write_page_state,
     ui_cache_version,
 )
 
@@ -241,82 +240,22 @@ def _cached_date_update_candidates(
     return tuple(collect_date_update_candidates(Path(data_root), Path(shift_root), Path(init_root), report))
 
 
-def _load_stale_test_routes(context: PageContext) -> list[tuple[str, str]]:
-    """找出仍登记为 test、但测试目录已缺失且不在默认名单的文件夹。"""
-    configured = set(_load_configured_default_sources(context) or [])
-    if not configured:
-        return []
-    folders = load_folder_lineage(context.data_root).get("folders", {})
-    if not isinstance(folders, dict):
-        return []
-    stale: list[tuple[str, str]] = []
-    for source_id, record in folders.items():
-        if not isinstance(record, dict) or source_id in configured:
-            continue
-        outputs = record.get("outputs")
-        test_path = outputs.get("test") if isinstance(outputs, dict) else None
-        if not test_path:
-            continue
-        target = Path(str(test_path))
-        if not target.is_dir() or not has_arc_data(target):
-            stale.append((str(source_id), str(test_path)))
-    return sorted(stale, key=lambda item: build_natural_key(item[0]))
-
-
-def _render_stale_test_routes(context: PageContext) -> None:
-    """清理指向缺失目录的历史 test 分流，避免日期更新永远停在待更新。"""
-    stale = _load_stale_test_routes(context)
-    if not stale:
-        return
-    with st.expander(f"发现 {len(stale)} 个陈旧 test 分流（目录不存在）", expanded=False):
-        st.caption(
-            "这些文件夹仍登记为 init_test，但测试目录已不存在；清理只改分流记录"
-        )
-        for source_id, target in stale[:20]:
-            st.write(f"- {source_id} → `{target}`")
-        if len(stale) > 20:
-            st.caption(f"另有 {len(stale) - 20} 个未显示")
-        confirmed = st.checkbox(
-            "我确认清除这些 test 分流",
-            key="stale_test_route_confirm",
-        )
-        if st.button(
-            "清除陈旧 test 分流",
-            disabled=not confirmed,
-            width="stretch",
-            key="stale_test_route_clear",
-        ):
-            result = clear_test_routes(
-                context.data_root,
-                [source_id for source_id, _target in stale],
-            )
-            invalidate_ui_cache(*INVALIDATE_DATASET)
-            set_flash("dataset", f"已清除 {result['count']} 个 test 分流，init 未改动")
-            st.rerun()
-
-
-def _render_date_dataset_update(context: PageContext, state, catalog: DatasetMapping | None) -> None:
-    """自动检测新增与变化日期，也可手动勾选；只重建所选日期的组。"""
-    report = state.dataset_builds.get("full_init")
-    if not isinstance(report, dict) or not context.init_root.is_dir():
-        return
-    with st.expander("按日期更新", expanded=False):
+def _render_date_dataset_update(
+    context: PageContext, state: PipelineState, catalog: DatasetMapping | None,
+    candidates: tuple[dict[str, object], ...],
+) -> None:
+    """可手动选日期，自动预选新增与待同步日期。"""
+    with st.expander("按日期更新 init / init_test", expanded=False):
         render_flash("date_update")
-        lineage_file = lineage_path(context.data_root)
-        candidates = _cached_date_update_candidates(
-            str(context.data_root.resolve()),
-            str(context.shift_root.resolve()),
-            str(context.init_root.resolve()),
-            json.dumps(report, ensure_ascii=False, sort_keys=True, default=str),
-            lineage_file.stat().st_mtime_ns if lineage_file.is_file() else 0,
-            ui_cache_version("dataset"),
-        )
+        if _build_report_stale(context, state.dataset_builds.get("full_init")):
+            st.warning("层级配置已变化，请先重建全量 init。")
+            return
         if not candidates:
             st.info("没有可更新的日期：请先完成仿射并生成 shift")
             return
         st.caption(
             "自动检测新增、待同步和 shift 变化的日期；已有日期沿用原分流，"
-            "新增日期可选择进入 init_test"
+            "新增日期可选择进入 init_test。审核图可在 prefix-plot 中单独更新。"
         )
         st.dataframe(
             [
@@ -338,21 +277,24 @@ def _render_date_dataset_update(context: PageContext, state, catalog: DatasetMap
             hide_index=True,
             width="stretch",
         )
-        _render_stale_test_routes(context)
+        available = [str(item["date"]) for item in candidates if item["status"] != "shift_missing"]
+        if not available:
+            st.info("请先在「仿射校准」更新所选日期的 shift_data。")
+            return
         detected = [str(item["date"]) for item in candidates if item["status"] in {"new", "changed"}]
         signature = tuple(
             (
-                item["date"], item["status"], item["folder_count"],
-                item["pending_folders"], item["drifted_folders"], item["shift_missing_folders"],
+                item["date"], item["status"],
             )
             for item in candidates
         )
-        if st.session_state.get("date_update_signature") != signature:
+        selection_scope = (str(context.init_root), signature)
+        if st.session_state.get("date_update_signature") != selection_scope:
             st.session_state["date_update_dates"] = detected
-            st.session_state["date_update_signature"] = signature
+            st.session_state["date_update_signature"] = selection_scope
         selected_dates = st.multiselect(
             "选择要更新的日期",
-            [str(item["date"]) for item in candidates],
+            available,
             key="date_update_dates",
         )
         new_date_names = {str(item["date"]) for item in candidates if item["is_new"]}
@@ -364,7 +306,6 @@ def _render_date_dataset_update(context: PageContext, state, catalog: DatasetMap
                 context,
                 test_candidates,
                 "date_update_test_selection",
-                "date_update_test_selection_initialized",
             )
             _render_default_test_selection_button(
                 context,
@@ -378,7 +319,7 @@ def _render_date_dataset_update(context: PageContext, state, catalog: DatasetMap
                 key="date_update_test_selection",
             )
         if not st.button(
-            "从 shift_data 更新所选日期",
+            "更新所选日期的 init / init_test",
             disabled=catalog is None or not selected_dates,
             width="stretch",
         ):
@@ -406,16 +347,14 @@ def _render_date_dataset_update(context: PageContext, state, catalog: DatasetMap
                     hierarchy=context.hierarchy,
                     progress_callback=report_progress,
                 )
-                progress.progress(1.0, text="init 与 init_test 写入完成")
+                progress.progress(1.0, text="已核对产物并保存状态")
                 status.update(label="按日期更新完成", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_DATASET)
             message = (
                 f"已更新 {len(result['updated_dates'])} 个日期"
                 f"（新增 {len(result['new_dates'])}，同步 {len(result['changed_dates'])}），"
-                f"共 {result['spectrum_count']} 条光谱。"
+                f"核对 {result['spectrum_count']} 条光谱，写入或移除 {result['updated_folder_count']} 个来源组。"
             )
-            if result["plot_error"]:
-                message += f" prefix-plot 更新失败：{result['plot_error']}"
             set_flash("date_update", message)
             st.rerun()
         except UI_ACTION_ERRORS as error:
@@ -430,12 +369,11 @@ def _render_dataset_transfer(context: PageContext, state, catalog: DatasetMappin
     with st.expander(title, expanded=False):
         render_flash(key)
         if to_test_enable:
-            lineage_file = lineage_path(context.data_root)
             sources = _cached_init_export_sources(
                 str(context.data_root.resolve()),
                 str(context.init_root.resolve()),
                 _report_cache_key(state),
-                lineage_file.stat().st_mtime_ns if lineage_file.is_file() else 0,
+                pipeline_revision(context),
                 ui_cache_version("dataset"),
             )
         else:
@@ -493,6 +431,7 @@ def _render_affine_compensation(context: PageContext, state, catalog: DatasetMap
                 ui_cache_version("cleaning"),
                 ui_cache_version("affine"),
                 ui_cache_version("dataset"),
+                pipeline_revision(context),
             ),
         )
     )
@@ -533,7 +472,7 @@ def _render_affine_compensation(context: PageContext, state, catalog: DatasetMap
 def _cached_date_source_folders(
     root: str,
     date_names: tuple[str, ...],
-    cache_version: int | tuple[int, int, int],
+    cache_version: tuple[int, ...],
 ) -> tuple[str, ...]:
     """缓存日期下可用的来源文件夹；调用方用页面版本控制失效。"""
     del cache_version
@@ -551,13 +490,11 @@ def _cached_date_source_folders(
 
 def _list_test_sources(context: PageContext, date_names: list[str]) -> list[str]:
     """列出指定日期中可放入 init_test 的测试文件夹。"""
-    return list(
-        _cached_date_source_folders(
-            str(context.shift_root.resolve()),
-            tuple(sorted(date_names, key=build_natural_key)),
-            ui_cache_version("dataset"),
-        )
-    )
+    dates = tuple(sorted(date_names, key=build_natural_key))
+    version = (ui_cache_version("dataset"), pipeline_revision(context))
+    shift = set(_cached_date_source_folders(str(context.shift_root.resolve()), dates, version))
+    return [source for source in _cached_date_source_folders(str(context.data_root.resolve()), dates, version)
+            if source in shift]
 
 
 # 默认选择逻辑版本号，修改逻辑时递增以强制重新初始化
@@ -592,20 +529,19 @@ def _sync_test_selection(
     context: PageContext,
     candidates: list[str],
     selection_key: str,
-    initialized_key: str,
 ) -> None:
     """按当前候选集补齐默认选择，同时保留用户显式移除的默认项。"""
     version_key = f"{selection_key}_version"
     defaults_key = f"{selection_key}_defaults"
     suppressed_key = f"{selection_key}_suppressed_defaults"
-    version_changed = st.session_state.get(version_key) != _TEST_SELECTION_LOGIC_VERSION
-    initialized = st.session_state.get(initialized_key, False)
+    scope = (str(context.state_file), _TEST_SELECTION_LOGIC_VERSION)
+    scope_changed = st.session_state.get(version_key) != scope
     previous_defaults = set(st.session_state.get(defaults_key, []))
     current_candidates = set(candidates)
     default_sources = _default_test_sources(context, candidates)
 
     # 首次初始化或默认规则升级时直接采用当前规则的默认选择。
-    if not initialized or version_changed:
+    if scope_changed:
         selected = default_sources
         suppressed_defaults: set[str] = set()
     else:
@@ -630,8 +566,7 @@ def _sync_test_selection(
     st.session_state[selection_key] = sorted(selected_set, key=build_natural_key)
     st.session_state[defaults_key] = sorted(defaults, key=build_natural_key)
     st.session_state[suppressed_key] = sorted(suppressed_defaults, key=build_natural_key)
-    st.session_state[version_key] = _TEST_SELECTION_LOGIC_VERSION
-    st.session_state[initialized_key] = True
+    st.session_state[version_key] = scope
 
 
 def _render_default_test_selection_button(
@@ -727,37 +662,64 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         render_action_error("数据集映射加载", error)
 
     st.subheader("全量 init")
-    full_summary = cached_dataset_summary(
-        str(context.init_root.resolve()), ui_cache_version("dataset")
-    )
+    revision = pipeline_revision(context)
+    version = (ui_cache_version("dataset"), revision)
+    full_summary = cached_dataset_summary(str(context.init_root.resolve()), version)
     full_report = state.dataset_builds.get("full_init")
+    has_report = isinstance(full_report, dict)
+    stale = _build_report_stale(context, full_report)
+    candidates: tuple[dict[str, object], ...] = ()
+    pending_dates: set[str] = set()
+    if has_report and full_summary["exists"]:
+        pending_dates.update(full_report.get("pending_dates", []))
+        if not stale:
+            candidates = _cached_date_update_candidates(
+                str(context.data_root.resolve()), str(context.shift_root.resolve()),
+                str(context.init_root.resolve()), _report_cache_key(state), revision, version[0],
+            )
+            pending_dates.update(
+                str(item["date"]) for item in candidates
+                if not item["is_new"] and item["status"] in {"changed", "shift_missing"}
+            )
     full_init_ready = (
-        bool(full_summary["exists"])
-        and isinstance(full_report, dict)
-        and full_report.get("status") == "ready"
-        and not _build_report_stale(context, full_report)
+        bool(full_summary["exists"]) and has_report and full_report.get("status") == "ready"
+        and not stale and not pending_dates
     )
-    test_summary = cached_dataset_summary(
-        str(context.init_test_root.resolve()), ui_cache_version("dataset")
-    )
+    test_summary = cached_dataset_summary(str(context.init_test_root.resolve()), version)
     hierarchy_summary = cached_dataset_hierarchy_summary(
         str(context.init_root.resolve()),
         json.dumps(context.hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
-        ui_cache_version("dataset"),
+        version,
     )
     hierarchy_levels = hierarchy_summary.get("levels") or []
     class_count = int(hierarchy_levels[-1]["count"]) if hierarchy_levels else 0
     metrics = st.columns(5)
     metrics[0].metric(
         "状态",
-        "待重建" if full_summary["exists"] and not full_init_ready else (
-            "已生成" if full_summary["exists"] else "未生成"
-        ),
+        "已生成" if full_init_ready else "待重建" if full_summary["exists"] else "未生成",
     )
     metrics[1].metric("末层类别数", f"{class_count} 个")
     metrics[2].metric("来源组数", f"{full_summary['folder_count']} 个")
     metrics[3].metric("init 光谱", f"{full_summary['file_count']} 条")
     metrics[4].metric("init_test 光谱", f"{test_summary['file_count']} 条")
+    supplement = full_report.get("supplement") if has_report else None
+    if isinstance(supplement, dict) and supplement.get("targets"):
+        published = sum(
+            cached_dataset_summary(str(context.init_root / target), version)["file_count"]
+            for target in supplement["targets"]
+        )
+        if published != supplement["file_count"]:
+            st.warning(
+                f"已发布的补充光谱有 {published} 条，构建记录为 {supplement['file_count']} 条。"
+                "可用「检查补充数据」核对。"
+            )
+    if isinstance(full_report, dict) and not full_init_ready:
+        if pending_dates:
+            st.caption("待同步日期：" + "、".join(sorted(pending_dates)) + "。在下方「按日期更新 init / init_test」处理。")
+        if full_report.get("supplement_pending") or (full_report.get("status") == "pending" and not full_report.get("pending_dates")):
+            st.caption("补充数据待同步，请重建全量 init。")
+        if stale:
+            st.caption("层级配置已变化，请重建全量 init。")
     if hierarchy_levels:
         st.caption(
             "层级计数："
@@ -770,7 +732,6 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     eligible_dates = sorted(state.affine_completed_dates, key=build_natural_key)
     test_candidates = _list_test_sources(context, eligible_dates)
     test_selection_key = "full_init_test_selection"
-    initialized_key = "full_init_test_selection_initialized"
     returned_source = st.session_state.pop("test_return_removed_source", None)
     if returned_source is not None:
         st.session_state[test_selection_key] = [value for value in st.session_state.get(test_selection_key, []) if value != returned_source]
@@ -781,7 +742,6 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         context,
         test_candidates,
         test_selection_key,
-        initialized_key,
     )
     _render_default_test_selection_button(
         context,
@@ -862,7 +822,8 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         except UI_ACTION_ERRORS as error:
             render_action_error("全量 init 生成", error)
 
-    _render_date_dataset_update(context, state, catalog)
+    if has_report and full_summary["exists"]:
+        _render_date_dataset_update(context, state, catalog, candidates)
     _render_dataset_transfer(context, state, catalog, False)
     _render_dataset_transfer(context, state, catalog, True)
 

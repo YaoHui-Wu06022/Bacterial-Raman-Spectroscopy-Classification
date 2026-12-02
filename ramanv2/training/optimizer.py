@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 
 from ramanv2.training.train_spec import LoaderSpec, OptimizerSpec
 
@@ -31,14 +31,16 @@ def build_loader(
     dataset: Any,
     loader_spec: LoaderSpec,
     device: torch.device,
+    *,
+    batch_sampler: Sampler[list[int]] | None = None,
 ) -> DataLoader:
     """按冻结规格构建训练或验证 DataLoader。"""
     num_workers = max(loader_spec.num_workers, 0)
-    options: dict[str, Any] = {
-        "batch_size": loader_spec.batch_size,
-        "shuffle": loader_spec.shuffle_enable,
-        "num_workers": num_workers,
-    }
+    options: dict[str, Any] = {"num_workers": num_workers}
+    if batch_sampler is None:
+        options.update(batch_size=loader_spec.batch_size, shuffle=loader_spec.shuffle_enable)
+    else:
+        options["batch_sampler"] = batch_sampler
     if device.type == "cuda" and loader_spec.pin_memory_enable:
         options["pin_memory"] = True
     if num_workers > 0:

@@ -17,9 +17,17 @@ SPECIAL_FOLDER_NAMES = PIPELINE_RESERVED_FOLDER_NAMES | NON_TRAINING_FOLDER_NAME
 MANUAL_DELETE_RELATIVE = Path("delete") / "manual"
 FOLDER_DELETE_RELATIVE = Path("delete") / "folder_delete"
 ANALYSIS_DELETE_RELATIVE = Path("analysis_delete")
+EXTRA_MANUAL_DELETE_DIR_NAME = "manual_delete"
 
 CANONICAL_FOLDER_PATTERN = re.compile(r"^([A-Za-z]+)(\d{8})_(\d+)$")
 DATE_PATTERN = re.compile(r"^\d{8}$")
+_TRAIN_SOURCE_PATTERN = re.compile(r"^(([a-z]+)\d{8}(?:_\d+)?)_(.+)$", re.IGNORECASE)
+_MEASUREMENT_PATTERN = re.compile(r"^([a-z]+)(\d+)(?=[_-]|$)", re.IGNORECASE)
+
+
+def is_supplement_source_dir(path: Path) -> bool:
+    """只识别活动补充组，跳过人工移除归档。"""
+    return path.is_dir() and not path.name.startswith(".") and path.name.casefold() != EXTRA_MANUAL_DELETE_DIR_NAME
 
 
 def is_date_name(name: str) -> bool:
@@ -33,3 +41,14 @@ def parse_folder_prefix(name: str, uppercase_enable: bool = False) -> str:
     match = re.match(r"[A-Za-z]+", text)
     prefix = match.group(0) if match else text
     return prefix.upper() if uppercase_enable else prefix
+
+
+def parse_training_source(path: Path | str) -> tuple[str, str]:
+    """恢复合并前的来源和测量编号，兼容 cell58 与食源菌 BC58 两种命名。"""
+    sample = Path(path)
+    match = _TRAIN_SOURCE_PATTERN.fullmatch(sample.stem)
+    source, class_code, name = match.groups() if match else (str(sample.parent), "", sample.stem)
+    measurement = _MEASUREMENT_PATTERN.match(name)
+    if measurement and measurement[1].casefold() in ("cell", class_code.casefold()):
+        name = f"{measurement[1]}{int(measurement[2])}"
+    return source.casefold(), name.casefold()
