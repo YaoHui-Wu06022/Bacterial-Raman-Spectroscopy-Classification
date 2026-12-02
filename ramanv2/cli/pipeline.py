@@ -58,7 +58,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     db_check.add_argument("--refresh", action="store_true", dest="refresh_fingerprints")
     db_check.set_defaults(run_command=run_command)
 
-    upgrade = commands.add_parser("upgrade-db", help="备份并升级数据集流水线数据库到 v2")
+    upgrade = commands.add_parser("upgrade-db", help="备份并升级数据集流水线数据库")
     upgrade.add_argument("--dataset", required=True, help="ASCII 数据集标识")
     upgrade.set_defaults(run_command=run_command)
 

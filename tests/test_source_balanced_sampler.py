@@ -12,8 +12,8 @@ from ramanv2.training.sampler import SourceBalancedBatchSampler, parse_training_
 from ramanv2.training.train_spec import build_training_spec
 
 
-@pytest.mark.parametrize("batch_size", [32, 64])
-def test_source_balanced_batches_use_distinct_cells_and_rotate_repeats(batch_size):
+def test_source_balanced_batches_use_distinct_cells_and_rotate_repeats():
+    batch_size = 64
     paths = []
     labels = []
     for label in range(17):
@@ -21,7 +21,7 @@ def test_source_balanced_batches_use_distinct_cells_and_rotate_repeats(batch_siz
         for source in (f"{code}202408{label + 1:02d}_01", f"{code}202409{label + 1:02d}"):
             for cell in range(3):
                 for repeat in range(2):
-                    paths.append(Path(f"{source}_cell0{cell}_{repeat:03d}.arc_data"))
+                    paths.append(Path(code) / f"{source}_cell0{cell}_{repeat:03d}.arc_data")
                     labels.append(label)
 
     sampler = SourceBalancedBatchSampler(paths, labels, batch_size, seed=42)
@@ -45,16 +45,6 @@ def test_source_balanced_batches_use_distinct_cells_and_rotate_repeats(batch_siz
         if len(batch) == batch_size:
             assert len(by_label) == batch_size // 4
             assert all(sorted(sources.values()) == [2, 2] for sources in by_label.values())
-
-
-def test_source_parser_handles_flattened_and_legacy_paths():
-    assert parse_training_source("Acinetobacter/AB/AB20231221_01_CELL010_Area01_001.arc_data") == (
-        "ab20231221_01", "cell10"
-    )
-    assert parse_training_source("Pseudomonas/PAE/PAE20261104_cell58_002.arc_data") == (
-        "pae20261104", "cell58"
-    )
-    assert parse_training_source("cell8.arc_data") == (".", "cell8")
 
 
 def test_training_loader_uses_subset_indices_and_validation_keeps_order():

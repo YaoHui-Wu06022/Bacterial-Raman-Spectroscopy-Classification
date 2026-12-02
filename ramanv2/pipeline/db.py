@@ -17,7 +17,7 @@ from ramanv2.data.arc_data import list_arc_data_paths
 
 
 DATABASE_FILE_NAME = "pipeline.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def database_path(metadata_dir: Path | str) -> Path:
@@ -38,7 +38,7 @@ def connect(path: Path | str) -> Iterator[sqlite3.Connection]:
         elif version != SCHEMA_VERSION:
             raise ValueError(
                 f"流水线数据库版本不受支持：{target}（{version}）；"
-                "v1 数据集请运行 pipeline upgrade-db --dataset <id>"
+                "请运行 pipeline upgrade-db --dataset <id>"
             )
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA journal_mode = DELETE")
@@ -91,12 +91,6 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             PRIMARY KEY (source_id, kind),
             FOREIGN KEY (source_id) REFERENCES folders(source_id) ON DELETE CASCADE
         );
-        CREATE TABLE IF NOT EXISTS test_defaults (
-            source_id TEXT PRIMARY KEY,
-            rank INTEGER NOT NULL DEFAULT 0,
-            reason TEXT,
-            updated_at TEXT NOT NULL
-        );
         """
     )
     connection.execute(
@@ -122,27 +116,29 @@ def _schema_version(connection: sqlite3.Connection) -> int | None:
 
 
 def upgrade_database(path: Path | str) -> dict[str, object]:
-    """备份 v1 元数据，在副本中移除逐谱投影，验证后发布 v2。"""
+    """备份旧版元数据，在副本中移除已弃用的表，验证后发布。"""
     target = Path(path).resolve()
     if not target.is_file():
         raise FileNotFoundError(f"流水线数据库不存在：{target}")
     before = target.stat()
     staged = create_temporary_path(target)
     backup_stage = create_temporary_path(target)
-    backup = target.with_suffix(".v1.bak")
     try:
         with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as source:
             version = _schema_version(source)
             if version == SCHEMA_VERSION:
                 return {"database": str(target), "schema_version": version, "status": "already_current"}
-            if version != 1:
-                raise ValueError(f"只支持将流水线数据库从 v1 升到 v2，当前版本为 {version}")
+            if version not in {1, 2}:
+                raise ValueError(f"只支持将流水线数据库从 v1 或 v2 升到 v{SCHEMA_VERSION}，当前版本为 {version}")
+            backup = target.with_suffix(f".v{version}.bak")
             with closing(sqlite3.connect(backup_stage)) as snapshot:
                 source.backup(snapshot)
         shutil.copy2(backup_stage, staged)
         with closing(sqlite3.connect(backup_stage)) as previous, closing(sqlite3.connect(staged)) as updated:
             with updated:
-                updated.execute("DROP TABLE files")
+                if version == 1:
+                    updated.execute("DROP TABLE files")
+                updated.execute("DROP TABLE IF EXISTS test_defaults")
                 updated.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION),)
                 )
@@ -169,7 +165,7 @@ def _validate_database_upgrade(previous: sqlite3.Connection, updated: sqlite3.Co
         raise RuntimeError("数据库升级后完整性检查失败")
     if updated.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise RuntimeError("数据库升级后外键检查失败")
-    for table in ("meta", "lineage", "pipeline_state", "folders", "outputs", "test_defaults"):
+    for table in ("meta", "lineage", "pipeline_state", "folders", "outputs"):
         where = " WHERE key != 'schema_version'" if table == "meta" else ""
         query = f"SELECT * FROM {table}{where} ORDER BY rowid"
         if any(old != new for old, new in zip_longest(previous.execute(query), updated.execute(query))):
@@ -286,18 +282,6 @@ def load_state_payload(path: Path | str) -> dict[str, object] | None:
 
 
 
-def load_test_defaults(path: Path | str) -> list[str]:
-    with connect(path) as connection:
-        rows = connection.execute(
-            "SELECT source_id FROM test_defaults ORDER BY rank, source_id"
-        ).fetchall()
-    return [str(row["source_id"]) for row in rows]
-
-
-
-
-
-
 def fingerprint_paths(paths: list[Path], root: Path) -> str:
     """按相对名、大小和 mtime 生成稳定指纹，不读取光谱内容。"""
     digest = hashlib.sha256()
@@ -389,7 +373,6 @@ __all__ = [
     "database_path",
     "load_lineage_payload",
     "load_state_payload",
-    "load_test_defaults",
     "refresh_fingerprints",
     "save_lineage_payload",
     "save_state_payload",

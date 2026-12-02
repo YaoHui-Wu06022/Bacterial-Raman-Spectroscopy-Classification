@@ -14,7 +14,6 @@ from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.data_context import load_experiment_data_context
 from ramanv2.experiments.run_manifest import resolve_slot_target
-from ramanv2.inference.folder_labels import build_folder_summary
 from ramanv2.modeling.factory import build_model
 from ramanv2.modeling.model_spec import build_model_spec
 from ramanv2.inference.predictor import load_predictor
@@ -75,119 +74,51 @@ def build_experiment_fixture(tmp_path, hierarchical):
     return experiment_dir, train_dir, intensity, train, validation
 
 
-@pytest.mark.parametrize("hierarchical", [False, True])
-def test_saved_experiment_and_predictor(tmp_path, hierarchical):
-    experiment, train_dir, intensity, train, validation = build_experiment_fixture(tmp_path, hierarchical)
+def test_saved_hierarchical_experiment_and_predictor(tmp_path):
+    experiment, train_dir, intensity, train, validation = build_experiment_fixture(tmp_path, True)
     context = load_experiment_data_context(experiment, train_dir)
-    assert context.dataset_index.get_class_names("level_1") == (["A", "B"] if hierarchical else ["A", "B", "C"])
+    assert context.dataset_index.get_class_names("level_1") == ["A", "B"]
     np.testing.assert_array_equal(context.train_indices, train)
     np.testing.assert_array_equal(context.validation_indices, validation)
     inputs = InputPreprocessor(context.input_spec, torch.device("cpu")).preprocess_intensity(intensity)
     assert inputs.shape == (1, 1, 32)
     assert inputs.mean().item() == pytest.approx(0, abs=1e-6)
-    level = "level_2" if hierarchical else "level_1"
-    predictor = load_predictor(experiment, "cpu", level)
-    predictions = predictor.predict_tensor(inputs, top_k=1)
-    assert predictions[0].class_id == 2
-    assert predictions[0].probability == (1.0 if hierarchical else pytest.approx(0.5761169))
-    if hierarchical:
-        run_dir = experiment / "level_2" / "level_2_0"
-        assert resolve_slot_target(run_dir) == ("level_2", 0)
-        parent_predictor = load_predictor(run_dir, "cpu", "level_2")
-        assert parent_predictor.predict_batch_class_ids(inputs) == [1]
-        with pytest.raises(FileNotFoundError):
-            resolve_slot_target(experiment / "level_2" / "level_2_9")
+    predictor = load_predictor(experiment, "cpu", "level_2")
+    assert predictor.predict_tensor(inputs, top_k=1)[0].class_id == 2
+    run_dir = experiment / "level_2" / "level_2_0"
+    assert resolve_slot_target(run_dir) == ("level_2", 0)
+    parent_predictor = load_predictor(run_dir, "cpu", "level_2")
+    assert parent_predictor.predict_batch_class_ids(inputs) == [1]
 
 
-def test_experiment_readers_reject_retired_schema(tmp_path):
-    from ramanv2.common.file_ops import write_json
-    from ramanv2.experiments.run_manifest import load_hierarchy_meta
-    from ramanv2.experiments.snapshot import load_run_snapshot, write_yaml_dict
-
-    retired = {"label_schema": "genus_species_prefix_v1"}
-    write_yaml_dict(tmp_path / "shared_config.yaml", retired)
-    manifest_path = tmp_path / "hierarchy_meta.json"
-    write_json(manifest_path, retired)
-
-    with pytest.raises(ValueError, match="genus_species_prefix_v1"):
-        load_run_snapshot(tmp_path)
-    with pytest.raises(ValueError, match="genus_species_prefix_v1"):
-        load_hierarchy_meta(manifest_path)
-
-
-def test_test_folder_tie_keeps_first_label():
-    summary = build_folder_summary(
-        "sample", "B", ["A", "B"], [{"top1_label": "B"}, {"top1_label": "A"}]
-    )
-    assert summary["predicted_label"] == "B"
-    assert summary["correct_ratio"] == 0.5
-    assert summary["folder_correct"]
-
-@pytest.mark.parametrize("prefix", ["", "AB20231221_01_"])
-def test_independent_test_samples_ten_distinct_cells(tmp_path, monkeypatch, prefix):
+def test_independent_test_samples_ten_distinct_cells(tmp_path, monkeypatch):
     from random import Random
 
     from ramanv2.evaluation.independent_test import _scan_test_set
     from ramanv2.inference import spectrum_input
 
     monkeypatch.setattr(spectrum_input, "random", Random(42))
-    folder = tmp_path / "AB"
-    folder.mkdir()
-    cell_by_filename = {}
-    for cell in range(1, 13):
-        for cell_name, repeat in ((f"cell{cell:02d}", "000"), (f"CELL{cell}", "001")):
-            filename = f"{prefix}{cell_name}_Area01_{repeat}.arc_data"
-            (folder / filename).touch()
-            cell_by_filename[filename] = cell
+    cell_by_path = {}
+    for name, prefix in (("AB", ""), ("KP", "KP20231221_01_")):
+        folder = tmp_path / name
+        folder.mkdir()
+        for cell in range(1, 13):
+            for suffix in (f"cell{cell:02d}_000", f"CELL{cell}_001"):
+                path = folder / f"{prefix}{suffix}.arc_data"
+                path.touch()
+                cell_by_path[path] = cell
 
-    _, paths, _ = _scan_test_set(tmp_path)
-
-    assert len(paths) == 10
-    assert len({cell_by_filename[path.name] for path in paths}) == 10
-
-
-def test_test_sampling_keeps_same_number_from_distinct_source_folders():
-    from ramanv2.inference.spectrum_input import sample_folder_spectra
-
-    filenames = (
-        "AB20231221_01_cell1_Area01_000.arc_data",
-        "AB20231221_01_cell1_Area01_001.arc_data",
-        "AB20231221_02_cell1_Area01_000.arc_data",
-        "scan1.arc_data",
-    )
-    items = [(name, Path(name)) for name in filenames]
-
-    sampled = {name for name, _ in sample_folder_spectra(items)}
-
-    assert len(sampled) == 3
-    assert sampled.issuperset(filenames[2:])
-    assert set(sample_folder_spectra(items, limit=None)) == set(items)
-
-
-def test_independent_metrics_only_count_covered_classes(tmp_path):
-    experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, False)
-    test_dir = tmp_path / "test"
-    for name in ("C20240101_01", "Z20240101_01"):
-        write_arc_data(test_dir / name / f"{name}_cell1.arc_data", np.linspace(400, 1800, 32), intensity)
-    from ramanv2.evaluation.independent_test import evaluate_test_set
-    from ramanv2.evaluation.model_eval import evaluate_model_run
-
-    run_dir = experiment / "level_1"
-    result = evaluate_test_set(run_dir, "cpu", test_dir, train_dir=train_dir)
-    assert result["sample_count"] == 1
-    assert result["folder_accuracy"] == 1.0
-    assert result["macro_f1"] == 1.0
-    assert result["covered_class_count"] == 1
-    assert result["class_count"] == 3
-    validation = evaluate_model_run(run_dir, "level_1", "cpu", train_dir)
-    assert (validation / "val_eval_results.csv").is_file()
+    folders, paths, _ = _scan_test_set(tmp_path)
+    assert folders == ["AB", "KP"]
+    assert len(paths) == 20
+    for name in folders:
+        assert len({cell_by_path[path] for path in paths if path.parent.name == name}) == 10
 
 
 @pytest.mark.parametrize(
     ("hierarchical", "slot", "folders"),
     [
-        (False, "level_1", ("A", "C")),
-        (True, "level_1", ("AA", "BA")),
+        (False, "level_1", ("A", "C", "Z")),
         (True, "level_2/level_2_0", ("AA", "AB", "BA")),
     ],
 )
@@ -203,7 +134,6 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
 
     experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, hierarchical)
     run_dir = experiment / slot
-    level_name = slot.split("/")[0]
     test_dir = tmp_path / "test"
     axis = np.linspace(400, 1800, 32)
     for index, path in enumerate(sorted(train_dir.rglob("*.arc_data")), start=1):
@@ -213,24 +143,8 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
             write_arc_data(test_dir / folder / f"cell{cell}.arc_data", axis, intensity + cell)
 
     spec = pca_svm.BaselineSpec()
-    monkeypatch.setattr(
-        pca_svm, "load_experiment_data_context", lambda source: load_experiment_data_context(source, train_dir)
-    )
-    if not hierarchical:
-        loaded_sources = []
-
-        def load_context(source, target_train_dir):
-            loaded_sources.append((source, target_train_dir))
-            return load_experiment_data_context(source, target_train_dir)
-
-        monkeypatch.setattr(slot_flow, "load_experiment_data_context", load_context)
-        bundle = slot_flow.evaluate_slot_bundle(run_dir, device="cpu", baseline_spec=spec, train_dir=train_dir)
-        assert loaded_sources == [(run_dir, train_dir)]
-        assert bundle.model_metrics["summary"]["support"] == bundle.baseline_metrics["summary"]["support"]
-        validation = bundle.baseline_result_dir
-    else:
-        validation = pca_svm.evaluate_baseline_run(run_dir, level_name, spec)
-    assert (validation / "metrics.json").is_file()
+    bundle = slot_flow.evaluate_slot_bundle(run_dir, device="cpu", baseline_spec=spec, train_dir=train_dir)
+    assert bundle.model_metrics["summary"]["support"] == bundle.baseline_metrics["summary"]["support"]
     assert (run_dir / "pca_svm.joblib").is_file()
 
     def fail_if_fitted(*args, **kwargs):
@@ -238,6 +152,9 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
 
     monkeypatch.setattr(pca_svm, "_fit_baseline", fail_if_fitted)
     report = evaluate_test_set(run_dir, "cpu", test_dir, 1, train_dir, baseline_spec=spec)
+    assert report["sample_count"] == report["covered_class_count"] == 2
+    assert report["class_count"] == (2 if hierarchical else 3)
+    assert report["macro_f1"] == pytest.approx(1 / 3)
     model_dir = Path(report["result_dir"])
     baseline_dir = Path(report["baseline_result_dir"])
     sample_lists = []

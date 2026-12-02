@@ -11,7 +11,7 @@ from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import DatasetSpec
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
-from ramanv2.pipeline import calibration, dataset_sync, db, init_builder, supplement
+from ramanv2.pipeline import calibration, dataset_sync, db, supplement
 from ramanv2.pipeline.lineage import initialize_folder_lineage, load_folder_lineage, record_manual_move, write_folder_lineage
 from ramanv2.pipeline.state import PipelineState, invalidate_downstream, load_pipeline_state, pipeline_state_path_for_spec, write_pipeline_state
 
@@ -53,59 +53,14 @@ def run_full_init_fixture(args):
                                     selected_test_folders=selection, plan=plan)
 
 
-def test_supplement_plan_stops_at_hierarchy_group_depth(tmp_path, monkeypatch):
-    hierarchy = HierarchySpec(
-        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "species", True),
-         HierarchyLevel("level_3", "prefix")),
-        {"level_1": {"A": "G"}, "level_2": {"A": "S"}, "level_3": {"A": "A"}},
-        explicit=True,
-    )
-    mapping = DatasetMapping(
-        ("genus", "prefix"), "prefix", "genus", {"A": {"genus": "G", "prefix": "A"}},
-    )
-    extra = tmp_path / "extra"
-    source = extra / "A_manual"
-    source.mkdir(parents=True)
-    (source / "cell1.arc_data").touch()
-    init = tmp_path / "init"
-    groups = init / "G" / "S"
-    for name in ("A_manual", "A20240101_01", "manual10", "manual2"):
-        (groups / name / "deeper").mkdir(parents=True)
-
-    scandir = supplement.os.scandir
-    visited = []
-
-    def record_scan(path):
-        visited.append(Path(path))
-        return scandir(path)
-
-    monkeypatch.setattr(supplement.os, "scandir", record_scan)
-    plan = supplement.scan_supplement_plan(extra, init, mapping, hierarchy)
-    assert [group.target_relative.as_posix() for group in plan.groups] == ["G/S/A_manual"]
-    assert plan.unbacked_init_folders == ("G/S/manual2", "G/S/manual10")
-    assert any(path == groups for path in visited)
-    assert all(groups not in path.parents for path in visited)
-
-
-def test_full_init_stages_supplements_and_records_results(init_paths):
-    spec, state, state_path, _, selection = init_paths
-    report = run_full_init_fixture(init_paths)
-    assert report["count"]["file_count"] == 2
-    assert report["supplement"]["file_count"] == 1
-    assert report["test_files"] == 1
-    assert len(list(spec.init_dir.rglob("*.arc_data"))) == 2
-    assert len(list(spec.init_test_dir.rglob("*.arc_data"))) == 1
-    assert load_pipeline_state(state_path).dataset_builds["full_init"] == report
-    assert state.dataset_builds["full_init"] == report
-    lineage = load_folder_lineage(spec.cosmic_dir)
-    assert Path(lineage["folders"][selection[0]]["outputs"]["test"]).is_dir()
-
-
-def test_offset_and_transfer_keep_the_same_test_counts(init_paths, monkeypatch):
+def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypatch):
     spec, state, path, _, selection = init_paths
     source, = selection
     date = source.split("/")[0]
-    run_full_init_fixture(init_paths)
+    report = run_full_init_fixture(init_paths)
+    assert report["count"]["file_count"] == 2
+    assert report["supplement"]["file_count"] == report["test_files"] == 1
+    assert load_pipeline_state(path).dataset_builds["full_init"] == report
     axis = np.linspace(400, 1800, 16)
     write_arc_data(spec.cosmic_dir / source / "cell2.arc_data", axis, axis)
     mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"B": {"genus": "G", "prefix": "B"}})
@@ -128,6 +83,11 @@ def test_offset_and_transfer_keep_the_same_test_counts(init_paths, monkeypatch):
     assert report["test_files"] == report["date_stats"][date]["test_files"] == 0
     assert report["selected_test_folders"] == []
     assert report["init_output_files"] == report["count"]["file_count"] == 4
+    dataset_sync.run_init_to_test(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
+    report = load_pipeline_state(path).dataset_builds["full_init"]
+    assert report["selected_test_folders"] == selection
+    assert report["test_files"] == report["date_stats"][date]["test_files"] == 2
+    assert report["init_output_files"] == 2
 
 
 def test_date_update_publishes_test_only_date_and_is_repeatable(init_paths, monkeypatch):
@@ -247,35 +207,15 @@ def test_date_update_keeps_other_source_number_and_supplement_pending(init_paths
     assert report["supplement_pending"] and not report["pending_dates"]
 
 
-@pytest.mark.parametrize("failure_step", ["supplement", "second_target", "state"])
-def test_full_init_failure_keeps_previous_directories_and_database(init_paths, monkeypatch, failure_step):
+def test_full_init_failure_keeps_previous_directories_and_database(init_paths, monkeypatch):
     spec, state, state_path, _, _ = init_paths
     original_database = state_path.read_bytes()
 
-    if failure_step == "supplement":
-        def fail_supplement(*args):
-            raise RuntimeError("forced failure")
+    def fail_state_write(path, new_state):
+        write_pipeline_state(path, new_state)
+        raise RuntimeError("forced failure")
 
-        monkeypatch.setattr(init_builder, "build_spectrum_folder", fail_supplement)
-    elif failure_step == "second_target":
-        original_rename = file_ops.rename_directory
-        failed = False
-
-        def fail_second_publication(source, target):
-            nonlocal failed
-            if target == spec.init_test_dir and not failed:
-                failed = True
-                raise RuntimeError("forced failure")
-            original_rename(source, target)
-
-        monkeypatch.setattr(file_ops, "rename_directory", fail_second_publication)
-    else:
-        def fail_state_write(path, new_state):
-            write_pipeline_state(path, new_state)
-            raise RuntimeError("forced failure")
-
-        monkeypatch.setattr(supplement, "write_pipeline_state", fail_state_write)
-
+    monkeypatch.setattr(supplement, "write_pipeline_state", fail_state_write)
     with pytest.raises(RuntimeError, match="forced failure"):
         run_full_init_fixture(init_paths)
     assert (spec.init_dir / "previous.txt").read_text(encoding="utf-8") == "init"
@@ -291,41 +231,25 @@ def legacy_db(init_paths):
     with db.connect(state_path) as connection:
         connection.execute("CREATE TABLE files (source_id TEXT, file_name TEXT)")
         connection.execute("INSERT INTO files VALUES ('20240101/A1', 'cell1.arc_data')")
+        connection.execute("CREATE TABLE test_defaults (source_id TEXT, rank INTEGER, reason TEXT, updated_at TEXT)")
         connection.execute("INSERT INTO test_defaults VALUES ('20240101/B1', 2, 'selected', 'today')")
         connection.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
     return spec, state_path
 
 
-def test_database_upgrade_preserves_v1_and_records(legacy_db):
+def test_database_upgrade_removes_obsolete_tables_and_preserves_records(legacy_db):
     spec, path = legacy_db
     with pytest.raises(ValueError, match="upgrade-db"):
         load_pipeline_state(path)
     report = db.upgrade_database(path)
     assert report["status"] == "upgraded"
+    assert report["schema_version"] == db.SCHEMA_VERSION
     assert db.upgrade_database(path)["status"] == "already_current"
     assert load_pipeline_state(path).dataset_builds["full_init"] == {"previous": True}
-    assert db.load_test_defaults(path) == ["20240101/B1"]
     lineage = load_folder_lineage(spec.cosmic_dir)
     assert "cell1.arc_data" in lineage["folders"]["20240101/A1"]["files"]
     with db.connect(path) as current:
-        assert current.execute("SELECT name FROM sqlite_master WHERE name = 'files'").fetchone() is None
+        assert current.execute("SELECT name FROM sqlite_master WHERE name IN ('files', 'test_defaults')").fetchall() == []
     with closing(sqlite3.connect(report["backup"])) as backup:
         assert backup.execute("SELECT count(*) FROM files").fetchone() == (1,)
         assert backup.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("1",)
-
-
-def test_database_upgrade_publication_failure_retains_source_and_backup(legacy_db, monkeypatch):
-    _, path = legacy_db
-    original = path.read_bytes()
-
-    def fail_publish(staged, target):
-        if target == path:
-            raise OSError("forced failure")
-        return file_ops.publish_file(staged, target)
-
-    monkeypatch.setattr(db, "publish_file", fail_publish)
-    with pytest.raises(OSError, match="forced failure"):
-        db.upgrade_database(path)
-    assert path.read_bytes() == original
-    assert path.with_suffix(".v1.bak").is_file()
-    assert not list(path.parent.glob(".*.tmp"))

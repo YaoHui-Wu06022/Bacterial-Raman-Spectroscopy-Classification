@@ -24,11 +24,11 @@ from ramanv2.pipeline.dataset_sync import (
 )
 from ramanv2.pipeline.supplement import (
     SupplementPlan,
+    resolve_default_test_sources,
     run_full_init,
     prepare_supplement_plan,
 )
 from ramanv2.pipeline.state import PipelineState
-from ramanv2.pipeline.db import database_path, load_test_defaults
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.page_context import PageContext
 from ramanv2.ui.read_cache import (
@@ -304,21 +304,9 @@ def _render_date_dataset_update(
         selected_test: list[str] = []
         if selected_new_dates:
             test_candidates = _list_test_sources(context, selected_new_dates)
-            _sync_test_selection(
-                context,
-                test_candidates,
-                "date_update_test_selection",
-            )
-            _render_default_test_selection_button(
-                context,
-                test_candidates,
-                "date_update_test_selection",
-            )
-            selected_test = st.multiselect(
+            selected_test = _render_test_selection(
+                context, test_candidates, "date_update_test_selection",
                 "新增日期中选择进入 init_test 的文件夹",
-                test_candidates,
-                format_func=lambda value: value.replace("/", " / "),
-                key="date_update_test_selection",
             )
         if not st.button(
             "更新所选日期的 init / init_test",
@@ -421,7 +409,8 @@ def _render_dataset_transfer(context: PageContext, state, catalog: DatasetMappin
 
 def _render_affine_compensation(context: PageContext, state, catalog: DatasetMapping) -> None:
     """输入只表示本次 cosmic 原轴增量，提交成功或切换文件夹后归零。"""
-    st.subheader("补充频移")
+    if not st.checkbox("补充频移", key="folder_offset_open"):
+        return
     if st.session_state.pop("folder_offset_reset", False):
         st.session_state["folder_offset_delta"] = 0.0
     render_flash("folder_offset")
@@ -440,12 +429,14 @@ def _render_affine_compensation(context: PageContext, state, catalog: DatasetMap
     if not folders or not context.init_root.is_dir():
         st.info("请先完成仿射并生成 init")
         return
-    selected = st.selectbox("选择文件夹", folders, key="folder_offset_source")
-    if st.session_state.get("folder_offset_previous_source") != selected:
-        st.session_state["folder_offset_delta"] = 0.0
-        st.session_state["folder_offset_previous_source"] = selected
-    delta = st.number_input("本次频移量（cm⁻¹）", step=0.1, format="%.1f", key="folder_offset_delta")
-    if st.button("应用本次频移并同步数据", key="apply_affine_compensation", width="stretch"):
+    with st.container(border=True):
+        selected = st.selectbox("选择文件夹", folders, key="folder_offset_source")
+        if st.session_state.get("folder_offset_previous_source") != selected:
+            st.session_state["folder_offset_delta"] = 0.0
+            st.session_state["folder_offset_previous_source"] = selected
+        delta = st.number_input("本次频移量（cm⁻¹）", step=0.1, format="%.1f", key="folder_offset_delta")
+        apply_offset = st.button("应用本次频移并同步数据", key="apply_affine_compensation", width="stretch")
+    if apply_offset:
         try:
             result = run_folder_offset(
                 context.data_root,
@@ -503,33 +494,10 @@ def _list_test_sources(context: PageContext, date_names: list[str]) -> list[str]
 _TEST_SELECTION_LOGIC_VERSION = 15
 
 
-def _load_configured_default_sources(context: PageContext) -> list[str] | None:
-    """读取当前数据集的推荐默认名单。"""
-    db_path = database_path(context.metadata_dir)
-    if not db_path.is_file():
-        return None
-    try:
-        folders = load_test_defaults(db_path)
-    except UI_ACTION_ERRORS:
-        return None
-    return folders or None
-
-
-def _default_test_sources(context: PageContext, candidates: list[str]) -> list[str]:
-    """按当前数据集的默认名单过滤候选文件夹。"""
-    configured = _load_configured_default_sources(context)
-    if configured is None:
-        return []
-    available = set(candidates)
-    return sorted(
-        [candidate for candidate in configured if candidate in available],
-        key=build_natural_key,
-    )
-
-
 def _sync_test_selection(
     context: PageContext,
     candidates: list[str],
+    default_sources: list[str],
     selection_key: str,
 ) -> None:
     """按当前候选集补齐默认选择，同时保留用户显式移除的默认项。"""
@@ -540,7 +508,7 @@ def _sync_test_selection(
     scope_changed = st.session_state.get(version_key) != scope
     previous_defaults = set(st.session_state.get(defaults_key, []))
     current_candidates = set(candidates)
-    defaults = set(_default_test_sources(context, candidates))
+    defaults = set(default_sources)
 
     # 首次初始化或默认规则升级时直接采用当前规则的默认选择。
     if scope_changed:
@@ -559,23 +527,31 @@ def _sync_test_selection(
     st.session_state[version_key] = scope
 
 
-def _render_default_test_selection_button(
+def _render_test_selection(
     context: PageContext,
     candidates: list[str],
     selection_key: str,
-) -> None:
-    """提供显式的默认选择恢复入口，避免误用多选框的全选操作。"""
-    if not st.button(
+    label: str,
+    supplement_plan: SupplementPlan | None = None,
+) -> list[str]:
+    """同步默认来源，提供多选和恢复入口。"""
+    defaults = resolve_default_test_sources(context.dataset_spec.default_test_folders, candidates, supplement_plan)
+    _sync_test_selection(context, candidates, defaults, selection_key)
+    if st.button(
         "恢复默认选择",
         key=f"{selection_key}_reset_defaults",
-        help="按 SQLite 中保存的推荐默认名单重新选择",
+        help="按当前数据集的默认名单重新选择",
     ):
-        return
-    defaults = _default_test_sources(context, candidates)
-    st.session_state[selection_key] = defaults
-    st.session_state[f"{selection_key}_defaults"] = defaults
-    st.session_state[f"{selection_key}_suppressed_defaults"] = []
-    st.rerun()
+        st.session_state[selection_key] = defaults
+        st.session_state[f"{selection_key}_defaults"] = defaults
+        st.session_state[f"{selection_key}_suppressed_defaults"] = []
+        st.rerun()
+    return st.multiselect(
+        label,
+        candidates,
+        format_func=lambda value: value.replace("/", " / "),
+        key=selection_key,
+    )
 
 
 def _build_report_stale(context: PageContext, report: object) -> bool:
@@ -747,6 +723,13 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         _render_flat_label_counts(context)
     else:
         _render_taxon_counts(context.init_root, context.hierarchy)
+    supplement_plan = None
+    supplement_ready = context.hierarchy.is_flat
+    if not context.hierarchy.is_flat:
+        scope, supplement_plan, confirmed = _render_supplement_preflight(context, catalog)
+        supplement_ready = (
+            catalog is not None and supplement_plan is not None and not supplement_plan.errors and confirmed
+        )
     eligible_dates = sorted(state.affine_completed_dates, key=build_natural_key)
     test_candidates = _list_test_sources(context, eligible_dates)
     test_selection_key = "full_init_test_selection"
@@ -756,29 +739,10 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     exported_source = st.session_state.pop("test_export_added_source", None)
     if exported_source is not None:
         st.session_state[test_selection_key] = sorted(set(st.session_state.get(test_selection_key, [])) | {exported_source}, key=build_natural_key)
-    _sync_test_selection(
-        context,
-        test_candidates,
-        test_selection_key,
+    selected_test = _render_test_selection(
+        context, test_candidates, test_selection_key,
+        "选择进入 init_test 的来源文件夹", supplement_plan,
     )
-    _render_default_test_selection_button(
-        context,
-        test_candidates,
-        test_selection_key,
-    )
-    selected_test = st.multiselect(
-        "选择进入 init_test 的来源文件夹",
-        test_candidates,
-        format_func=lambda value: value.replace("/", " / "),
-        key=test_selection_key,
-    )
-    supplement_plan = None
-    supplement_ready = context.hierarchy.is_flat
-    if not context.hierarchy.is_flat:
-        scope, supplement_plan, confirmed = _render_supplement_preflight(context, catalog)
-        supplement_ready = (
-            catalog is not None and supplement_plan is not None and not supplement_plan.errors and confirmed
-        )
     if st.button(
         "从 shift_data 重建全量 init",
         disabled=not supplement_ready,

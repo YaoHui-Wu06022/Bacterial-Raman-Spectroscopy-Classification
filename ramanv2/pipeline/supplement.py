@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +15,7 @@ from ramanv2.data.arc_data import (
     list_arc_data_paths,
     read_arc_data,
 )
-from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, is_supplement_source_dir, parse_folder_prefix
+from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, is_date_name, is_supplement_source_dir, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.pipeline.init_builder import build_full_init
 from ramanv2.data.dataset_mapping import DatasetMapping
@@ -46,6 +47,33 @@ class SupplementPlan:
     @property
     def file_count(self) -> int:
         return sum(group.file_count for group in self.groups)
+
+
+def resolve_default_test_sources(
+    configured: tuple[str, ...] | None,
+    candidates: Sequence[str],
+    supplement_plan: SupplementPlan | None = None,
+) -> list[str]:
+    """配置缺失时，每种至少 5 个来源才取倒数第 3 个；补充组只参与计数与排序。"""
+    available = set(candidates)
+    if configured is not None:
+        return sorted(available.intersection(configured), key=build_natural_key)
+
+    by_prefix: dict[str, set[str]] = defaultdict(set)
+    for source in available:
+        prefix = parse_folder_prefix(source.rsplit("/", 1)[-1], uppercase_enable=True)
+        by_prefix[prefix].add(source)
+    if supplement_plan is not None and not supplement_plan.errors:
+        for group in supplement_plan.groups:
+            name = group.folder_name
+            suffix = name[len(group.prefix):]
+            by_prefix[group.prefix].add(f"{suffix}/{name}" if is_date_name(suffix) else name)
+    selected = {
+        sorted(sources, key=build_natural_key)[-3]
+        for sources in by_prefix.values()
+        if len(sources) >= 5
+    }
+    return sorted(selected.intersection(available), key=build_natural_key)
 
 
 def scan_supplement_plan(

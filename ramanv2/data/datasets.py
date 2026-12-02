@@ -48,6 +48,7 @@ class DatasetSpec:
     taxonomy_labels: Mapping[str, str] = field(default_factory=dict)
     hierarchy_config: Mapping[str, Any] = field(default_factory=dict)
     cosmic_removal: FolderCosmicOptions = field(default_factory=FolderCosmicOptions)
+    default_test_folders: tuple[str, ...] | None = None
 
     @property
     def is_flat(self) -> bool:
@@ -239,6 +240,9 @@ def write_dataset_config(
         payload["cosmic_removal"] = build_folder_cosmic_payload(
             build_folder_cosmic_options(cosmic_removal)
         )
+    current_config = load_dataset_config(directory)
+    if "default_test_folders" in current_config:
+        payload["default_test_folders"] = current_config["default_test_folders"]
     _validate_bad_bands(payload["bad_bands"])
     path = directory / DATASET_CONFIG_FILE_NAME
     write_json(path, payload)
@@ -321,6 +325,12 @@ def _build_spec(
         )
     )
     cosmic_removal = build_folder_cosmic_options(config.get("cosmic_removal"))
+    default_test_folders = config.get("default_test_folders")
+    if "default_test_folders" in config and (
+        not isinstance(default_test_folders, list)
+        or any(not isinstance(source, str) or not source.strip() for source in default_test_folders)
+    ):
+        raise ValueError(f"dataset.json.default_test_folders 必须是来源文件夹字符串列表：{directory}")
     return DatasetSpec(
         dataset_id=dataset_id,
         display_name=str(config.get("display_name", "")).strip() or dataset_id,
@@ -335,6 +345,7 @@ def _build_spec(
         taxonomy_labels=taxonomy_labels,
         hierarchy_config=hierarchy_config,
         cosmic_removal=cosmic_removal,
+        default_test_folders=None if default_test_folders is None else tuple(default_test_folders),
     )
 
 

@@ -694,12 +694,8 @@ def _render_skipped_spectra(errors: tuple[str, ...]) -> None:
 
 def _render_analysis_removal_section(context: PageContext, state: PipelineState) -> None:
     """全库高异常分析、预览勾选与二次确认剔除，只在清洗完成后出现。"""
-    st.divider()
-    st.subheader("全库高异常剔除")
-    st.caption(
-        "分析 shift_data 与 extra_data，列出可自动勾选的少数子簇文件夹；"
-        "剔除后归档并标记 init 待重建"
-    )
+    if not st.checkbox("全库高异常剔除", key="analysis_removal_open"):
+        return
     try:
         mapping = context.dataset_mapping()
     except UI_ACTION_ERRORS as error:
@@ -747,7 +743,6 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
             st.rerun()
 
         if report is None:
-            st.info("点击开始分析；符合条件的少数样本会预先勾选")
             return
 
         if not report.folders:
