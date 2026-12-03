@@ -278,9 +278,15 @@ def _commit_current_folder(
 ) -> bool:
     paths = set(folder.relative_paths)
     marked = state.cleaning.marked_paths.intersection(paths)
-    result = commit_paths(context.data_root, state, context.state_file, marked)
+    result = commit_paths(
+        context.data_root,
+        state,
+        context.state_file,
+        marked,
+        shift_root=context.shift_root,
+    )
     if result.missing_paths:
-        st.warning(f"有 {len(result.missing_paths)} 条文件不存在，当前夹暂未完成")
+        set_flash("cleaning", f"有 {len(result.missing_paths)} 条文件不存在，当前夹暂未完成", kind="warning")
         return False
     complete_folder(state.cleaning, folder)
     mark_folders_reviewed(context.data_root, [folder.key], reviewed=True)
@@ -646,6 +652,12 @@ ANALYSIS_EDITOR_KEY = "analysis_removal_editor"
 ANALYSIS_REPORT_KEY = "analysis_removal_report"
 
 
+def _clear_analysis_editor_state() -> None:
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(ANALYSIS_EDITOR_KEY):
+            st.session_state.pop(key, None)
+
+
 def _analysis_report() -> HeterogeneityReport | None:
     report = st.session_state.get(ANALYSIS_REPORT_KEY)
     return report if isinstance(report, HeterogeneityReport) else None
@@ -677,7 +689,7 @@ def _run_analysis_removal_analysis(context: PageContext, mapping, gate) -> None:
         render_action_error("分析", error)
         return
     st.session_state[ANALYSIS_REPORT_KEY] = report
-    st.session_state.pop(ANALYSIS_EDITOR_KEY, None)
+    _clear_analysis_editor_state()
     st.rerun()
 
 
@@ -722,7 +734,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                 st.caption(f"另有 {len(gate.issues) - 8} 条问题未显示，修正后重试")
             if report is not None and st.button("清除已有分析结果", key="analysis_clear_stale"):
                 st.session_state.pop(ANALYSIS_REPORT_KEY, None)
-                st.session_state.pop(ANALYSIS_EDITOR_KEY, None)
+                _clear_analysis_editor_state()
                 st.rerun()
             return
 
@@ -739,7 +751,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
             width="stretch",
         ):
             st.session_state.pop(ANALYSIS_REPORT_KEY, None)
-            st.session_state.pop(ANALYSIS_EDITOR_KEY, None)
+            _clear_analysis_editor_state()
             st.rerun()
 
         if report is None:
@@ -811,7 +823,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
             },
             index=review_frame["sample_id"].to_numpy(),
         )
-        editor_key = f"{ANALYSIS_EDITOR_KEY}_{report.generated_at}"
+        editor_key = f"{ANALYSIS_EDITOR_KEY}_{report.generated_at}_{int(show_all)}"
         edited = st.data_editor(
             editor_frame,
             hide_index=True,
@@ -874,7 +886,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                         expanded=False,
                     )
                 st.session_state.pop(ANALYSIS_REPORT_KEY, None)
-                st.session_state.pop(editor_key, None)
+                _clear_analysis_editor_state()
                 _clear_date_cache()
                 invalidate_ui_cache(*INVALIDATE_ALL)
                 set_flash(
@@ -1014,17 +1026,22 @@ def _render_current_folder(
         ):
             try:
                 state = load_page_state(context)
-                result = commit_paths(context.data_root, state, context.state_file, current_pending)
+                result = commit_paths(
+                    context.data_root,
+                    state,
+                    context.state_file,
+                    current_pending,
+                    shift_root=context.shift_root,
+                )
             except UI_ACTION_ERRORS as error:
                 render_action_error("移除", error)
             else:
                 if result.missing_paths:
-                    st.warning(f"有 {len(result.missing_paths)} 条文件不存在，未移除")
+                    set_flash("cleaning", f"有 {len(result.missing_paths)} 条文件不存在，未移除", kind="warning")
                 else:
                     set_flash("cleaning", f"已移除 {len(result.moved_paths)} 条光谱")
                 _clear_date_cache()
                 invalidate_ui_cache(*INVALIDATE_CLEANING)
-                write_page_state(context, state)
                 st.rerun()
         if row[1].button(
             "完成当前夹",

@@ -11,8 +11,8 @@ import streamlit as st
 from ramanv2.common.device import resolve_device
 from ramanv2.inference.unlabeled_inference import (
     UNLABELED_RESULT_DIR_NAME,
-    INFERENCE_DATA_DIR_NAME,
     list_inference_dates,
+    resolve_inference_data_root,
     run_unlabeled_inference,
 )
 from ramanv2.inference.predictor import load_predictor
@@ -48,6 +48,9 @@ def render_sample_inference_page(context) -> None:
     selected_label = st.selectbox("选择实验目录", experiment_labels, key="inference_experiment")
     experiment_dir = experiment_dirs[experiment_labels.index(selected_label)]
     meta_path = experiment_dir / HIERARCHY_META_FILE_NAME
+    if not meta_path.is_file():
+        st.error("实验目录缺少 hierarchy_meta.json")
+        return
     meta_stat = meta_path.stat()
     meta = cached_json_file(str(meta_path.resolve()), meta_stat.st_mtime_ns, meta_stat.st_size)
     if not isinstance(meta, dict):
@@ -66,8 +69,8 @@ def render_sample_inference_page(context) -> None:
     )
     target_labels = _target_class_names(meta, level_name)
 
-    inference_root = context.dataset_spec.dataset_dir / INFERENCE_DATA_DIR_NAME
-    date_dirs = list_inference_dates(inference_root)
+    inference_root = resolve_inference_data_root(context.dataset_spec.dataset_dir)
+    date_dirs = list_inference_dates(context.dataset_spec.dataset_dir)
     st.caption(f"实验目录：{experiment_dir}")
     metrics = st.columns(3)
     metrics[0].metric("数据集", context.dataset_id)

@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ramanv2.data.arc_data import iter_arc_data_paths
+from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
 from ramanv2.data.naming import BEAD_FOLDER_NAME, DATE_PATTERN, MANUAL_DELETE_RELATIVE, PIPELINE_RESERVED_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import (
@@ -285,11 +286,13 @@ def commit_paths(
     state_path: Path | str,
     paths: set[str] | list[str] | tuple[str, ...],
     reason: str | None = None,
+    shift_root: Path | str | None = None,
 ) -> CommitResult:
     """把指定光谱移入可恢复目录，并立刻保存状态和提交日志。"""
     root = Path(root_dir).resolve()
+    shift_base = Path(shift_root).resolve() if shift_root is not None else root.parent / "shift_data"
     target_root = root / MANUAL_DELETE_RELATIVE
-    normalized = sorted({str(path).replace("\\\\", "/") for path in paths})
+    normalized = sorted({str(path).replace("\\", "/") for path in paths})
     moved, missing, moves = [], [], {}
     purged: list[str] = []
     for relative in normalized:
@@ -307,9 +310,11 @@ def commit_paths(
         elif not target.is_file():
             missing.append(relative)
     dates = {relative.split("/", 1)[0] for relative in moved + purged}
+    purged_dates = {relative.split("/", 1)[0] for relative in purged}
     snapshots = [lineage_path(root), Path(state_path), Path(state_path).parent / COMMIT_LOG_NAME]
     snapshots.extend(root / date for date in dates)
     snapshots.extend(target_root / date for date in dates)
+    snapshots.extend(shift_base / date / SHIFT_DIR_NAME / "affine.json" for date in purged_dates)
     working = state.copy()
     cleaning = working.cleaning
     with preserve_paths(snapshots):
@@ -321,6 +326,9 @@ def commit_paths(
         for relative in purged:
             (root / relative).unlink()
             remove_empty_parent_directories((root / relative).parent, root)
+        for date_name in purged_dates:
+            invalidate_calibration_report(shift_base, date_name, reason="bead_purged")
+            working.affine_completed_dates.discard(date_name)
         reasons = {}
         purged_set = set(purged)
         for relative in normalized:

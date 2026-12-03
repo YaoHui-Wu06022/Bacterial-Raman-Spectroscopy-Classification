@@ -14,12 +14,18 @@ from ramanv2.data.arc_data import (
     read_arc_data,
 )
 from ramanv2.data.naming import BEAD_FOLDER_NAME, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, parse_folder_prefix
-from ramanv2.common.file_ops import append_json_line, remove_empty_parent_directories
+from ramanv2.common.file_ops import (
+    append_json_line,
+    move_files,
+    preserve_paths,
+    remove_empty_parent_directories,
+)
 from ramanv2.common.paths import build_natural_key
-from ramanv2.data.calibration.affine import invalidate_calibration_report
+from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
 from ramanv2.data.dataset_mapping import DatasetMapping, build_prefix_to_genus
 from ramanv2.pipeline.cleaning import discard_removed_date
 from ramanv2.pipeline.lineage import (
+    lineage_path,
     record_purge,
     record_restore,
 )
@@ -142,6 +148,17 @@ def scan_deleted_folders(data_root: Path | str) -> list[DeletedFolder]:
     return records
 
 
+def _normalize_manual_relative_paths(
+    selected_relative_paths: list[str] | tuple[str, ...] | set[str],
+) -> list[str]:
+    prefix = f"{MANUAL_DELETE_RELATIVE.as_posix()}/"
+    normalized = {
+        path[len(prefix):] if path.startswith(prefix) else path
+        for path in (str(item).replace("\\", "/") for item in selected_relative_paths)
+    }
+    return sorted(normalized, key=build_natural_key)
+
+
 def _restore_bead_spectra(
     data_root: Path,
     shift_root: Path,
@@ -153,25 +170,30 @@ def _restore_bead_spectra(
     小球谱变化意味着日期级仿射参数必须重算，因此这里把 ``affine.json`` 置为 pending；
     普通谱的恢复不做这一步。
     """
-    sources = {record.relative_path: data_root / MANUAL_DELETE_RELATIVE.as_posix() / record.relative_path for record in records}
+    manual_root = data_root / MANUAL_DELETE_RELATIVE.as_posix()
+    sources = {record.relative_path: manual_root / record.relative_path for record in records}
     targets = {record.relative_path: data_root / record.relative_path for record in records}
-    created: list[Path] = []
-    try:
-        for relative, source in sources.items():
-            target = targets[relative]
-            if not source.is_file():
-                raise FileNotFoundError(f"人工删除小球光谱不存在：{source}")
-            if target.exists():
-                raise FileExistsError(f"小球原始目标已存在：{target}")
-            wavenumbers, intensities = read_arc_data(source)
-            if not wavenumbers.size or wavenumbers.size != intensities.size:
-                raise ValueError(f"无效小球光谱：{source}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-            created.append(target)
+    for relative, source in sources.items():
+        target = targets[relative]
+        if not source.is_file():
+            raise FileNotFoundError(f"人工删除小球光谱不存在：{source}")
+        if target.exists():
+            raise FileExistsError(f"小球原始目标已存在：{target}")
+        wavenumbers, intensities = read_arc_data(source)
+        if not wavenumbers.size or wavenumbers.size != intensities.size:
+            raise ValueError(f"无效小球光谱：{source}")
 
+    dates = {record.date_name for record in records}
+    log_path = Path(state_path).resolve().parent / RESTORE_LOG_NAME
+    snapshots = [lineage_path(data_root), Path(state_path), log_path]
+    snapshots.extend(data_root / date_name for date_name in dates)
+    snapshots.extend(manual_root / date_name for date_name in dates)
+    snapshots.extend(shift_root / date_name / SHIFT_DIR_NAME / "affine.json" for date_name in dates)
+    with preserve_paths(snapshots):
+        move_files({sources[relative]: targets[relative] for relative in sources})
+        for parent in {source.parent for source in sources.values()}:
+            remove_empty_parent_directories(parent, data_root)
         state = load_pipeline_state(state_path)
-        dates = {record.date_name for record in records}
         for record in records:
             state.cleaning.committed_paths.discard(record.relative_path)
             state.cleaning.marked_paths.discard(record.relative_path)
@@ -183,13 +205,8 @@ def _restore_bead_spectra(
             invalidate_calibration_report(shift_root, date_name)
             state.affine_completed_dates.discard(date_name)
         write_pipeline_state(state_path, state)
-
-        for source in sources.values():
-            source.unlink()
-        for parent in {source.parent for source in sources.values()}:
-            remove_empty_parent_directories(parent, data_root)
         append_json_line(
-            Path(state_path).resolve().parent / RESTORE_LOG_NAME,
+            log_path,
             {
                 "operation": "restore_bead",
                 "recorded_at": datetime.now(timezone.utc).isoformat(),
@@ -206,20 +223,16 @@ def _restore_bead_spectra(
                 ],
             },
         )
-        return {
-            "status": "bead_restored",
-            "restored_file_count": len(records),
-            "dates": sorted(dates, key=build_natural_key),
-            "paths": sorted(sources, key=build_natural_key),
-            "targets": sorted(
-                {f"{record.date_name}/{BEAD_FOLDER_NAME}" for record in records},
-                key=build_natural_key,
-            ),
-        }
-    except Exception:
-        for target in created:
-            target.unlink(missing_ok=True)
-        raise
+    return {
+        "status": "bead_restored",
+        "restored_file_count": len(records),
+        "dates": sorted(dates, key=build_natural_key),
+        "paths": sorted(sources, key=build_natural_key),
+        "targets": sorted(
+            {f"{record.date_name}/{BEAD_FOLDER_NAME}" for record in records},
+            key=build_natural_key,
+        ),
+    }
 
 
 def restore_deleted_spectra(
@@ -238,12 +251,7 @@ def restore_deleted_spectra(
     del init_root  # 恢复只作用于 cosmic_data；init 由数据集获取页按需重建。
     root = Path(data_root).resolve()
     shift_base = Path(shift_root).resolve()
-    normalized = set()
-    for item in selected_relative_paths:
-        path = str(item).replace("\\", "/")
-        prefix = f"{MANUAL_DELETE_RELATIVE.as_posix()}/"
-        normalized.add(path[len(prefix):] if path.startswith(prefix) else path)
-    selected = sorted(normalized, key=build_natural_key)
+    selected = _normalize_manual_relative_paths(selected_relative_paths)
     if not selected:
         raise ValueError("至少选择一条需要恢复的光谱")
     prefix_genus = build_prefix_to_genus(dataset_mapping)
@@ -261,32 +269,34 @@ def restore_deleted_spectra(
             raise ValueError("小球光谱不能与普通采集光谱混合恢复")
         return _restore_bead_spectra(root, shift_base, state_path, chosen)
     affected_dates = {record.date_name for record in chosen}
+    manual_root = root / MANUAL_DELETE_RELATIVE.as_posix()
 
     source_raw: dict[str, Path] = {}
     raw_targets: dict[str, Path] = {}
     for record in chosen:
         if not record.genus or prefix_genus.get(record.prefix) != record.genus:
             raise ValueError(f"删除文件夹前缀未映射：{record.folder_name}")
-        raw_source = root / MANUAL_DELETE_RELATIVE.as_posix() / record.relative_path
+        raw_source = manual_root / record.relative_path
         raw_target = root / record.relative_path
         if not raw_source.is_file():
             raise FileNotFoundError(f"人工删除光谱不存在：{raw_source}")
         if raw_target.exists():
             raise FileExistsError(f"原始目标已存在：{raw_target}")
+        raw_x, raw_y = read_arc_data(raw_source)
+        if not raw_x.size or raw_x.size != raw_y.size:
+            raise ValueError(f"无效光谱：{record.relative_path}")
         source_raw[record.relative_path] = raw_source
         raw_targets[record.relative_path] = raw_target
 
-    created_raw: list[Path] = []
-    try:
+    log_path = Path(state_path).resolve().parent / RESTORE_LOG_NAME
+    snapshots = [lineage_path(root), Path(state_path), log_path]
+    snapshots.extend(root / date_name for date_name in affected_dates)
+    snapshots.extend(manual_root / date_name for date_name in affected_dates)
+    with preserve_paths(snapshots):
         # 只从 cosmic_data/delete/manual 把原始谱移回原位，不派生任何 shift 输出。
-        for record in chosen:
-            raw_x, raw_y = read_arc_data(source_raw[record.relative_path])
-            if not raw_x.size or raw_x.size != raw_y.size:
-                raise ValueError(f"无效光谱：{record.relative_path}")
-            raw_targets[record.relative_path].parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_raw[record.relative_path], raw_targets[record.relative_path])
-            created_raw.append(raw_targets[record.relative_path])
-
+        move_files({source_raw[record.relative_path]: raw_targets[record.relative_path] for record in chosen})
+        for parent in {path.parent for path in source_raw.values()}:
+            remove_empty_parent_directories(parent, root)
         record_restore(root, selected)
 
         state = load_pipeline_state(state_path)
@@ -309,13 +319,8 @@ def restore_deleted_spectra(
             state.dataset_builds["full_init"] = updated_full
         write_pipeline_state(state_path, state)
 
-        for path in source_raw.values():
-            path.unlink()
-        for parent in {path.parent for path in source_raw.values()}:
-            remove_empty_parent_directories(parent, root)
-
         append_json_line(
-            Path(state_path).resolve().parent / RESTORE_LOG_NAME,
+            log_path,
             {
                 "operation": "restore",
                 "recorded_at": datetime.now(timezone.utc).isoformat(),
@@ -332,20 +337,16 @@ def restore_deleted_spectra(
                 ],
             },
         )
-        return {
-            "status": "ready",
-            "restored_file_count": len(chosen),
-            "dates": sorted(affected_dates, key=build_natural_key),
-            "paths": selected,
-            "targets": sorted(
-                {f"{record.date_name}/{record.folder_name}" for record in chosen},
-                key=build_natural_key,
-            ),
-        }
-    except Exception:
-        for path in created_raw:
-            path.unlink(missing_ok=True)
-        raise
+    return {
+        "status": "ready",
+        "restored_file_count": len(chosen),
+        "dates": sorted(affected_dates, key=build_natural_key),
+        "paths": selected,
+        "targets": sorted(
+            {f"{record.date_name}/{record.folder_name}" for record in chosen},
+            key=build_natural_key,
+        ),
+    }
 
 
 def purge_deleted_spectra(
@@ -360,12 +361,7 @@ def purge_deleted_spectra(
     """
     root = Path(data_root).resolve()
     manual_root = root / MANUAL_DELETE_RELATIVE.as_posix()
-    normalized = set()
-    for item in selected_relative_paths:
-        path = str(item).replace("\\", "/")
-        prefix = f"{MANUAL_DELETE_RELATIVE.as_posix()}/"
-        normalized.add(path[len(prefix):] if path.startswith(prefix) else path)
-    selected = sorted(normalized, key=build_natural_key)
+    selected = _normalize_manual_relative_paths(selected_relative_paths)
     if not selected:
         raise ValueError("至少选择一条需要彻底删除的光谱")
     paths: dict[str, Path] = {}
@@ -377,43 +373,52 @@ def purge_deleted_spectra(
             raise FileNotFoundError(f"人工删除光谱不存在：{path}")
         paths[relative] = path
 
-    record_purge(root, selected)
-    state = load_pipeline_state(state_path)
-    for relative in selected:
-        state.cleaning.committed_paths.discard(relative)
-    write_pipeline_state(state_path, state)
-
-    for path in paths.values():
-        path.unlink()
-    for parent in {path.parent for path in paths.values()}:
-        remove_empty_parent_directories(parent, root)
-
-    # 整日期已无任何数据（活动或可恢复）时，仿射结论与清洗记录一并作废，
-    # 否则该日期会以“待增量建 init”的形式残留在页面上。
     dates = sorted({path.split("/", 1)[0] for path in selected}, key=build_natural_key)
-    emptied = [date_name for date_name in dates if not (root / date_name).exists()]
-    if emptied:
+    log_path = Path(state_path).resolve().parent / RESTORE_LOG_NAME
+    snapshots = [lineage_path(root), Path(state_path), log_path]
+    snapshots.extend(manual_root / date_name for date_name in dates)
+    with preserve_paths(snapshots):
+        for path in paths.values():
+            path.unlink()
+        for parent in {path.parent for path in paths.values()}:
+            remove_empty_parent_directories(parent, root)
+
+        record_purge(root, selected)
+        state = load_pipeline_state(state_path)
+        for relative in selected:
+            state.cleaning.committed_paths.discard(relative)
+
+        # 整日期已无任何数据（活动或可恢复）时，仿射结论与清洗记录一并作废，
+        # 否则该日期会以“待增量建 init”的形式残留在页面上。
+        emptied = [
+            date_name
+            for date_name in dates
+            if not any(
+                (base / date_name).exists()
+                for base in (root, root / MANUAL_DELETE_RELATIVE, root / FOLDER_DELETE_RELATIVE)
+            )
+        ]
         for date_name in emptied:
             discard_removed_date(state.cleaning, date_name)
             state.affine_completed_dates.discard(date_name)
         write_pipeline_state(state_path, state)
 
-    append_json_line(
-        Path(state_path).resolve().parent / RESTORE_LOG_NAME,
-        {
-            "operation": "purge",
-            "recorded_at": datetime.now(timezone.utc).isoformat(),
-            "items": [
-                {
-                    "source_manual": str(paths[relative]),
-                    "date": relative.split("/", 1)[0],
-                    "folder": relative.split("/")[1],
-                    "file": "/".join(relative.split("/")[2:]),
-                }
-                for relative in selected
-            ],
-        },
-    )
+        append_json_line(
+            log_path,
+            {
+                "operation": "purge",
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "items": [
+                    {
+                        "source_manual": str(paths[relative]),
+                        "date": relative.split("/", 1)[0],
+                        "folder": relative.split("/")[1],
+                        "file": "/".join(relative.split("/")[2:]),
+                    }
+                    for relative in selected
+                ],
+            },
+        )
     return {
         "status": "purged",
         "purged_file_count": len(selected),
@@ -427,7 +432,7 @@ def restore_deleted_folder(
     shift_root: Path | str,
     init_root: Path | str,
     state_path: Path | str,
-    dataset_mapping: DatasetMapping,
+    dataset_mapping: DatasetMapping | None,
     source_id: str,
 ) -> dict[str, object]:
     """把整夹删除归档整体移回 cosmic_data，并让该文件夹重新进入清洗队列。
@@ -435,7 +440,7 @@ def restore_deleted_folder(
     只改 cosmic 与清洗状态：不写 shift、不作废审核结论。shift 由仿射校准页的重建入口
     按已确认参数生成（重建时才作废该日期审核结论），init 由数据集获取页重建。
     """
-    del init_root, dataset_mapping  # 整夹恢复不写 shift、不写 init。
+    del shift_root, init_root, dataset_mapping  # 整夹恢复不写 shift、不写 init。
     root = Path(data_root).resolve()
     parts = str(source_id).replace("\\", "/").split("/", 1)
     if len(parts) != 2:
@@ -458,9 +463,10 @@ def restore_deleted_folder(
         f"{date_name}/{folder_name}/{item.relative_to(archive).as_posix()}"
         for item in files
     ]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(archive), str(target))
-    try:
+    with preserve_paths([archive, target, lineage_path(root), Path(state_path)]):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(archive), str(target))
+        remove_empty_parent_directories(archive.parent, root)
         record_restore(root, relative_paths)
         state = load_pipeline_state(state_path)
         state.cleaning.folder_catalog.setdefault(date_name, set()).add(folder_name)
@@ -468,11 +474,6 @@ def restore_deleted_folder(
         state.cleaning.completed_folder_keys.discard(f"{date_name}/{folder_name}")
         invalidate_downstream(state, [date_name])
         write_pipeline_state(state_path, state)
-    except Exception:
-        if target.exists() and not archive.exists():
-            archive.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(target), str(archive))
-        raise
     return {
         "status": "folder_restored",
         "source_id": source_id,

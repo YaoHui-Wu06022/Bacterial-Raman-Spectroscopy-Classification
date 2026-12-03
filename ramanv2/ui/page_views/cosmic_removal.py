@@ -142,22 +142,24 @@ def _render_preview(report: dict) -> None:
         reference = build_folder_cosmic_reference(folder.intensities, options)
         if reference is not None:
             figure, axis = plt.subplots(figsize=(10, 3))
-            x = folder.wavenumbers[0]
-            axis.plot(x, reference.median, color="#4C72B0", lw=1.0, label="文件夹中值")
-            guard = reference.guard_mask
-            axis.scatter(
-                x[guard], reference.median[guard],
-                color="#D62728", s=12, label="真实峰保护",
-            )
-            axis.set_xlabel("拉曼位移 (cm$^{-1}$)")
-            axis.set_ylabel("强度")
-            axis.legend(fontsize=7)
-            axis.tick_params(labelsize=7)
-            figure.tight_layout()
-            st.pyplot(figure)
-            plt.close(figure)
-    except UI_ACTION_ERRORS:
-        pass
+            try:
+                x = folder.wavenumbers[0]
+                axis.plot(x, reference.median, color="#4C72B0", lw=1.0, label="文件夹中值")
+                guard = reference.guard_mask
+                axis.scatter(
+                    x[guard], reference.median[guard],
+                    color="#D62728", s=12, label="真实峰保护",
+                )
+                axis.set_xlabel("拉曼位移 (cm$^{-1}$)")
+                axis.set_ylabel("强度")
+                axis.legend(fontsize=7)
+                axis.tick_params(labelsize=7)
+                figure.tight_layout()
+                st.pyplot(figure)
+            finally:
+                plt.close(figure)
+    except UI_ACTION_ERRORS as error:
+        st.warning(f"预览图绘制失败：{error}")
 
 
 def _generate_batches(context: PageContext, batches: list[dict]) -> list[str]:

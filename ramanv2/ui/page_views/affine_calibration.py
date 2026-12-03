@@ -16,7 +16,7 @@ from ramanv2.pipeline.calibration import (
     run_date_rebuild,
     run_identity_affine,
 )
-from ramanv2.pipeline.cleaning import reconcile_cleaning_records
+from ramanv2.pipeline.cleaning import reconcile_cleaning_records, scan_date_names
 from ramanv2.pipeline.lineage import has_active_source_folders, lineage_path, load_folder_lineage
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.read_cache import cached_calibration_reports
@@ -273,10 +273,22 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
             and has_active_source_folders(context.data_root, date_name)
             and not has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME)
         ]
+        uncalibrated_targets = [
+            date_name for date_name in pending
+            if date_name not in dates
+            and date_name not in identity_targets
+            and has_active_source_folders(context.data_root, date_name)
+        ]
         skipped_targets = [
             date_name for date_name in pending
-            if date_name not in dates and date_name not in identity_targets
+            if date_name not in dates
+            and date_name not in identity_targets
+            and date_name not in uncalibrated_targets
         ]
+        if uncalibrated_targets:
+            st.caption("需先完成仿射校准后才能更新 shift：" + "、".join(uncalibrated_targets))
+        if skipped_targets:
+            st.caption("缺少 cosmic 数据，暂无法更新：" + "、".join(skipped_targets))
         if identity_targets:
             st.caption(
                 "以下日期无小球，可发布 identity 校准（scale=1/offset=0）后更新 shift："
@@ -307,14 +319,13 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
                     f"已发布 {len(changed)} 个日期的 identity；"
                     "init 可到「数据集获取」更新"
                     + (f"；失败：{'；'.join(failures)}" if failures else ""),
+                    kind="warning" if failures else "success",
                 )
                 st.rerun()
         if not dates:
             st.info("没有可复用的日期")
             return
         st.caption("复用仿射参数更新 shift_data。init 与 init_test 在「数据集获取」同步。")
-        if skipped_targets:
-            st.caption("缺少 cosmic 数据，暂无法更新：" + "、".join(skipped_targets))
         if update_targets and st.button(
             f"更新全部待同步的 shift 日期（{len(update_targets)} 个）",
             key="affine_rebuild_pending_confirm",
@@ -381,9 +392,7 @@ def _render_identity_affine_page(context: PageContext, state) -> None:
         write_page_state(context, state)
     cleaned_dates = sorted(state.cleaning.completed_date_names)
     if not cleaned_dates and context.data_root.is_dir():
-        cleaned_dates = sorted(
-            path.name for path in context.data_root.iterdir() if path.is_dir()
-        )
+        cleaned_dates = scan_date_names(context.data_root)
     eligible_dates = [
         date_name for date_name in cleaned_dates
         if has_active_source_folders(context.data_root, date_name)
@@ -428,6 +437,7 @@ def _render_identity_affine_page(context: PageContext, state) -> None:
             "affine_identity",
             f"已发布 {len(changed)} 个日期的 identity 校准"
             + (f"；失败 {len(failed)} 个：{'; '.join(failed)}" if failed else ""),
+            kind="warning" if failed else "success",
         )
         st.rerun()
 

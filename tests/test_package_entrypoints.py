@@ -198,3 +198,17 @@ def test_acquisition_builds_train_and_test_on_demand(tmp_path, monkeypatch):
     assert wavenumbers.size == 995
     assert wavenumbers[0] == 400 and wavenumbers[-1] == 1800
     assert not ((900 <= wavenumbers) & (wavenumbers <= 940)).any()
+
+
+def test_dataset_bad_bands_parsing_and_inference_dates(tmp_path):
+    from ramanv2.inference.unlabeled_inference import INFERENCE_DATA_DIR_NAME, list_inference_dates
+    from ramanv2.ui.page_views.dataset_config import _format_bad_bands, _parse_bad_bands
+
+    bands = ((900.0, 940.0), (1000.0, 1010.5))
+    assert _parse_bad_bands(_format_bad_bands(bands)) == bands
+    assert _parse_bad_bands("900-940，1000~1010.5; 1200-1210") == bands + ((1200.0, 1210.0),)
+
+    dataset_dir = tmp_path / "dataset" / "PB"
+    date_dir = dataset_dir / INFERENCE_DATA_DIR_NAME / "20240525"
+    date_dir.mkdir(parents=True)
+    assert list_inference_dates(dataset_dir) == [date_dir.resolve()]

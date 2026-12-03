@@ -635,7 +635,7 @@ def remove_source_folder(
 ) -> dict[str, object]:
     """只归档 cosmic 整夹及其已有单谱归档；失败时恢复文件与走向记录。"""
     root = Path(data_root).resolve()
-    parts = str(source_id).replace("\\\\", "/").split("/")
+    parts = str(source_id).replace("\\", "/").split("/")
     if len(parts) != 2:
         raise ValueError("source_id 必须是 日期/文件夹")
     date_name, folder_name = parts

@@ -18,12 +18,12 @@ from ramanv2.ui.page_state import (
 )
 
 
-_BAD_BAND_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[-~,，]\s*(\d+(?:\.\d+)?)\s*$")
+_BAD_BAND_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[-~]\s*(\d+(?:\.\d+)?)\s*$")
 
 
 def _parse_bad_bands(text: str) -> tuple[tuple[float, float], ...]:
     """解析“900-940, 1000-1010”形式的坏区。"""
-    items = [item for item in re.split(r"[;；\n]", text or "") if item.strip()]
+    items = [item for item in re.split(r"[,，;；\n]", text or "") if item.strip()]
     bands = []
     for item in items:
         match = _BAD_BAND_PATTERN.fullmatch(item)
@@ -118,6 +118,10 @@ def render_dataset_config_page(context: PageContext) -> None:
         except UI_ACTION_ERRORS as error:
             render_action_error("保存", error)
             return
+        if dataset_id != st.session_state.get("dataset_id"):
+            for key in list(st.session_state.keys()):
+                if key not in {"dataset_id", "active_page"}:
+                    del st.session_state[key]
         st.session_state["dataset_id"] = dataset_id
         invalidate_ui_cache(*INVALIDATE_ALL)
         st.rerun()

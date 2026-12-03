@@ -279,11 +279,16 @@ def load_calibration_report(output_root: Path | str, date_name: str) -> dict[str
     return payload
 
 
-def invalidate_calibration_report(output_root: Path | str, date_name: str) -> bool:
+def invalidate_calibration_report(
+    output_root: Path | str,
+    date_name: str,
+    *,
+    reason: str = "restore_invalidated",
+) -> bool:
     """把日期的仿射报告状态改为 pending，使其重新进入校准队列；返回是否发生变更。
 
     保留原有参数与历史，只改状态，便于追溯。报告不存在或已非 manual_approved 时不改动。
-    恢复流程专用：源谱变化后旧校准不再适用，日期必须重新分析并确认。
+    源谱变化后旧校准不再适用，日期必须重新分析并确认。
     """
     report_path = Path(output_root).resolve() / str(date_name) / SHIFT_DIR_NAME / "affine.json"
     if not report_path.is_file():
@@ -294,16 +299,11 @@ def invalidate_calibration_report(output_root: Path | str, date_name: str) -> bo
     updated = {
         **payload,
         "status": "pending",
-        "invalidated_reason": "restore_invalidated",
+        "invalidated_reason": reason,
         "invalidated_at": datetime.now(timezone.utc).isoformat(),
     }
     updated.pop("shift_dir", None)
-    temporary = create_temporary_path(report_path)
-    try:
-        _write_json(temporary, updated)
-        publish_file(temporary, report_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_json(report_path, updated)
     return True
 
 

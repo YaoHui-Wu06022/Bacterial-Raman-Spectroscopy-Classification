@@ -253,3 +253,53 @@ def test_database_upgrade_removes_obsolete_tables_and_preserves_records(legacy_d
     with closing(sqlite3.connect(report["backup"])) as backup:
         assert backup.execute("SELECT count(*) FROM files").fetchone() == (1,)
         assert backup.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("1",)
+
+
+def test_cleaning_bead_invalidation_and_restore_rollback(init_paths, monkeypatch):
+    from ramanv2.common.file_ops import read_json
+    from ramanv2.data.naming import BEAD_FOLDER_NAME, MANUAL_DELETE_RELATIVE
+    from ramanv2.pipeline import cleaning, deleted_data
+    from ramanv2.pipeline.lineage import remove_source_folder
+
+    spec, state, state_path, _, _ = init_paths
+    axis = np.linspace(400, 1800, 16)
+    bead_path = spec.cosmic_dir / "20240101" / BEAD_FOLDER_NAME / "bead1.arc_data"
+    write_arc_data(bead_path, axis, axis)
+
+    result = cleaning.commit_paths(
+        spec.cosmic_dir,
+        state,
+        state_path,
+        [f"20240101\\{BEAD_FOLDER_NAME}\\bead1.arc_data", "20240101\\A1\\cell1.arc_data"],
+        shift_root=spec.shift_dir,
+    )
+    assert len(result.moved_paths) == 2
+    assert not bead_path.exists()
+    assert not (spec.cosmic_dir / MANUAL_DELETE_RELATIVE / "20240101" / BEAD_FOLDER_NAME).exists()
+    assert "20240101" not in state.affine_completed_dates
+    assert read_json(spec.shift_dir / "20240101" / "shift" / "affine.json")["status"] == "pending"
+
+    manual_file = spec.cosmic_dir / MANUAL_DELETE_RELATIVE / "20240101" / "A1" / "cell1.arc_data"
+    assert manual_file.is_file()
+    mapping = DatasetMapping(
+        ("genus", "prefix"),
+        "prefix",
+        "genus",
+        {"A": {"genus": "G", "prefix": "A"}, "B": {"genus": "G", "prefix": "B"}},
+    )
+    before_db = state_path.read_bytes()
+
+    def fail_append(*args, **kwargs):
+        raise RuntimeError("log write failed")
+
+    monkeypatch.setattr(deleted_data, "append_json_line", fail_append)
+    with pytest.raises(RuntimeError, match="log write failed"):
+        deleted_data.restore_deleted_spectra(
+            spec.cosmic_dir, spec.shift_dir, spec.init_dir, state_path, mapping, ["20240101/A1/cell1.arc_data"]
+        )
+    assert manual_file.is_file()
+    assert not (spec.cosmic_dir / "20240101" / "A1" / "cell1.arc_data").exists()
+    assert state_path.read_bytes() == before_db
+
+    folder_report = remove_source_folder(spec.cosmic_dir, "20240101\\B1")
+    assert folder_report["moved_paths"] == ["20240101/B1/cell1.arc_data"]

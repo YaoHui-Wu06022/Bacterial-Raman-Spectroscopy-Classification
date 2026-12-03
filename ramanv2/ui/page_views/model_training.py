@@ -319,22 +319,32 @@ def _render_platform_export(profile_id: str, display_name: str, bundle_root: Pat
     st.divider()
     st.subheader("远程平台数据包")
     output_dir = bundle_root / profile_id
+    report_key = f"platform_bundle_report_{profile_id}"
     st.caption(f"当前数据集：{display_name}；输出目录：{output_dir}")
     if st.button(f"生成 {DATA_ARCHIVE_NAME} 和 ramanv2.zip", width="stretch"):
         try:
             with st.spinner("正在生成数据包…"):
                 report = build_platform_bundle(profile_id, output_dir)
+            st.session_state[report_key] = report
             st.success("数据包生成完成")
-            data_report = report.get("data_archive", {})
-            package_report = report.get("package_archive", {})
-            if isinstance(data_report, dict) and isinstance(package_report, dict):
-                st.write(f"样本数量：{report.get('sample_count', 0)}")
-                st.write(f"分阶段样本数：{report.get('sample_counts', {})}")
-                st.write(f"数据包路径：{data_report.get('output_path', '')}")
-                st.write(f"源码包路径：{package_report.get('output_path', '')}")
-            _render_download_buttons(report)
         except UI_ACTION_ERRORS as error:
             render_action_error("数据包生成", error)
+    report = st.session_state.get(report_key)
+    if isinstance(report, dict):
+        data_report = report.get("data_archive", {})
+        package_report = report.get("package_archive", {})
+        if isinstance(data_report, dict) and isinstance(package_report, dict):
+            st.write(f"样本数量：{report.get('sample_count', 0)}")
+            st.write(f"分阶段样本数：{report.get('sample_counts', {})}")
+            st.write(f"数据包路径：{data_report.get('output_path', '')}")
+            st.write(f"源码包路径：{package_report.get('output_path', '')}")
+        _render_download_buttons(report)
+    else:
+        default_report = {
+            "data_archive": {"output_path": str(output_dir / DATA_ARCHIVE_NAME)},
+            "package_archive": {"output_path": str(output_dir / "ramanv2.zip")},
+        }
+        _render_download_buttons(default_report)
 
 
 def _render_download_buttons(report: dict[str, object]) -> None:
