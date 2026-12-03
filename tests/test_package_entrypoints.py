@@ -22,6 +22,37 @@ from ramanv2.ui import page_context
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_cleaning_and_supplement_review_entrypoints(tmp_path):
+    from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
+    from ramanv2.ui.page_views.cleaning import render_cleaning_page
+    from tools.review_extra_data import archive_spectra
+
+    assert callable(render_cleaning_page)
+    supplemental = tmp_path / "extra_data"
+    source = supplemental / "A1"
+    axis = np.linspace(600, 1800, 32)
+    write_arc_data(source / "cell1.arc_data", axis, axis)
+    state_path = tmp_path / "pipeline.db"
+    state = PipelineState(dataset_builds={"full_init": {"status": "ready"}})
+    write_pipeline_state(state_path, state)
+
+    page = AppTest.from_string(
+        "import streamlit as st\n"
+        "from tools.review_extra_data import render_review\n"
+        "render_review(st.session_state.root, st.session_state.state_path)\n"
+    )
+    page.session_state.root = tmp_path
+    page.session_state.state_path = state_path
+    page.run()
+    assert not page.exception
+    assert page.selectbox[0].value == "A1"
+
+    assert archive_spectra(supplemental, source, {"A1/cell1.arc_data"}, state_path) == 1
+    report = load_pipeline_state(state_path).dataset_builds["full_init"]
+    assert report["status"] == "pending"
+    assert report["supplement_pending"] is True
+
+
 def test_package_dependencies_and_notebook_imports():
     dependencies = {}
     package = ROOT / "ramanv2"

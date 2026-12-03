@@ -10,6 +10,7 @@ import numpy as np
 from matplotlib.collections import PolyCollection
 
 from ramanv2.common.plotting import add_bad_band_spans, configure_matplotlib_fonts, shorten_class_names
+from ramanv2.spectra.normalize import normalize_spectrum
 from ramanv2.spectra.axis import estimate_gap_indices
 from ramanv2.spectra.bad_bands import normalize_bad_bands
 
@@ -212,7 +213,10 @@ def write_class_band_heatmap(
     if len(importance) != len(mean_spectrum) or len(importance) != len(wavenumbers):
         raise ValueError("波段归因、平均光谱与波数轴长度必须一致")
     display_name = shorten_class_names((class_name,))[0]
-    normalized_spectrum = _normalize_spectrum(mean_spectrum)
+    normalized_spectrum = (
+        np.zeros_like(mean_spectrum) if np.ptp(mean_spectrum) < 1e-8
+        else normalize_spectrum(mean_spectrum, "minmax", eps=1e-8)
+    )
     figure, axis = plt.subplots(figsize=(12, 4.5))
     add_bad_band_spans(axis, normalize_bad_bands(bad_bands), alpha=0.15, zorder=0)
     _add_colored_band_fill(axis, wavenumbers, normalized_spectrum, importance)
@@ -248,13 +252,6 @@ def _build_class_plot_name(class_name: str) -> str:
     """将层级类别名转为稳定的单图文件名片段。"""
     parts = str(class_name).replace("\\", "/").split("/")
     return "__".join(part for part in parts if part)
-
-
-def _normalize_spectrum(values: np.ndarray) -> np.ndarray:
-    """将单条平均光谱压缩到零至一的绘图范围。"""
-    lower = float(np.min(values))
-    upper = float(np.max(values))
-    return np.zeros_like(values) if upper - lower < 1e-8 else (values - lower) / (upper - lower)
 
 
 def _add_colored_band_fill(

@@ -132,30 +132,15 @@ def build_split_indices(
     train_ratio: float,
     seed: int,
 ) -> tuple[list[int], list[int]]:
-    """生成按索引排序的 train/val 切分，供落盘和训练共用。"""
-    train_indices, val_indices = split_by_lowest_level_ratio(
-        dataset,
-        train_ratio=float(train_ratio),
-        seed=int(seed),
-    )
-    return (
-        sorted(int(index) for index in train_indices),
-        sorted(int(index) for index in val_indices),
-    )
-
-
-def split_by_lowest_level_ratio(
-    dataset: Any,
-    train_ratio: float = 0.8,
-    seed: int = 42,
-    min_train_samples: int = 1,
-) -> tuple[list[int], list[int]]:
-    """按最后一个真实层级分组，执行样本级 train/val 切分。"""
+    """按最细类别随机切分，返回按原始索引排序的训练与验证样本。"""
     lowest_level = dataset.level_names[-1]
-    random_state = np.random.RandomState(seed)
+    random_state = np.random.RandomState(int(seed))
+    train_ratio = float(train_ratio)
     indices_by_group: dict[Any, list[int]] = {}
     for index in range(len(dataset)):
-        group_key = _resolve_split_group_key(dataset, index, lowest_level)
+        group_key = dataset.get_level_key(index, lowest_level)
+        if group_key is None:
+            raise ValueError(f"样本缺少 {lowest_level} 类别：{dataset.samples[index]}")
         indices_by_group.setdefault(group_key, []).append(index)
 
     train_indices: list[int] = []
@@ -166,21 +151,11 @@ def split_by_lowest_level_ratio(
         if len(group_indices) == 1:
             train_indices.append(group_indices[0])
             continue
-        train_count = max(min_train_samples, int(len(group_indices) * train_ratio))
+        train_count = max(1, int(len(group_indices) * train_ratio))
         train_count = min(train_count, len(group_indices) - 1)
         train_indices.extend(group_indices[:train_count])
         val_indices.extend(group_indices[train_count:])
-    return train_indices, val_indices
-
-
-def _resolve_split_group_key(dataset: Any, index: int, lowest_level: str) -> Any:
-    """读取样本在最后一个真实层级中的分组键。"""
-    group_key = dataset.get_level_key(index, lowest_level)
-    if group_key is None:
-        raise ValueError(
-            f"样本缺少 {lowest_level} 类别：{dataset.samples[index]}"
-        )
-    return group_key
+    return sorted(map(int, train_indices)), sorted(map(int, val_indices))
 
 
 def resolve_train_split(

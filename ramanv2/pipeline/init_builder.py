@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Callable, Literal, Mapping
 
 from ramanv2.data.arc_data import (
-    has_arc_data,
     is_arc_data_name,
     list_arc_data_paths,
     parse_raw_arc_data,
@@ -23,7 +22,14 @@ from ramanv2.data.count import summarize_dataset
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import TEST_ROOT_NAME
 from ramanv2.data.dataset_mapping import DatasetMapping
-from ramanv2.pipeline.lineage import apply_output_path, initialize_folder_lineage, lineage_path, load_folder_lineage, write_folder_lineage
+from ramanv2.pipeline.lineage import (
+    apply_output_path,
+    has_active_source_folders,
+    initialize_folder_lineage,
+    lineage_path,
+    load_folder_lineage,
+    write_folder_lineage,
+)
 from ramanv2.pipeline.init_report import update_init_report_counts
 
 
@@ -85,10 +91,11 @@ def build_full_init(
         if folder.is_dir() and (match := CANONICAL_FOLDER_PATTERN.fullmatch(folder.name))
     }
     allowed_dates = set(completed_dates)
-    blocked = [date for date in required_dates if (date not in allowed_dates or not _is_manual_approved(Path(shift_root) / date / "shift" / "affine.json")) and any(
-        path.is_dir() and path.name not in SPECIAL_FOLDER_NAMES and has_arc_data(path, recursive=True)
-        for path in (cosmic_root / date).glob("*")
-    )]
+    blocked = [
+        date for date in required_dates
+        if (date not in allowed_dates or not _is_manual_approved(Path(shift_root) / date / "shift" / "affine.json"))
+        and has_active_source_folders(cosmic_root, date)
+    ]
     if blocked:
         raise ValueError(f"已有 init 日期尚未通过重建门禁：{sorted(blocked)}")
     resolved_test_root = (

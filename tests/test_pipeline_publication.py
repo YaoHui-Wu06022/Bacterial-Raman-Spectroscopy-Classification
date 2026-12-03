@@ -293,17 +293,63 @@ def test_cleaning_bead_invalidation_and_restore_rollback(init_paths, monkeypatch
     def fail_append(*args, **kwargs):
         raise RuntimeError("log write failed")
 
-    monkeypatch.setattr(deleted_data, "append_json_line", fail_append)
-    with pytest.raises(RuntimeError, match="log write failed"):
-        deleted_data.restore_deleted_spectra(
-            spec.cosmic_dir, spec.shift_dir, spec.init_dir, state_path, mapping, ["20240101/A1/cell1.arc_data"]
-        )
+    with monkeypatch.context() as patches:
+        patches.setattr(deleted_data, "append_json_line", fail_append)
+        with pytest.raises(RuntimeError, match="log write failed"):
+            deleted_data.restore_deleted_spectra(
+                spec.cosmic_dir, spec.shift_dir, state_path, mapping, ["20240101/A1/cell1.arc_data"]
+            )
     assert manual_file.is_file()
     assert not (spec.cosmic_dir / "20240101" / "A1" / "cell1.arc_data").exists()
     assert state_path.read_bytes() == before_db
+    restored = deleted_data.restore_deleted_spectra(
+        spec.cosmic_dir, spec.shift_dir, state_path, mapping, ["20240101/A1/cell1.arc_data"]
+    )
+    assert restored["status"] == "ready"
+    assert (spec.cosmic_dir / "20240101" / "A1" / "cell1.arc_data").is_file()
+    assert not manual_file.exists()
 
     folder_report = remove_source_folder(spec.cosmic_dir, "20240101\\B1")
     assert folder_report["moved_paths"] == ["20240101/B1/cell1.arc_data"]
+    result = deleted_data.restore_deleted_folder(spec.cosmic_dir, state_path, "20240101\\B1")
+    assert result["source_id"] == "20240101/B1"
+    assert (spec.cosmic_dir / "20240101" / "B1" / "cell1.arc_data").is_file()
+    assert load_folder_lineage(spec.cosmic_dir)["folders"]["20240101/B1"]["reviewed"] is False
+
+
+def test_bead_restore_rolls_back_affine_and_state(init_paths, monkeypatch):
+    from ramanv2.common.file_ops import read_json
+    from ramanv2.data.naming import BEAD_FOLDER_NAME, MANUAL_DELETE_RELATIVE
+    from ramanv2.pipeline import deleted_data
+
+    spec, _, state_path, _, _ = init_paths
+    date = "20240101"
+    relative = f"{date}/{BEAD_FOLDER_NAME}/cell1.arc_data"
+    archived = spec.cosmic_dir / MANUAL_DELETE_RELATIVE / relative
+    target = spec.cosmic_dir / relative
+    affine = spec.shift_dir / date / "shift" / "affine.json"
+    axis = np.linspace(600, 1800, 32)
+    write_arc_data(archived, axis, axis)
+    mapping = DatasetMapping(("prefix",), "prefix", "prefix", {"A": {"prefix": "A"}})
+    previous_affine = affine.read_bytes()
+    previous_state = state_path.read_bytes()
+
+    def fail_log(*args, **kwargs):
+        raise OSError("simulated restore log failure")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(deleted_data, "append_json_line", fail_log)
+        with pytest.raises(OSError, match="simulated restore log failure"):
+            deleted_data.restore_deleted_spectra(spec.cosmic_dir, spec.shift_dir, state_path, mapping, [relative])
+    assert archived.is_file() and not target.exists()
+    assert affine.read_bytes() == previous_affine
+    assert state_path.read_bytes() == previous_state
+
+    report = deleted_data.restore_deleted_spectra(spec.cosmic_dir, spec.shift_dir, state_path, mapping, [relative])
+    assert report["status"] == "bead_restored"
+    assert target.is_file()
+    assert read_json(affine)["status"] == "pending"
+    assert date not in load_pipeline_state(state_path).affine_completed_dates
 
 
 def test_ingest_publishes_folder_and_review_state_together(init_paths, monkeypatch):

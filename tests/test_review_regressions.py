@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 
 from ramanv2.data.dataset_mapping import ensure_dataset_mapping
+from ramanv2.common.file_ops import write_json
+from ramanv2.evaluation.result_text import merge_level_test_inference_summary
 from ramanv2.inference.spectrum_input import sample_folder_spectra
 from ramanv2.packaging.platform_bundle import ARCHIVE_VERSION, restore_data_archive
 from ramanv2.spectra.cosmic import collect_candidate_runs
@@ -55,3 +57,30 @@ def test_archive_rejects_invalid_offsets_without_publishing(tmp_path):
     with pytest.raises(ValueError, match="偏移量"):
         restore_data_archive(archive, tmp_path)
     assert list(existing.parent.iterdir()) == [existing]
+
+
+def test_test_summary_merges_only_matching_sample_paths(tmp_path):
+    inference_dir = tmp_path / "inference_result"
+    root = tmp_path / "test"
+    sample_path = root / "A" / "cell1.arc_data"
+    write_json(tmp_path / "metrics.json", {"summary": {"support": 1, "accuracy": 1.0}})
+    (tmp_path / "test_eval_results.csv").write_text(f"path\n{sample_path.as_posix()}\n", encoding="utf-8")
+    file_report = {"file": "cell2.arc_data"}
+    payload = {
+        "input_dir": str(root), "evaluation_enable": True, "spectrum_total_count": 1,
+        "rows": [{
+            "folder": "A", "expected_label": "A", "expected_in_model": True, "predicted_label": "A",
+            "majority_count": 1, "total_count": 1, "correct_count": 1, "correct_ratio": 1,
+            "folder_correct": True, "file_predictions": [file_report],
+        }],
+    }
+    summary = tmp_path / "summary.txt"
+    summary.write_text("previous\n", encoding="utf-8")
+    write_json(inference_dir / "summary.json", payload)
+    merge_level_test_inference_summary(inference_dir, "level_1")
+    assert summary.read_text(encoding="utf-8") == "previous\n"
+
+    file_report["file"] = sample_path.name
+    write_json(inference_dir / "summary.json", payload)
+    merge_level_test_inference_summary(inference_dir, "level_1")
+    assert "A\tA\tTrue" in summary.read_text(encoding="utf-8")

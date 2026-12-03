@@ -25,7 +25,7 @@ from ramanv2.common.plotting import (  # noqa: E402
 from ramanv2.core.config import TrainingConfig  # noqa: E402
 from ramanv2.data.runtime.augmentation import (  # noqa: E402
     PIECEWISE_GAIN_STD,
-    _build_random_segments,
+    build_random_segments,
     augment_axis_warp,
     augment_piecewise_gain,
     augment_strong_baseline,
@@ -99,7 +99,7 @@ def _load_class_partners(dataset_dir: Path, sample_id: str) -> list[np.ndarray]:
 
 def _build_perturbations() -> list[tuple[str, object]]:
     def draw_gain(items: np.ndarray) -> np.ndarray:
-        segments = _build_random_segments(items.size, 60, 180)
+        segments = build_random_segments(items.size, 60, 180)
         return augment_piecewise_gain(items, segments, PIECEWISE_GAIN_STD)
 
     return [

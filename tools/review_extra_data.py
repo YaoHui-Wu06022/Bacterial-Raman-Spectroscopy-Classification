@@ -19,10 +19,14 @@ from ramanv2.common.paths import build_natural_key  # noqa: E402
 from ramanv2.data.arc_data import list_arc_data_paths  # noqa: E402
 from ramanv2.data.naming import EXTRA_MANUAL_DELETE_DIR_NAME, is_supplement_source_dir  # noqa: E402
 from ramanv2.data.profiles import resolve_selection  # noqa: E402
-from ramanv2.pipeline.anomaly_removal import _mark_full_init_pending  # noqa: E402
-from ramanv2.pipeline.state import load_pipeline_state, pipeline_state_path_for_spec, write_pipeline_state  # noqa: E402
-from ramanv2.ui.components.spectrum_grid import render_spectrum_grid  # noqa: E402
-from ramanv2.ui.page_views.cleaning import PAGE_SIZE, _page_bounds, _render_page_controls, _spectrum_card  # noqa: E402
+from ramanv2.pipeline.state import invalidate_downstream, load_pipeline_state, pipeline_state_path_for_spec, write_pipeline_state  # noqa: E402
+from ramanv2.ui.components.spectrum_grid import (  # noqa: E402
+    PAGE_SIZE,
+    build_spectrum_card,
+    render_page_controls,
+    render_spectrum_grid,
+    resolve_page_bounds,
+)
 
 
 TEMPORARY_REVIEW_DIR = "临时查看"
@@ -85,7 +89,7 @@ def archive_spectra(review_root: Path, folder: Path, selected: set[str], state_p
             previous = log.read_text(encoding="utf-8") if log.is_file() else ""
             write_text_atomic(log, previous + json.dumps(record, ensure_ascii=False) + "\n")
             if state_path is not None and state is not None:
-                _mark_full_init_pending(state)
+                invalidate_downstream(state, (), supplement_enable=True)
                 write_pipeline_state(state_path, state)
             if not any(source.iterdir()):
                 source.rmdir()
@@ -137,8 +141,8 @@ def render_review(dataset_dir: Path, state_path: Path) -> None:
     selected = marked.intersection(p.relative_to(review_root).as_posix() for p in paths)
     st.caption(f"点击卡片勾选或取消。当前组已选 {len(selected)} 条。")
     page_key = f"{key_prefix}_page:{name}"
-    page_count, page_index = _page_bounds(len(paths), st.session_state.get(page_key, 0))
-    _render_page_controls(page_index, page_count, key_prefix=key_prefix, page_key=page_key)
+    page_count, page_index = resolve_page_bounds(len(paths), st.session_state.get(page_key, 0))
+    render_page_controls(page_index, page_count, key_prefix=key_prefix, page_key=page_key)
     if st.button("移除所选光谱", disabled=not selected, type="primary"):
         try:
             with _archive_lock():
@@ -150,11 +154,11 @@ def render_review(dataset_dir: Path, state_path: Path) -> None:
             st.session_state[message_key] = f"已移除 {moved} 条，保存在 manual_delete/{name}。"
             st.rerun()
     page = paths[page_index * PAGE_SIZE:(page_index + 1) * PAGE_SIZE]
-    cards = [_spectrum_card(p, p.relative_to(review_root).as_posix(), p.name) for p in page]
+    cards = [build_spectrum_card(p, p.relative_to(review_root).as_posix(), p.name) for p in page]
     page_paths = {p.relative_to(review_root).as_posix() for p in page}
     grid_key = f"{key_prefix}_grid:{name}:{page_index}"
     render_spectrum_grid(
-        cards, selected & page_paths, selected & page_paths, grid_key,
+        cards, selected_paths=selected & page_paths, key=grid_key,
         on_change=lambda: _store_grid_selection(grid_key, page_paths, marked_key),
     )
 

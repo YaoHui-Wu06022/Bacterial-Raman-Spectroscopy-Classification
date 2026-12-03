@@ -31,6 +31,7 @@ from ramanv2.experiments.data_context import (
     ExperimentDataContext,
     load_experiment_data_context,
     resolve_level_name,
+    resolve_run_class_ids,
     resolve_run_entry,
 )
 from ramanv2.inference.predictor import load_predictor
@@ -106,30 +107,11 @@ def umap_slot(
 
 
 def build_slot_task(context: ExperimentDataContext, level_name: str) -> AnalysisTask:
-    """从明确模型槽位构建唯一的分析任务。"""
+    """按模型槽位的类别空间筛选固定训练与验证索引。"""
     run_entry = resolve_run_entry(context, level_name, action="分析")
-    return _build_task(
-        context,
-        run_entry.level_name,
-        run_entry.parent_id,
-        run_entry.values,
-        run_entry.run_dir,
-    )
-
-
-def _build_task(
-    context,
-    level_name,
-    parent_id,
-    entry,
-    slot_dir,
-) -> AnalysisTask:
-    """按任务类别空间筛选固定 train/val 索引。"""
-    class_ids = tuple(
-        range(context.dataset_index.num_classes_by_level[level_name])
-        if parent_id is None
-        else (int(item) for item in entry.get("child_ids") or [])
-    )
+    level_name = run_entry.level_name
+    parent_id = run_entry.parent_id
+    class_ids = tuple(resolve_run_class_ids(context, run_entry))
     if not class_ids:
         raise ValueError(f"{level_name} 缺少可分析类别")
     level_index = context.dataset_index.head_name_to_idx[level_name]
@@ -154,8 +136,8 @@ def _build_task(
         parent_id=parent_id,
         class_ids=class_ids,
         class_names=tuple(all_names[index] for index in class_ids),
-        slot_dir=str(slot_dir),
-        entry=entry,
+        slot_dir=str(run_entry.run_dir),
+        entry=run_entry.values,
         train_indices=select(context.train_indices),
         validation_indices=select(context.validation_indices),
     )

@@ -27,6 +27,7 @@ from ramanv2.experiments.run_context import (
     BASELINE_TEST_RESULT_DIR_NAME,
     METRICS_FILE_NAME,
     TEST_RESULT_DIR_NAME,
+    TEST_SAMPLE_CSV_NAME,
 )
 from ramanv2.inference.spectrum_input import (
     INFERENCE_SAMPLES_PER_FOLDER,
@@ -37,7 +38,6 @@ from ramanv2.inference.folder_labels import build_folder_summary, build_test_fol
 from ramanv2.inference.predictor import Predictor, load_predictor
 
 
-TEST_SAMPLE_CSV_NAME = "test_eval_results.csv"
 _TEST_BATCH_SIZE = 256
 
 

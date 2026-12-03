@@ -20,16 +20,13 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
 
     build = commands.add_parser("build", help="从原始 init 构建离线数据集")
     build_commands = build.add_subparsers(dest="build_target", required=True)
-    for target, description in (("train", "构建训练集"), ("test", "构建独立测试集")):
-        target_parser = build_commands.add_parser(target, help=description)
-        target_parser.add_argument("--dataset", default=None, help="数据集标识；默认按 profile 归属解析")
-        target_parser.add_argument("--profile", required=True, help="常规数据集 profile 标识")
-        target_parser.set_defaults(run_command=run_command)
+    train = build_commands.add_parser("train", help="构建训练集")
+    test = build_commands.add_parser("test", help="构建独立测试集")
 
     plot = commands.add_parser("plot", help="从 train 生成训练集均值图")
 
     count = commands.add_parser("count", help="统计一个数据阶段的光谱文件数")
-    for target_parser in (plot, count):
+    for target_parser in (train, test, plot, count):
         target_parser.add_argument("--dataset", default=None, help="数据集标识；默认按 profile 归属解析")
         target_parser.add_argument("--profile", required=True, help="常规数据集 profile 标识")
         target_parser.set_defaults(run_command=run_command)

@@ -101,11 +101,6 @@ class DatasetMapping:
             rows=rows,
         )
 
-def build_prefix_to_genus(mapping: DatasetMapping) -> dict[str, str]:
-    """返回前缀到分组层级的反查表；名称沿用旧消费方。"""
-    return mapping.prefix_to_group()
-
-
 def from_workbook(
     workbook_path: Path | str,
     levels: Mapping[str, str],
@@ -313,7 +308,6 @@ __all__ = [
     "DatasetMapping",
     "MAPPING_FILE_NAME",
     "MAPPING_VERSION",
-    "build_prefix_to_genus",
     "ensure_dataset_mapping",
     "from_folder_prefix",
     "from_workbook",

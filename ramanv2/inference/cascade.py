@@ -125,6 +125,7 @@ def run_independent_inference(
             seed,
         )
         summary = write_summary_report(temp_dir / SUMMARY_TEXT_NAME, rows, evaluate_enable)
+        summary["input_dir"] = str(test_dir)
         write_summary_json(temp_dir / SUMMARY_JSON_NAME, summary)
         publish_directory(temp_dir, target_dir)
     except Exception:

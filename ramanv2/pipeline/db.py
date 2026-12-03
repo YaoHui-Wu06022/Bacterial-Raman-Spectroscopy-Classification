@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import shutil
+from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from itertools import zip_longest
@@ -282,7 +283,7 @@ def load_state_payload(path: Path | str) -> dict[str, object] | None:
 
 
 
-def fingerprint_paths(paths: list[Path], root: Path) -> str:
+def fingerprint_paths(paths: Iterable[Path], root: Path) -> str:
     """按相对名、大小和 mtime 生成稳定指纹，不读取光谱内容。"""
     digest = hashlib.sha256()
     for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):

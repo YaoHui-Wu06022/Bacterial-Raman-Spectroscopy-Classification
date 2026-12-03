@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from ramanv2.data.arc_data import read_arc_data  # noqa: E402
+from ramanv2.common.plotting import save_figure  # noqa: E402
 from ramanv2.spectra.bad_bands import build_valid_mask  # noqa: E402
 from ramanv2.spectra.preprocess import estimate_baseline  # noqa: E402
 
@@ -150,10 +151,8 @@ def build_figure(sample_path, output_path):
     for spine in panel.spines.values():
         spine.set_color("#5F6368")
         spine.set_linewidth(1.2)
-    figure.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=FIGURE_DPI, facecolor="white")
-    plt.close(figure)
+    save_figure(figure, output_path, dpi=FIGURE_DPI)
     return output_path
 
 

@@ -10,6 +10,7 @@ import numpy as np
 
 from ramanv2.data.arc_data import read_arc_data
 from ramanv2.common.paths import build_natural_key
+from ramanv2.common.plotting import add_bad_band_spans
 from ramanv2.core.config import InputConfig
 from ramanv2.core.config import DataBuildConfig, resolve_build_config
 from ramanv2.spectra.preprocess import fit_baseline_spectrum
@@ -219,21 +220,6 @@ def plot_folder_spectra(
     plt.show()
 
 
-def _add_bad_band_spans(
-    axis: Any,
-    bad_bands: tuple[tuple[float, float], ...],
-) -> None:
-    """在坐标轴上标记不参与输入的坏波段。"""
-    for index, (lower, upper) in enumerate(bad_bands):
-        axis.axvspan(
-            lower,
-            upper,
-            color="gray",
-            alpha=0.14,
-            label="坏波段" if index == 0 else None,
-        )
-
-
 def _style_axis(
     axis: Any,
     title: str,
@@ -241,7 +227,7 @@ def _style_axis(
     xlim: tuple[float, float] | None = None,
 ) -> None:
     """统一光谱图的坐标轴、范围和坏波段标记。"""
-    _add_bad_band_spans(axis, bad_bands)
+    add_bad_band_spans(axis, bad_bands, alpha=0.14, label="坏波段")
     axis.set_title(title)
     axis.set_xlabel("拉曼位移 (cm$^{-1}$)")
     axis.set_ylabel("强度")

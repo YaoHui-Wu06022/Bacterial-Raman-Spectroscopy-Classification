@@ -349,28 +349,6 @@ def _collect_level_frames(
     parent_to_children = (
         (context.meta.get("parent_to_children") or {}).get(level_name) or {}
     )
-    global_entry = (context.meta.get("level_models") or {}).get(level_name)
-    if has_model_path(global_entry):
-        frame = _read_slot_results(
-            context,
-            level_name,
-            level_dir,
-            result_dir_name,
-            sample_csv_name,
-        )
-        if frame is None:
-            raise FileNotFoundError(
-                f"{level_name} 缺少 {result_dir_name}，请先评估全局模型"
-            )
-        return [frame], [
-            {
-                "kind": "model",
-                "run_dir": relpath(level_dir, context.experiment_dir),
-                "parent_id": None,
-                "sample_count": int(len(frame)),
-            }
-        ]
-
     parent_level = context.dataset_index.get_parent_level(level_name)
     if parent_level is None:
         raise FileNotFoundError(f"{level_name} 没有父层且缺少全局模型")

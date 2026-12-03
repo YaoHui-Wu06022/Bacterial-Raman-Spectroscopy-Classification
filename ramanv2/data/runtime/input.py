@@ -40,6 +40,7 @@ def _segment_conv1d(
 ) -> torch.Tensor:
     """按有效段分别卷积；段内用边缘复制补齐，避免跨过被剔除的坏段混点。"""
     if len(segment_bounds) <= 1:
+        # 单段补零是现有 bacteriaID 和食源菌权重训练时的输入口径。
         return torch.nn.functional.conv1d(signal, kernel, padding=padding)
     outputs = []
     for start, stop in segment_bounds:

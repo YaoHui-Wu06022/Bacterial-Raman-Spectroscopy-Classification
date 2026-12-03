@@ -26,9 +26,9 @@ from ramanv2.data.arc_data import iter_arc_data_paths, read_arc_data
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_supplement_source_dir, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.core.config import DataBuildConfig, InputConfig
-from ramanv2.data.dataset_mapping import DatasetMapping, build_prefix_to_genus
-from ramanv2.core.input_spec import build_input_spec, build_preprocess_kwargs, expected_wavenumbers
-from ramanv2.spectra.axis import build_wn_ref
+from ramanv2.data.dataset_mapping import DatasetMapping
+from ramanv2.core.input_spec import build_input_spec, build_preprocess_kwargs
+from ramanv2.spectra.axis import build_wn_ref, expected_wavenumbers
 from ramanv2.spectra.normalize import normalize_spectrum
 from ramanv2.spectra.preprocess import preprocess_single_spectrum, smooth_valid_bands
 
@@ -212,7 +212,7 @@ def scan_analysis_folders(
     """
     shift = Path(shift_root).resolve()
     supplement = Path(supplement_root).resolve()
-    prefix_to_genus = build_prefix_to_genus(mapping)
+    prefix_to_genus = mapping.prefix_to_group()
     selected_dates = None if date_names is None else {str(name) for name in date_names}
     folders: list[AnalysisFolder] = []
 

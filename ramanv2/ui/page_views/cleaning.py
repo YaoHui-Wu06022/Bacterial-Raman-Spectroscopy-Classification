@@ -2,14 +2,8 @@
 
 from __future__ import annotations
 
-import base64
-from io import BytesIO
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-from matplotlib import pyplot as plt
 import pandas as pd
 import streamlit as st
 
@@ -18,10 +12,8 @@ from ramanv2.data.heterogeneity import (
     HeterogeneityReport,
     analyze_library,
 )
-from ramanv2.data.arc_data import read_arc_data
 from ramanv2.data.naming import BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
-from ramanv2.common.plotting import configure_matplotlib_fonts
 from ramanv2.core.config import InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.calibration.affine import load_calibration_report
@@ -56,7 +48,13 @@ from ramanv2.pipeline.deleted_data import (
 )
 from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
 from ramanv2.pipeline.lineage import mark_folders_reviewed
-from ramanv2.ui.components.spectrum_grid import render_spectrum_grid
+from ramanv2.ui.components.spectrum_grid import (
+    PAGE_SIZE,
+    build_spectrum_card,
+    render_page_controls,
+    render_spectrum_grid,
+    resolve_page_bounds,
+)
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.read_cache import cached_directory_names
 from ramanv2.ui.page_context import PageContext
@@ -77,37 +75,8 @@ from ramanv2.ui.page_state import (
 )
 
 
-configure_matplotlib_fonts()
-
-
-PAGE_SIZE = 9
 DATE_CACHE_KEY = "cleaning_current_date_cache"
 DATE_CACHE_NAME_KEY = "cleaning_current_date_name"
-
-
-def _page_bounds(total: int, index: int) -> tuple[int, int]:
-    """返回总页数与钳制后的页码。"""
-    page_count = max((total + PAGE_SIZE - 1) // PAGE_SIZE, 1)
-    return page_count, min(max(index, 0), page_count - 1)
-
-
-def _render_page_controls(page_index: int, page_count: int, *, key_prefix: str, page_key: str) -> None:
-    """渲染统一的上一页/下一页/页码控件。"""
-    previous, following, page = st.columns(3)
-    previous.button(
-        "上一页", disabled=page_index == 0, key=f"{key_prefix}_previous", width="stretch",
-        on_click=_store_session_page, args=(page_key, page_index - 1),
-    )
-    following.button(
-        "下一页", disabled=page_index >= page_count - 1, key=f"{key_prefix}_next", width="stretch",
-        on_click=_store_session_page, args=(page_key, page_index + 1),
-    )
-    page.metric("当前页", f"{page_index + 1} / {page_count}")
-
-
-def _store_session_page(key: str, index: int) -> None:
-    """在局部重跑前保存会话页码。"""
-    st.session_state[key] = index
 
 
 def _normalize_relative_path(path: object) -> str:
@@ -141,27 +110,6 @@ def _deleted_records(data_root: Path | str, mapping: DatasetMapping) -> list[Del
 def _deleted_folders(data_root: Path | str) -> list[DeletedFolder]:
     """扫描整夹删除区，同样不缓存（理由见 ``_deleted_records``）。"""
     return scan_deleted_folders(Path(data_root))
-
-
-@st.cache_data(show_spinner=False)
-def build_spectrum_image(path_string: str, modified_ns: int) -> str:
-    del modified_ns
-    wavenumbers, intensities = read_arc_data(Path(path_string))
-    if not wavenumbers.size or not intensities.size:
-        raise ValueError("文件没有可读取的两列光谱数据")
-    figure, axis = plt.subplots(figsize=(5.1, 1.8), dpi=120)
-    try:
-        axis.plot(wavenumbers, intensities, color="#2563eb", linewidth=0.9)
-        axis.set_xlabel("Wavenumber (cm$^{-1}$)", fontsize=7)
-        axis.set_ylabel("Intensity", fontsize=7)
-        axis.tick_params(axis="both", labelsize=6)
-        axis.grid(alpha=0.18, linewidth=0.4)
-        figure.tight_layout(pad=0.5)
-        output = BytesIO()
-        figure.savefig(output, format="png")
-    finally:
-        plt.close(figure)
-    return f"data:image/png;base64,{base64.b64encode(output.getvalue()).decode('ascii')}"
 
 
 def _clear_date_cache() -> None:
@@ -211,26 +159,9 @@ def _folder_page_items(folder: ReviewFolder, page_index: int) -> list[SpectrumIt
     ]
 
 
-def _spectrum_card(
-    read_path: Path,
-    relative_path: str,
-    label: str,
-    status_text: str | None = None,
-) -> dict[str, object]:
-    """生成选择网格卡片；读取失败时保留错误占位，不中断整页渲染。"""
-    card: dict[str, object] = {"relative_path": relative_path, "label": label}
-    if status_text is not None:
-        card["status_text"] = status_text
-    try:
-        card["image_data"] = build_spectrum_image(str(read_path), read_path.stat().st_mtime_ns)
-    except (OSError, ValueError) as error:
-        card["error"] = f"读取失败：{error}"
-    return card
-
-
 def _build_cards(root: Path, items: list[SpectrumItem]) -> list[dict[str, object]]:
     return [
-        _spectrum_card(
+        build_spectrum_card(
             root / item.relative_path,
             item.relative_path,
             f"{item.date_name} / {item.folder_name} / {item.file_name}",
@@ -304,7 +235,7 @@ def _commit_current_folder(
 
 def _restore_card_data(root: Path, record: DeletedSpectrum) -> dict[str, object]:
     """将删除目录中的光谱转换为选择网格卡片。"""
-    return _spectrum_card(
+    return build_spectrum_card(
         root / record.source_relative_path,
         record.relative_path,
         f"{record.date_name} / {record.folder_name} / {record.file_name}",
@@ -423,7 +354,7 @@ def _render_restore_section(context: PageContext) -> None:
             st.session_state["restore_selected_paths"] = set()
             # 切换文件夹后必须重新确认，避免沿用上一批的彻底删除确认。
             st.session_state["restore_purge_confirm"] = False
-        page_count, page_index = _page_bounds(
+        page_count, page_index = resolve_page_bounds(
             len(visible),
             int(st.session_state.get(page_key, 0)),
         )
@@ -431,7 +362,7 @@ def _render_restore_section(context: PageContext) -> None:
         selected_paths.intersection_update(item.relative_path for item in visible)
         st.session_state["restore_selected_paths"] = selected_paths
         st.caption(f"删除文件夹：{selected_folder} · 共 {len(visible)} 条 · 已选择 {len(selected_paths)} 条")
-        _render_page_controls(
+        render_page_controls(
             page_index,
             page_count,
             key_prefix="restore",
@@ -470,7 +401,6 @@ def _render_restore_section(context: PageContext) -> None:
                     result = restore_deleted_spectra(
                         context.data_root,
                         context.shift_root,
-                        context.init_root,
                         context.state_file,
                         mapping,
                         selected_paths,
@@ -591,10 +521,7 @@ def _render_folder_restore_section(context: PageContext) -> None:
         try:
             result = restore_deleted_folder(
                 context.data_root,
-                context.shift_root,
-                context.init_root,
                 context.state_file,
-                None,
                 selected.relative_path,
             )
             st.session_state.pop("folder_restore_source", None)
@@ -992,7 +919,7 @@ def _render_current_folder(
         _clear_date_cache()
         st.rerun()
     page_key = f"cleaning_page_index:{current_folder.key}"
-    page_count, page_index = _page_bounds(
+    page_count, page_index = resolve_page_bounds(
         len(current_folder.relative_paths),
         st.session_state.get(page_key, 0),
     )
@@ -1012,7 +939,7 @@ def _render_current_folder(
     metrics[4].metric("日期进度", f"{date_done} / {date_total}")
 
     with st.container(border=True):
-        _render_page_controls(
+        render_page_controls(
             page_index,
             page_count,
             key_prefix="cleaning_page",

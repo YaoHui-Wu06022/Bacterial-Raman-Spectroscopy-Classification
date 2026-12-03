@@ -24,7 +24,7 @@ from ramanv2.data.folder_cosmic import (
     read_spectrum_folder,
     write_spectrum_folder,
 )
-from ramanv2.pipeline.db import refresh_fingerprints
+from ramanv2.pipeline.db import fingerprint_paths, refresh_fingerprints
 from ramanv2.pipeline.state import (
     invalidate_downstream,
     load_pipeline_state,
@@ -227,16 +227,6 @@ def _resolve_source(
     return source
 
 
-def _folder_fingerprint(paths: tuple[Path, ...]) -> str:
-    digest = hashlib.sha256()
-    for path in paths:
-        stat = path.stat()
-        digest.update(path.name.encode("utf-8"))
-        digest.update(str(stat.st_size).encode("ascii"))
-        digest.update(str(stat.st_mtime_ns).encode("ascii"))
-    return digest.hexdigest()
-
-
 def _validate_written_folder(target_dir: Path, folder) -> None:
     """校验临时目录中每个文件的行数、波数轴和有限值。"""
     for index, name in enumerate(folder.names):
@@ -307,7 +297,7 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "config_enabled": config_enabled,
         "bead": request.bead,
-        "source_fingerprint": _folder_fingerprint(folder.paths),
+        "source_fingerprint": fingerprint_paths(folder.paths, folder.source_dir),
         "target_dir": str(target),
         "target_exists": target_exists,
         "options": options_payload,

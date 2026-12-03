@@ -68,7 +68,7 @@ def augment_raw_spectrum(values: np.ndarray, augmentation_spec: AugmentationSpec
     augmented = np.asarray(values, dtype=np.float32)
     operations = []
     if np.random.rand() < augmentation_spec.p_piecewise_gain:
-        segments = _build_random_segments(len(augmented), 60, 180)
+        segments = build_random_segments(len(augmented), 60, 180)
         operations.append(lambda items: augment_piecewise_gain(items, segments, PIECEWISE_GAIN_STD))
     if np.random.rand() < augmentation_spec.p_noise:
         operations.append(augment_gaussian_noise)
@@ -86,7 +86,7 @@ def augment_raw_spectrum(values: np.ndarray, augmentation_spec: AugmentationSpec
     return augmented.astype(np.float32, copy=False)
 
 
-def _build_random_segments(length: int, minimum: int, maximum: int) -> list[tuple[int, int]]:
+def build_random_segments(length: int, minimum: int, maximum: int) -> list[tuple[int, int]]:
     """按随机长度覆盖整条谱，生成不重叠增益片段。"""
     segments = []
     left = 0

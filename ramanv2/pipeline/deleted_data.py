@@ -13,7 +13,7 @@ from ramanv2.data.arc_data import (
     list_arc_data_paths,
     read_arc_data,
 )
-from ramanv2.data.naming import BEAD_FOLDER_NAME, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, parse_folder_prefix
+from ramanv2.data.naming import BEAD_FOLDER_NAME, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, is_date_name, parse_folder_prefix
 from ramanv2.common.file_ops import (
     append_json_line,
     move_files,
@@ -22,8 +22,8 @@ from ramanv2.common.file_ops import (
 )
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
-from ramanv2.data.dataset_mapping import DatasetMapping, build_prefix_to_genus
-from ramanv2.pipeline.cleaning import discard_removed_date
+from ramanv2.data.dataset_mapping import DatasetMapping
+from ramanv2.pipeline.cleaning import discard_removed_date, refresh_completed_dates
 from ramanv2.pipeline.lineage import (
     lineage_path,
     mark_folders_reviewed,
@@ -82,7 +82,7 @@ def scan_deleted_spectra(
     manual_root = root / MANUAL_DELETE_RELATIVE.as_posix()
     if not manual_root.is_dir():
         return []
-    prefix_genus = build_prefix_to_genus(dataset_mapping)
+    prefix_genus = dataset_mapping.prefix_to_group()
     records: list[DeletedSpectrum] = []
     for date_entry in sorted(_sub_directories(manual_root), key=lambda entry: build_natural_key(entry.name)):
         if date_name is not None and date_entry.name != str(date_name):
@@ -160,102 +160,19 @@ def _normalize_manual_relative_paths(
     return sorted(normalized, key=build_natural_key)
 
 
-def _restore_bead_spectra(
-    data_root: Path,
-    shift_root: Path,
-    state_path: Path | str,
-    records: list[DeletedSpectrum],
-) -> dict[str, object]:
-    """恢复人工删除的小球谱，供后续仿射校准使用。
-
-    小球谱变化意味着日期级仿射参数必须重算，因此这里把 ``affine.json`` 置为 pending；
-    普通谱的恢复不做这一步。
-    """
-    manual_root = data_root / MANUAL_DELETE_RELATIVE.as_posix()
-    sources = {record.relative_path: manual_root / record.relative_path for record in records}
-    targets = {record.relative_path: data_root / record.relative_path for record in records}
-    for relative, source in sources.items():
-        target = targets[relative]
-        if not source.is_file():
-            raise FileNotFoundError(f"人工删除小球光谱不存在：{source}")
-        if target.exists():
-            raise FileExistsError(f"小球原始目标已存在：{target}")
-        wavenumbers, intensities = read_arc_data(source)
-        if not wavenumbers.size or wavenumbers.size != intensities.size:
-            raise ValueError(f"无效小球光谱：{source}")
-
-    dates = {record.date_name for record in records}
-    log_path = Path(state_path).resolve().parent / RESTORE_LOG_NAME
-    snapshots = [lineage_path(data_root), Path(state_path), log_path]
-    snapshots.extend(data_root / date_name for date_name in dates)
-    snapshots.extend(manual_root / date_name for date_name in dates)
-    snapshots.extend(shift_root / date_name / SHIFT_DIR_NAME / "affine.json" for date_name in dates)
-    with preserve_paths(snapshots):
-        move_files({sources[relative]: targets[relative] for relative in sources})
-        for parent in {source.parent for source in sources.values()}:
-            remove_empty_parent_directories(parent, data_root)
-        state = load_pipeline_state(state_path)
-        for record in records:
-            state.cleaning.committed_paths.discard(record.relative_path)
-            state.cleaning.marked_paths.discard(record.relative_path)
-            state.cleaning.mark_reasons.pop(record.relative_path, None)
-            state.cleaning.folder_catalog.setdefault(record.date_name, set()).add(BEAD_FOLDER_NAME)
-            state.cleaning.completed_folder_keys.add(f"{record.date_name}/{BEAD_FOLDER_NAME}")
-        # 小球谱变化后旧仿射参数不再适用，日期回到待校准队列。
-        for date_name in dates:
-            invalidate_calibration_report(shift_root, date_name)
-            state.affine_completed_dates.discard(date_name)
-        write_pipeline_state(state_path, state)
-        append_json_line(
-            log_path,
-            {
-                "operation": "restore_bead",
-                "recorded_at": datetime.now(timezone.utc).isoformat(),
-                "dates": sorted(dates, key=build_natural_key),
-                "items": [
-                    {
-                        "source_manual": str(sources[record.relative_path]),
-                        "cosmic": str(targets[record.relative_path]),
-                        "date": record.date_name,
-                        "folder": BEAD_FOLDER_NAME,
-                        "file": record.file_name,
-                    }
-                    for record in records
-                ],
-            },
-        )
-    return {
-        "status": "bead_restored",
-        "restored_file_count": len(records),
-        "dates": sorted(dates, key=build_natural_key),
-        "paths": sorted(sources, key=build_natural_key),
-        "targets": sorted(
-            {f"{record.date_name}/{BEAD_FOLDER_NAME}" for record in records},
-            key=build_natural_key,
-        ),
-    }
-
-
 def restore_deleted_spectra(
     data_root: Path | str,
     shift_root: Path | str,
-    init_root: Path | str,
     state_path: Path | str,
     dataset_mapping: DatasetMapping,
     selected_relative_paths: list[str] | tuple[str, ...] | set[str],
 ) -> dict[str, object]:
-    """把 cosmic 删除区的普通谱移回原位。
-
-    只改 cosmic 与清洗状态：不写 shift、不改仿射参数、不触发审核，审核结论保持原样。
-    该文件夹的清洗完成状态保持不变；shift 由仿射校准页的重建入口从 cosmic 整体生成。
-    """
-    del init_root  # 恢复只作用于 cosmic_data；init 由数据集获取页按需重建。
+    """恢复同一类型的单条归档谱。普通谱使 init 待重建，小球谱使仿射待校准。"""
     root = Path(data_root).resolve()
     shift_base = Path(shift_root).resolve()
     selected = _normalize_manual_relative_paths(selected_relative_paths)
     if not selected:
         raise ValueError("至少选择一条需要恢复的光谱")
-    prefix_genus = build_prefix_to_genus(dataset_mapping)
     records = {
         item.relative_path: item
         for item in scan_deleted_spectra(root, dataset_mapping, include_bead=True)
@@ -264,18 +181,18 @@ def restore_deleted_spectra(
     if missing:
         raise FileNotFoundError(f"人工删除光谱不存在：{missing}")
     chosen = [records[path] for path in selected]
-    bead_records = [record for record in chosen if record.folder_name == BEAD_FOLDER_NAME]
-    if bead_records:
-        if len(bead_records) != len(chosen):
-            raise ValueError("小球光谱不能与普通采集光谱混合恢复")
-        return _restore_bead_spectra(root, shift_base, state_path, chosen)
+    bead_count = sum(record.folder_name == BEAD_FOLDER_NAME for record in chosen)
+    if 0 < bead_count < len(chosen):
+        raise ValueError("小球光谱不能与普通采集光谱混合恢复")
+    is_bead = bead_count == len(chosen)
     affected_dates = {record.date_name for record in chosen}
-    manual_root = root / MANUAL_DELETE_RELATIVE.as_posix()
+    dates = sorted(affected_dates, key=build_natural_key)
+    manual_root = root / MANUAL_DELETE_RELATIVE
 
     source_raw: dict[str, Path] = {}
     raw_targets: dict[str, Path] = {}
     for record in chosen:
-        if not record.genus or prefix_genus.get(record.prefix) != record.genus:
+        if not is_bead and not record.genus:
             raise ValueError(f"删除文件夹前缀未映射：{record.folder_name}")
         raw_source = manual_root / record.relative_path
         raw_target = root / record.relative_path
@@ -293,55 +210,55 @@ def restore_deleted_spectra(
     snapshots = [lineage_path(root), Path(state_path), log_path]
     snapshots.extend(root / date_name for date_name in affected_dates)
     snapshots.extend(manual_root / date_name for date_name in affected_dates)
+    if is_bead:
+        snapshots.extend(shift_base / date_name / SHIFT_DIR_NAME / "affine.json" for date_name in dates)
     with preserve_paths(snapshots):
         # 只从 cosmic_data/delete/manual 把原始谱移回原位，不派生任何 shift 输出。
         move_files({source_raw[record.relative_path]: raw_targets[record.relative_path] for record in chosen})
         for parent in {path.parent for path in source_raw.values()}:
             remove_empty_parent_directories(parent, root)
-        record_restore(root, selected)
-
+        if not is_bead:
+            record_restore(root, selected)
         state = load_pipeline_state(state_path)
+        items = []
         for record in chosen:
             state.cleaning.committed_paths.discard(record.relative_path)
             state.cleaning.marked_paths.discard(record.relative_path)
             state.cleaning.mark_reasons.pop(record.relative_path, None)
             state.cleaning.folder_catalog.setdefault(record.date_name, set()).add(record.folder_name)
-        # 恢复不回退清洗进度、不作废审核结论：只标记 init 待重建。
-        invalidate_downstream(state, affected_dates)
-        full_report = state.dataset_builds.get("full_init")
-        if isinstance(full_report, dict):
-            updated_full = dict(full_report)
-            updated_full["last_restore"] = {
-                "file_count": len(chosen),
-                "dates": sorted(affected_dates, key=build_natural_key),
-                "paths": selected,
-                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            item = {
+                "source_manual": str(source_raw[record.relative_path]),
+                "cosmic": str(raw_targets[record.relative_path]),
+                "date": record.date_name,
+                "folder": record.folder_name,
             }
-            state.dataset_builds["full_init"] = updated_full
+            if is_bead:
+                state.cleaning.completed_folder_keys.add(f"{record.date_name}/{record.folder_name}")
+                item["file"] = record.file_name
+            else:
+                item.update(genus=record.genus, prefix=record.prefix)
+            items.append(item)
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        if is_bead:
+            for date_name in dates:
+                invalidate_calibration_report(shift_base, date_name)
+                state.affine_completed_dates.discard(date_name)
+        else:
+            invalidate_downstream(state, affected_dates)
+            full_report = state.dataset_builds.get("full_init")
+            if isinstance(full_report, dict):
+                full_report["last_restore"] = {
+                    "file_count": len(chosen), "dates": dates, "paths": selected, "recorded_at": recorded_at,
+                }
         write_pipeline_state(state_path, state)
-
-        append_json_line(
-            log_path,
-            {
-                "operation": "restore",
-                "recorded_at": datetime.now(timezone.utc).isoformat(),
-                "items": [
-                    {
-                        "source_manual": str(source_raw[item.relative_path]),
-                        "cosmic": str(raw_targets[item.relative_path]),
-                        "date": item.date_name,
-                        "genus": item.genus,
-                        "prefix": item.prefix,
-                        "folder": item.folder_name,
-                    }
-                    for item in chosen
-                ],
-            },
-        )
+        operation = {"operation": "restore_bead" if is_bead else "restore", "recorded_at": recorded_at, "items": items}
+        if is_bead:
+            operation["dates"] = dates
+        append_json_line(log_path, operation)
     return {
-        "status": "ready",
+        "status": "bead_restored" if is_bead else "ready",
         "restored_file_count": len(chosen),
-        "dates": sorted(affected_dates, key=build_natural_key),
+        "dates": dates,
         "paths": selected,
         "targets": sorted(
             {f"{record.date_name}/{record.folder_name}" for record in chosen},
@@ -430,10 +347,7 @@ def purge_deleted_spectra(
 
 def restore_deleted_folder(
     data_root: Path | str,
-    shift_root: Path | str,
-    init_root: Path | str,
     state_path: Path | str,
-    dataset_mapping: DatasetMapping | None,
     source_id: str,
 ) -> dict[str, object]:
     """把整夹删除归档整体移回 cosmic_data，并让该文件夹重新进入清洗队列。
@@ -441,14 +355,16 @@ def restore_deleted_folder(
     只改 cosmic 与清洗状态：不写 shift、不作废审核结论。shift 由仿射校准页的重建入口
     按已确认参数生成（重建时才作废该日期审核结论），init 由数据集获取页重建。
     """
-    del shift_root, init_root, dataset_mapping  # 整夹恢复不写 shift、不写 init。
     root = Path(data_root).resolve()
-    parts = str(source_id).replace("\\", "/").split("/", 1)
-    if len(parts) != 2:
+    source_id = str(source_id).replace("\\", "/")
+    parts = source_id.split("/")
+    if len(parts) != 2 or not is_date_name(parts[0]) or not parts[1] or parts[1] in {".", ".."}:
         raise ValueError("source_id 必须是 日期/文件夹")
     date_name, folder_name = parts
     archive = root / FOLDER_DELETE_RELATIVE / date_name / folder_name
     target = root / date_name / folder_name
+    if any(root not in path.resolve().parents for path in (archive, target)):
+        raise ValueError("恢复目录超出 cosmic 数据根目录")
     if not archive.is_dir():
         raise FileNotFoundError(f"整夹删除归档不存在：{archive}")
     if target.exists():
@@ -474,6 +390,7 @@ def restore_deleted_folder(
         state.cleaning.folder_catalog.setdefault(date_name, set()).add(folder_name)
         # 整夹恢复后，清洗状态和走向记录都重新进入待审核。
         state.cleaning.completed_folder_keys.discard(f"{date_name}/{folder_name}")
+        refresh_completed_dates(state.cleaning)
         invalidate_downstream(state, [date_name])
         write_pipeline_state(state_path, state)
     return {

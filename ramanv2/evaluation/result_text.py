@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from ramanv2.common.file_ops import read_json, write_text_atomic
-from ramanv2.experiments.run_context import CASCADE_MODE_DIR_NAME, METRICS_FILE_NAME
-from ramanv2.inference.cascade import SUMMARY_JSON_NAME, SUMMARY_TEXT_NAME
-from ramanv2.inference.cascade_report import format_folder_table
-
+import csv
+from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
+from ramanv2.common.file_ops import read_json, write_text_atomic
+from ramanv2.experiments.run_context import CASCADE_MODE_DIR_NAME, METRICS_FILE_NAME, TEST_SAMPLE_CSV_NAME
+from ramanv2.inference.cascade import SUMMARY_JSON_NAME, SUMMARY_TEXT_NAME
+from ramanv2.inference.cascade_report import format_folder_table
 
 SUMMARY_SEPARATOR = "=" * 37
 
@@ -67,12 +67,26 @@ def merge_level_test_inference_summary(inference_dir: Path, level_name: str) -> 
     """合并评估指标与已发布的级联推理明细。"""
     test_result_dir = inference_dir.parent
     metrics_path = test_result_dir / METRICS_FILE_NAME
+    samples_path = test_result_dir / TEST_SAMPLE_CSV_NAME
     summary_path = inference_dir / SUMMARY_JSON_NAME
-    if not metrics_path.is_file() or not summary_path.is_file():
+    if not metrics_path.is_file() or not samples_path.is_file() or not summary_path.is_file():
         return
     metrics = read_json(metrics_path)
     inference = read_json(summary_path)
-    if not inference.get("evaluation_enable") or inference.get("spectrum_total_count") != metrics.get("summary", {}).get("support"):
+    input_dir = inference.get("input_dir")
+    if (
+        not input_dir or not inference.get("evaluation_enable")
+        or inference.get("spectrum_total_count") != metrics.get("summary", {}).get("support")
+    ):
+        return
+    with samples_path.open(encoding="utf-8", newline="") as file:
+        evaluated = Counter(Path(row["path"]) for row in csv.DictReader(file))
+    inferred = Counter(
+        Path(input_dir) / row["folder"] / item["file"]
+        for row in inference.get("rows", ()) if row.get("expected_in_model")
+        for item in row.get("file_predictions", ())
+    )
+    if evaluated != inferred:
         return
     mode = CASCADE_MODE_DIR_NAME if test_result_dir.parent.name == CASCADE_MODE_DIR_NAME else "model"
     write_text_atomic(

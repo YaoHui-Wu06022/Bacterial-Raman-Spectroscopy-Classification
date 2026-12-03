@@ -168,30 +168,12 @@ def reopen_date_review(
     folders: list[ReviewFolder],
 ) -> None:
     """撤销整日审核完成状态，让新增文件夹和光谱重新进入审核队列。"""
-    prefix = f"{date_name}/"
+    discard_removed_date(state, date_name)
     folder_names = {folder.folder_name for folder in folders}
     if folder_names:
         state.folder_catalog[date_name] = folder_names
-    else:
-        state.folder_catalog.pop(date_name, None)
-    state.completed_folder_keys = {
-        key for key in state.completed_folder_keys if not key.startswith(prefix)
-    }
-    state.folder_page_indices = {
-        key: value
-        for key, value in state.folder_page_indices.items()
-        if not key.startswith(prefix)
-    }
-    state.marked_paths = {path for path in state.marked_paths if not path.startswith(prefix)}
-    state.mark_reasons = {
-        path: reasons
-        for path, reasons in state.mark_reasons.items()
-        if not path.startswith(prefix)
-    }
-    state.completed_date_names.discard(date_name)
     state.current_date_name = date_name if folder_names else None
     state.current_folder_key = None
-    refresh_completed_dates(state)
 
 
 def discard_removed_date(state: CleaningState, date_name: str) -> None:

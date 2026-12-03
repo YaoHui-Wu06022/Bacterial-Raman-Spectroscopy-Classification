@@ -75,6 +75,8 @@ def build_experiment_fixture(tmp_path, hierarchical):
 
 
 def test_saved_hierarchical_experiment_and_predictor(tmp_path):
+    from ramanv2.analysis.interpret import build_slot_task
+
     experiment, train_dir, intensity, train, validation = build_experiment_fixture(tmp_path, True)
     context = load_experiment_data_context(experiment, train_dir)
     assert context.dataset_index.get_class_names("level_1") == ["A", "B"]
@@ -89,6 +91,10 @@ def test_saved_hierarchical_experiment_and_predictor(tmp_path):
     assert resolve_slot_target(run_dir) == ("level_2", 0)
     parent_predictor = load_predictor(run_dir, "cpu", "level_2")
     assert parent_predictor.predict_batch_class_ids(inputs) == [1]
+    slot_context = load_experiment_data_context(run_dir, train_dir)
+    task = build_slot_task(slot_context, "level_2")
+    assert task.class_ids == (0, 1)
+    assert len(task.train_indices) == len(task.validation_indices) == 4
 
 
 def test_independent_test_samples_ten_distinct_cells(tmp_path, monkeypatch):

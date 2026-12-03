@@ -60,13 +60,25 @@ SUPPLEMENT_RECONFIRM_KEY = "full_init_supplement_reconfirm"
 
 def _render_taxon_counts(init_root: Path, hierarchy) -> None:
     """按当前层级展示父级汇总与各类别明细，普通交互复用缓存。"""
-    with st.expander("层级数量统计", expanded=False):
+    if hierarchy.is_flat:
+        if not init_root.is_dir() or not st.checkbox("查看类别数量统计", key="show_flat_label_counts"):
+            return
+        container = st.container()
+    else:
+        container = st.expander("层级数量统计", expanded=False)
+    with container:
         counts = cached_dataset_taxon_counts(
             str(init_root.resolve()),
             json.dumps(hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
             ui_cache_version("dataset"),
         )
         rows = counts["rows"]
+        if hierarchy.is_flat:
+            st.dataframe([
+                {"类别": row["values"][0], "来源组数": row["folder_count"], "光谱数": row["file_count"]}
+                for row in rows
+            ], hide_index=True, width="stretch")
+            return
         levels = counts["levels"]
         if not rows:
             st.info("init 中没有可统计的光谱")
@@ -562,24 +574,6 @@ def _build_report_stale(context: PageContext, report: object) -> bool:
     return signature is not None and signature != context.dataset_spec.hierarchy_signature()
 
 
-def _render_flat_label_counts(context: PageContext) -> None:
-    """按层级一级类别汇总 init 的组数与光谱数。"""
-    if not context.init_root.is_dir():
-        return
-    if not st.checkbox("查看类别数量统计", key="show_flat_label_counts"):
-        return
-    counts = cached_dataset_taxon_counts(
-        str(context.init_root.resolve()),
-        json.dumps(context.hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
-        ui_cache_version("dataset"),
-    )
-    rows = [
-        {"类别": row["values"][0], "来源组数": row["folder_count"], "光谱数": row["file_count"]}
-        for row in counts["rows"]
-    ]
-    st.dataframe(rows, hide_index=True, width="stretch")
-
-
 def _render_supplement_preflight(
     context: PageContext, catalog: DatasetMapping | None,
 ) -> tuple[tuple[str, str, str], SupplementPlan | None, bool]:
@@ -713,10 +707,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             "层级计数："
             + "；".join(f"{level['name']} {level['count']} 个" for level in hierarchy_levels)
         )
-    if context.hierarchy.is_flat:
-        _render_flat_label_counts(context)
-    else:
-        _render_taxon_counts(context.init_root, context.hierarchy)
+    _render_taxon_counts(context.init_root, context.hierarchy)
     supplement_plan = None
     supplement_ready = context.hierarchy.is_flat
     if not context.hierarchy.is_flat:
