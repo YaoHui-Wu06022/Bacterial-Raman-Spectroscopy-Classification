@@ -59,6 +59,7 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
     date = source.split("/")[0]
     report = run_full_init_fixture(init_paths)
     assert report["count"]["file_count"] == 2
+    assert report["init_output_files"] == 2
     assert report["supplement"]["file_count"] == report["test_files"] == 1
     assert load_pipeline_state(path).dataset_builds["full_init"] == report
     axis = np.linspace(400, 1800, 16)
@@ -303,3 +304,45 @@ def test_cleaning_bead_invalidation_and_restore_rollback(init_paths, monkeypatch
 
     folder_report = remove_source_folder(spec.cosmic_dir, "20240101\\B1")
     assert folder_report["moved_paths"] == ["20240101/B1/cell1.arc_data"]
+
+
+def test_ingest_publishes_folder_and_review_state_together(init_paths, monkeypatch):
+    from dataclasses import replace
+    from ramanv2.pipeline import folder_ingest
+
+    spec, state, state_path, _, _ = init_paths
+    spec = replace(spec, cosmic_removal=replace(spec.cosmic_removal, enable=True, min_spectra=1))
+    date = "20240101"
+    source = "C1"
+    source_id = f"{date}/{source}"
+    current_ids = {f"{date}/A1", f"{date}/B1"}
+    state.cleaning.folder_catalog[date] = {"A1", "B1"}
+    state.cleaning.completed_folder_keys = current_ids.copy()
+    state.cleaning.completed_date_names.add(date)
+    write_pipeline_state(state_path, state)
+    lineage = load_folder_lineage(spec.cosmic_dir)
+    for current_id in current_ids:
+        lineage["folders"][current_id]["reviewed"] = True
+    write_folder_lineage(spec.cosmic_dir, lineage)
+    raw = spec.raw_dir / source_id
+    axis = np.linspace(600, 1800, 33)
+    write_arc_data(raw / "cell1.arc_data", axis, axis)
+    request = folder_ingest.build_folder_ingest_request(spec, raw, date, source, apply=True)
+    target = spec.cosmic_dir / source_id
+    previous_db = state_path.read_bytes()
+
+    def fail_report(*args, **kwargs):
+        raise OSError("simulated report write failure")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(folder_ingest, "write_json", fail_report)
+        with pytest.raises(OSError, match="simulated report write failure"):
+            folder_ingest.run_folder_ingest(request)
+    assert not target.exists()
+    assert state_path.read_bytes() == previous_db
+    assert folder_ingest.run_folder_ingest(request)["applied"]
+    saved = load_pipeline_state(state_path)
+    assert saved.cleaning.folder_catalog[date] == {"A1", "B1", source}
+    assert saved.cleaning.completed_folder_keys == current_ids
+    assert date not in saved.cleaning.completed_date_names
+    assert load_folder_lineage(spec.cosmic_dir)["folders"][source_id]["reviewed"] is False

@@ -27,21 +27,10 @@ class BidClassBand:
 
 
 @dataclass(frozen=True)
-class BidHighlightBlock:
-    """论文中额外高亮的组内混淆块。"""
-
-    name: str
-    classes: tuple[str, ...]
-    fill: str
-    edge: str
-
-
-@dataclass(frozen=True)
 class BidConfusionStyle:
     """BID 混淆矩阵的布局、配色与标注规格。"""
 
     bands: tuple[BidClassBand, ...]
-    blocks: tuple[BidHighlightBlock, ...]
     cell_background: str = "#FFFFFF"
     figure_size: tuple[float, float] = (13.0, 13.5)
     normalization: str = "row"
@@ -110,7 +99,6 @@ BID_CONFUSION_STYLE = BidConfusionStyle(
             ("C. albicans", "C. glabrata"),
         ),
     ),
-    blocks=(),
 )
 
 
@@ -186,8 +174,7 @@ def _write_matrix_figure(
     """绘制类别分组的计数混淆矩阵。"""
     configure_matplotlib_fonts()
     ratios = _normalized_matrix(matrix, style.normalization)
-    band_ids, band_starts = _band_layout(class_names, style)
-    block_ids, block_starts = _block_layout(class_names, style.blocks)
+    band_ids, band_starts = _band_layout(style)
     count = len(class_names)
     left, bottom, width, height = 0.21, 0.055, 0.72, 0.72
     top_height = 0.12
@@ -202,8 +189,6 @@ def _write_matrix_figure(
             facecolor = _cell_facecolor(
                 matrix[row, col],
                 float(ratios[row, col]),
-                block_ids[row],
-                block_ids[col],
                 row == col,
                 style,
             )
@@ -229,19 +214,6 @@ def _write_matrix_figure(
     for start, _stop in band_starts:
         top_axis.axvline(start, color="white", linewidth=0.8, zorder=3)
         left_axis.axhline(start, color="white", linewidth=0.8, zorder=3)
-    for (start, stop), block in zip(block_starts, style.blocks):
-        size = stop - start
-        axis.add_patch(
-            Rectangle(
-                (start, start),
-                size,
-                size,
-                fill=False,
-                edgecolor=block.edge,
-                linewidth=1.1,
-                zorder=3,
-            )
-        )
     axis.add_patch(
         Rectangle(
             (0, 0),
@@ -283,7 +255,6 @@ def _normalized_matrix(matrix: np.ndarray, normalization: str) -> np.ndarray:
 
 
 def _band_layout(
-    class_names: list[str],
     style: BidConfusionStyle,
 ) -> tuple[list[int], list[tuple[int, int]]]:
     """返回每个类别的组索引与各组连续区间。"""
@@ -297,38 +268,15 @@ def _band_layout(
     return band_ids, band_starts
 
 
-def _block_layout(
-    class_names: list[str],
-    blocks: tuple[BidHighlightBlock, ...],
-) -> tuple[list[int], list[tuple[int, int]]]:
-    """返回每个类别的论文高亮块索引与各块连续区间。"""
-    class_positions = {name: index for index, name in enumerate(class_names)}
-    block_ids = [-1] * len(class_names)
-    block_starts: list[tuple[int, int]] = []
-    for block_id, block in enumerate(blocks):
-        positions = [class_positions[name] for name in block.classes]
-        start, stop = min(positions), max(positions) + 1
-        if stop - start != len(positions):
-            raise ValueError(f"高亮块类别不连续：{block.name}")
-        block_starts.append((start, stop))
-        for position in positions:
-            block_ids[position] = block_id
-    return block_ids, block_starts
-
-
 def _cell_facecolor(
     value: int,
     ratio: float,
-    row_block: int,
-    col_block: int,
     is_diagonal: bool,
     style: BidConfusionStyle,
 ) -> str:
     """论文高亮块使用浅色底，对角线按 recall 走平常混淆矩阵的 Blues 由浅到深。"""
     if is_diagonal and value > 0:
         return _blues_color(min(max(ratio, 0.0), 1.0))
-    if row_block >= 0 and row_block == col_block:
-        return style.blocks[row_block].fill
     return style.cell_background
 
 
@@ -459,7 +407,6 @@ __all__ = [
     "BID_CONFUSION_STYLE",
     "BidClassBand",
     "BidConfusionStyle",
-    "BidHighlightBlock",
     "evaluate_bid_model_run",
     "evaluate_bid_test_set",
     "write_bid_confusion_matrix",

@@ -26,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from ramanv2.common.plotting import configure_matplotlib_fonts  # noqa: E402
+from ramanv2.spectra.axis import estimate_gap_indices  # noqa: E402
 
 
 ANALYSIS_DIR = (
@@ -71,9 +72,7 @@ def load_matrix(csv_path: Path) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
 
 def find_gaps(wavenumbers: np.ndarray) -> list[tuple[int, int]]:
     """按波数间距识别坏区，返回左右相邻点的索引对。"""
-    step = float(np.median(np.diff(wavenumbers)))
-    indices = np.where(np.diff(wavenumbers) > step * GAP_FACTOR)[0]
-    return [(int(index), int(index) + 1) for index in indices]
+    return [(index, index + 1) for index in estimate_gap_indices(wavenumbers, GAP_FACTOR)]
 
 
 def build_segments(length: int, gaps: list[tuple[int, int]]) -> list[tuple[int, int]]:

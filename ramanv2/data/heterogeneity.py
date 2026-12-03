@@ -14,41 +14,27 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.signal import savgol_filter
 from scipy.spatial.distance import squareform
 
 from ramanv2.data.arc_data import iter_arc_data_paths, read_arc_data
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_supplement_source_dir, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
-from ramanv2.core.config import InputConfig
+from ramanv2.core.config import DataBuildConfig, InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping, build_prefix_to_genus
-from ramanv2.core.config import DataBuildConfig
-from ramanv2.core.input_spec import build_preprocess_kwargs
+from ramanv2.core.input_spec import build_input_spec, build_preprocess_kwargs, expected_wavenumbers
 from ramanv2.spectra.axis import build_wn_ref
-from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.spectra.normalize import normalize_spectrum
-from ramanv2.spectra.preprocess import preprocess_single_spectrum
+from ramanv2.spectra.preprocess import preprocess_single_spectrum, smooth_valid_bands
 
 
 INPUT_CONFIG = InputConfig()
 BUILD_CONFIG = DataBuildConfig()
-REFERENCE_AXIS = build_wn_ref(
-    INPUT_CONFIG.cut_min,
-    INPUT_CONFIG.cut_max,
-    INPUT_CONFIG.target_points,
-)
-_REFERENCE_MASK = build_valid_mask(REFERENCE_AXIS, INPUT_CONFIG.bad_bands)
-# 特征轴为去掉坏波段后的有效点，与模型输入一致。
-FEATURE_AXIS = (
-    REFERENCE_AXIS if _REFERENCE_MASK is None else REFERENCE_AXIS[_REFERENCE_MASK]
-)
-
-SMOOTH_WINDOW = 15
 PREPROCESS_WORKERS = 8
 MIN_FOLDER_SAMPLES = 5
 MIN_CLUSTER_SIZE = 3
@@ -143,6 +129,7 @@ class HeterogeneityReport:
     folders: tuple[FolderReport, ...]
     generated_at: str
     errors: tuple[str, ...] = ()
+    feature_axis: np.ndarray = field(default_factory=lambda: expected_wavenumbers(INPUT_CONFIG))
 
     @property
     def sample_count(self) -> int:
@@ -308,28 +295,33 @@ def scan_analysis_folders(
     return folders
 
 
-def preprocess_sample(path: Path) -> np.ndarray | None:
+@lru_cache(maxsize=8)
+def _sample_input(input_config: InputConfig):
+    axis = build_wn_ref(input_config.cut_min, input_config.cut_max, input_config.target_points)
+    return build_input_spec(input_config), build_preprocess_kwargs(input_config, BUILD_CONFIG, axis)
+
+
+def preprocess_sample(path: Path, input_config: InputConfig = INPUT_CONFIG) -> np.ndarray | None:
     """按训练同一链路得到 SNV 特征；无效光谱返回 None。"""
     wavenumbers, intensities = read_arc_data(path)
+    spec, options = _sample_input(input_config)
     axis, corrected = preprocess_single_spectrum(
         wavenumbers,
         intensities,
-        **build_preprocess_kwargs(INPUT_CONFIG, BUILD_CONFIG, REFERENCE_AXIS),
+        **options,
     )
     if axis is None or corrected is None:
         return None
-    smooth = savgol_filter(
-        np.asarray(corrected, dtype=np.float64),
-        SMOOTH_WINDOW,
-        3,
-        mode="interp",
-    )
+    smooth = np.concatenate([
+        smooth_valid_bands(corrected[start:stop], spec.smooth_window)
+        for start, stop in spec.segment_bounds
+    ])
     return normalize_spectrum(smooth, "snv").astype(np.float32)
 
 
-def _preprocess_guarded(path: Path) -> tuple[np.ndarray | None, str | None]:
+def _preprocess_guarded(path: Path, input_config: InputConfig) -> tuple[np.ndarray | None, str | None]:
     try:
-        features = preprocess_sample(path)
+        features = preprocess_sample(path, input_config)
     except (OSError, ValueError, RuntimeError, TypeError) as error:
         return None, f"{path}: {error}"
     if features is None:
@@ -340,6 +332,7 @@ def _preprocess_guarded(path: Path) -> tuple[np.ndarray | None, str | None]:
 def _build_samples(
     folders: list[AnalysisFolder],
     progress_callback: ProgressCallback | None,
+    input_config: InputConfig,
 ) -> tuple[list[SampleReport], list[str]]:
     jobs = [
         (folder, file_name)
@@ -349,7 +342,7 @@ def _build_samples(
     results: list[tuple[np.ndarray | None, str | None]] = [None] * len(jobs)  # type: ignore[list-item]
     with ThreadPoolExecutor(max_workers=PREPROCESS_WORKERS) as executor:
         futures = {
-            executor.submit(_preprocess_guarded, folder.source_dir / file_name): index
+            executor.submit(_preprocess_guarded, folder.source_dir / file_name, input_config): index
             for index, (folder, file_name) in enumerate(jobs)
         }
         for done, (future, index) in enumerate(futures.items(), start=1):
@@ -418,13 +411,16 @@ def _merge_top_bands(
     top_index: np.ndarray,
     axis: np.ndarray,
     difference: np.ndarray,
+    segment_bounds: tuple[tuple[int, int], ...],
 ) -> tuple[tuple[float, float, float], ...]:
     ordered = np.sort(top_index)
     groups: list[tuple[int, int]] = []
     start = previous = int(ordered[0])
     for current in ordered[1:]:
         current = int(current)
-        if current - previous <= BAND_MERGE_GAP:
+        if current - previous <= BAND_MERGE_GAP and any(
+            low <= previous <= current < high for low, high in segment_bounds
+        ):
             previous = current
             continue
         groups.append((start, previous))
@@ -462,6 +458,8 @@ def _is_minority_subcluster(
 def _analyze_folder_structure(
     folder: AnalysisFolder,
     samples: list[SampleReport],
+    feature_axis: np.ndarray,
+    segment_bounds: tuple[tuple[int, int], ...],
 ) -> FolderReport | None:
     """分析单个文件夹；少数样本子簇不成立时返回 None。"""
     if len(samples) < MIN_FOLDER_SAMPLES:
@@ -529,7 +527,7 @@ def _analyze_folder_structure(
         minority_count=minority_count,
         minority_fraction=minority_fraction,
         cluster_separation=cluster_separation,
-        bands=_merge_top_bands(top_index, FEATURE_AXIS, difference),
+        bands=_merge_top_bands(top_index, feature_axis, difference, segment_bounds),
         majority_mean=features[labels == 0].mean(axis=0),
         majority_low=np.percentile(features[labels == 0], 25, axis=0),
         majority_high=np.percentile(features[labels == 0], 75, axis=0),
@@ -545,6 +543,7 @@ def analyze_library(
     date_names: tuple[str, ...] | list[str] | set[str] | None = None,
     cosmic_folder_keys: set[str] | None = None,
     progress_callback: ProgressCallback | None = None,
+    input_config: InputConfig = INPUT_CONFIG,
 ) -> HeterogeneityReport:
     """扫描、预处理并分析全库；只返回少数样本子簇成立的文件夹。"""
     if progress_callback is not None:
@@ -558,7 +557,9 @@ def analyze_library(
     )
     if progress_callback is not None:
         progress_callback("扫描来源文件夹", 1, 1)
-    samples, errors = _build_samples(folders, progress_callback)
+    feature_axis = expected_wavenumbers(input_config)
+    spec, _ = _sample_input(input_config)
+    samples, errors = _build_samples(folders, progress_callback, input_config)
 
     samples_by_folder: dict[str, list[SampleReport]] = {}
     for sample in samples:
@@ -569,6 +570,8 @@ def analyze_library(
         report = _analyze_folder_structure(
             folder,
             samples_by_folder.get(folder.folder_key, []),
+            feature_axis,
+            spec.segment_bounds,
         )
         if report is not None:
             folder_reports.append(report)
@@ -579,6 +582,7 @@ def analyze_library(
         folders=tuple(folder_reports),
         generated_at=datetime.now(timezone.utc).isoformat(),
         errors=tuple(errors),
+        feature_axis=feature_axis,
     )
 
 
@@ -586,7 +590,6 @@ __all__ = [
     "AnalysisFolder",
     "EXTRA_SOURCE",
     "EXTRA_SOURCE_PREFIX",
-    "FEATURE_AXIS",
     "FolderReport",
     "HeterogeneityReport",
     "MIN_FOLDER_SAMPLES",

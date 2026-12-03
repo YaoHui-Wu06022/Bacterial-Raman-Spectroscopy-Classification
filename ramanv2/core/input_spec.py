@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from ramanv2.core.config import DataBuildConfig, InputConfig
 from ramanv2.spectra.axis import build_wn_ref
-from ramanv2.spectra.bad_bands import build_valid_mask
+from ramanv2.spectra.bad_bands import build_valid_mask, contiguous_valid_slices
 
 
 @dataclass(frozen=True)
@@ -33,11 +33,23 @@ def build_input_spec(input_config: InputConfig) -> InputSpec:
     raw_point_count = int(input_config.target_points)
     if raw_point_count < 2:
         raise ValueError("target_points 必须至少为 2")
-    point_count = _resolve_point_count(input_config)
+    axis = build_wn_ref(input_config.cut_min, input_config.cut_max, raw_point_count)
+    mask = build_valid_mask(axis, input_config.bad_bands)
+    segment_bounds = ((0, raw_point_count),)
+    if mask is not None:
+        offset = 0
+        bounds = []
+        for band in contiguous_valid_slices(mask):
+            stop = offset + band.stop - band.start
+            bounds.append((offset, stop))
+            offset = stop
+        if not bounds:
+            raise ValueError("坏段移除了全部输入点")
+        segment_bounds = tuple(bounds)
     in_channels = 1 + int(input_config.smooth_use) + int(input_config.d1_use)
     return InputSpec(
         in_channels=in_channels,
-        point_count=point_count,
+        point_count=segment_bounds[-1][1],
         norm_method=str(input_config.norm_method),
         smooth_enable=bool(input_config.smooth_use),
         d1_enable=bool(input_config.d1_use),
@@ -45,54 +57,8 @@ def build_input_spec(input_config: InputConfig) -> InputSpec:
         d1_window=int(input_config.win1),
         step_cm=(float(input_config.cut_max) - float(input_config.cut_min))
         / (raw_point_count - 1),
-        segment_bounds=_resolve_segment_bounds(input_config, point_count),
+        segment_bounds=segment_bounds,
     )
-
-
-def _resolve_point_count(input_config: InputConfig) -> int:
-    """计算统一波数轴删除坏段后实际进入模型的点数。"""
-    raw_point_count = int(input_config.target_points)
-    cut_min = float(input_config.cut_min)
-    step = (float(input_config.cut_max) - cut_min) / (raw_point_count - 1)
-    bad_bands = tuple(input_config.bad_bands)
-    count = sum(
-        not any(start <= cut_min + index * step <= end for start, end in bad_bands)
-        for index in range(raw_point_count)
-    )
-    if count <= 0:
-        raise ValueError("坏段移除了全部输入点")
-    return count
-
-
-def _resolve_segment_bounds(
-    input_config: InputConfig,
-    point_count: int,
-) -> tuple[tuple[int, int], ...]:
-    """按坏段切分紧凑输入中的连续有效段，区间为 ``[start, stop)``。"""
-    axis = build_wn_ref(
-        input_config.cut_min,
-        input_config.cut_max,
-        int(input_config.target_points),
-    )
-    mask = build_valid_mask(axis, input_config.bad_bands)
-    if mask is None:
-        return ((0, point_count),)
-    bounds: list[tuple[int, int]] = []
-    start: int | None = None
-    compact_index = 0
-    for valid in mask:
-        if valid:
-            if start is None:
-                start = compact_index
-            compact_index += 1
-        elif start is not None:
-            bounds.append((start, compact_index))
-            start = None
-    if start is not None:
-        bounds.append((start, compact_index))
-    if not bounds or bounds[-1][1] != point_count:
-        raise ValueError("有效段划分与模型输入点数不一致")
-    return tuple(bounds)
 
 
 def build_preprocess_kwargs(

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -11,6 +9,7 @@ from typing import Any, Mapping
 import yaml
 
 from ramanv2.core.label_schema import validate_label_schema
+from ramanv2.common.file_ops import write_text_atomic
 from ramanv2.common.paths import find_ancestor_dir
 from ramanv2.core.config import Config, build_config
 
@@ -38,24 +37,11 @@ def read_yaml_dict(path: Path | str) -> dict[str, Any]:
 
 def write_yaml_dict(path: Path | str, data: Mapping[str, Any]) -> None:
     """原子写入单个 UTF-8 YAML 快照。"""
-    target_path = Path(path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_yaml_ready(data)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=target_path.parent,
-        prefix=f".{target_path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as file:
-        temp_path = Path(file.name)
-        yaml.safe_dump(dict(data), file, sort_keys=False, allow_unicode=True)
     try:
-        os.replace(temp_path, target_path)
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        raise
+        text = yaml.safe_dump(dict(data), sort_keys=False, allow_unicode=True)
+    except yaml.YAMLError as exc:
+        raise TypeError("配置快照包含无法序列化的值") from exc
+    write_text_atomic(path, text)
 
 
 def write_shared_config(path: Path | str, config: Config) -> None:
@@ -106,14 +92,6 @@ def resolve_experiment_dir(
     if experiment_dir is not None:
         return Path(experiment_dir).resolve()
     return find_ancestor_dir(source_dir, SHARED_CONFIG_NAME)
-
-
-def _assert_yaml_ready(data: Mapping[str, Any]) -> None:
-    """在写入前确认快照可被 YAML 安全序列化。"""
-    try:
-        yaml.safe_dump(dict(data), allow_unicode=True)
-    except yaml.YAMLError as exc:
-        raise TypeError("配置快照包含无法序列化的值") from exc
 
 
 __all__ = [

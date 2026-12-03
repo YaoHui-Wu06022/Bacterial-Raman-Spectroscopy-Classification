@@ -11,7 +11,7 @@ from scipy import sparse
 from scipy.signal import savgol_filter
 from scipy.sparse.linalg import spsolve
 
-from .bad_bands import build_valid_mask, normalize_bad_bands
+from .bad_bands import build_valid_mask, contiguous_valid_slices, normalize_bad_bands
 
 
 # 基线拟合前只压制单点噪声，避免 airPLS 重加权在相近谱之间跳到不同不动点。
@@ -40,6 +40,7 @@ def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.01, niter: int = 10, 
     if valid_mask is not None:
         valid_mask = np.asarray(valid_mask, dtype=bool)
         weights[~valid_mask] = 0.0
+        spectrum = np.where(valid_mask, spectrum, 0.0)
 
     for _ in range(niter):
         weight_matrix = sparse.diags(weights, 0)
@@ -64,6 +65,7 @@ def airpls_baseline(spectrum, lam: float = 1e5, niter: int = 15, valid_mask=None
     if valid_mask is not None:
         valid_mask = np.asarray(valid_mask, dtype=bool)
         weights[~valid_mask] = 0.0
+        values = np.where(valid_mask, values, 0.0)
         stop_scale = float(np.sum(np.abs(values[valid_mask])))
     else:
         stop_scale = float(np.sum(np.abs(values)))
@@ -153,17 +155,20 @@ def polynomial_baseline(
     return baseline.astype(np.float32, copy=False)
 
 
-def smooth_baseline_input(spectrum):
-    """给基线估计提供轻度平滑输入；后续相减仍使用原始拟合段。"""
+def smooth_valid_bands(spectrum, window: int, valid_mask=None):
+    """在各有效波段内单独平滑，过短的波段保留原值。"""
     values = np.asarray(spectrum, dtype=np.float64)
-    if values.size < BASELINE_INPUT_SMOOTH_WINDOW:
-        return values
-    return savgol_filter(
-        values,
-        BASELINE_INPUT_SMOOTH_WINDOW,
-        3,
-        mode="interp",
-    )
+    bands = (slice(None),) if valid_mask is None else contiguous_valid_slices(valid_mask)
+    result = values.copy()
+    for band in bands:
+        if values[band].size >= window:
+            result[band] = savgol_filter(values[band], window, 3, mode="interp")
+    return result
+
+
+def smooth_baseline_input(spectrum, valid_mask=None):
+    """给基线估计提供轻度平滑输入；后续相减仍使用原始拟合段。"""
+    return smooth_valid_bands(spectrum, BASELINE_INPUT_SMOOTH_WINDOW, valid_mask)
 
 
 def interpolate_valid_bands(wavenumbers, spectrum, target_axis, bad_bands):
@@ -220,14 +225,15 @@ def fit_baseline_spectrum(
     fitted_wavenumbers = wavenumbers[fit_mask]
     fitted_spectrum = spectrum[fit_mask]
     valid_fit_mask = build_valid_mask(fitted_wavenumbers, normalized_bands)
-    if fitted_wavenumbers.size < 10:
+    valid_count = fitted_wavenumbers.size if valid_fit_mask is None else np.count_nonzero(valid_fit_mask)
+    if valid_count < 10:
         return (
             fitted_wavenumbers,
             np.asarray([], dtype=np.float64),
             np.asarray([], dtype=np.float64),
         )
     baseline = estimate_baseline(
-        smooth_baseline_input(fitted_spectrum),
+        smooth_baseline_input(fitted_spectrum, valid_fit_mask),
         method=baseline_method,
         lam=baseline_lam,
         p=baseline_asls_p,
@@ -266,7 +272,7 @@ def preprocess_single_spectrum(
         baseline_max_iter=baseline_max_iter,
         baseline_method=baseline_method,
     )
-    if fitted_wavenumbers.size < 10:
+    if not corrected.size:
         return None, None
     crop_mask = (fitted_wavenumbers >= cut_min) & (fitted_wavenumbers <= cut_max)
     cropped_wavenumbers = fitted_wavenumbers[crop_mask]

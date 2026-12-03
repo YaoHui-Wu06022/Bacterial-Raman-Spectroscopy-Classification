@@ -15,7 +15,6 @@ import numpy as np
 
 from ramanv2.data.heterogeneity import (
     EXTRA_SOURCE,
-    FEATURE_AXIS,
     FolderReport,
     HeterogeneityReport,
     SampleReport,
@@ -242,17 +241,18 @@ def _plot_evidence(
     folder: FolderReport,
     sample: SampleReport,
     output_path: Path,
+    feature_axis: np.ndarray,
 ) -> None:
     """上图为多数样本均值与 IQR 对照，下图为该样本的差值谱。"""
     if folder.majority_mean is None or folder.majority_low is None or folder.majority_high is None:
         raise ValueError(f"{sample.sample_id} 缺少多数样本统计")
     x_axis, majority_curves = _insert_axis_gap(
-        FEATURE_AXIS,
+        feature_axis,
         np.vstack([folder.majority_mean, folder.majority_low, folder.majority_high]),
     )
-    _, sample_curve = _insert_axis_gap(FEATURE_AXIS, sample.features)
+    _, sample_curve = _insert_axis_gap(feature_axis, sample.features)
     _, difference_curve = _insert_axis_gap(
-        FEATURE_AXIS,
+        feature_axis,
         sample.features - folder.majority_mean,
     )
 
@@ -294,7 +294,7 @@ def _plot_evidence(
     bottom_axis.plot(x_axis, difference_curve, color="#2d3748", linewidth=1.0)
     bottom_axis.axhline(0.0, color="#a0aec0", linewidth=0.8, linestyle="--")
     bottom_axis.set_ylim(-limit, limit)
-    bottom_axis.set_xlim(float(FEATURE_AXIS.min()), float(FEATURE_AXIS.max()))
+    bottom_axis.set_xlim(float(feature_axis.min()), float(feature_axis.max()))
     bottom_axis.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=8)
     bottom_axis.set_ylabel("sample - majority", fontsize=8)
     bottom_axis.tick_params(labelsize=7)
@@ -364,7 +364,7 @@ def execute_analysis_removal(
             progress_callback("写入证据图", 0, total)
         for index, target in enumerate(targets, start=1):
             figure_path = target.archive_path.with_suffix(".png")
-            _plot_evidence(target.folder, target.sample, figure_path)
+            _plot_evidence(target.folder, target.sample, figure_path, report.feature_axis)
             if progress_callback is not None:
                 progress_callback("写入证据图", index, total)
 

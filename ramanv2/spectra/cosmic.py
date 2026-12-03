@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from ramanv2.spectra.bad_bands import contiguous_valid_slices
 from ramanv2.spectra.filters import median_filter_1d
 
 
@@ -95,12 +96,15 @@ def compute_robust_z(residual, valid_mask=None):
     return (original - center) / scale
 
 
-def collect_candidate_runs(candidate_mask, gap: int = 1) -> list[tuple[int, int]]:
+def collect_candidate_runs(candidate_mask, gap: int = 1, blocked_mask=None) -> list[tuple[int, int]]:
     """把候选点按允许间隔合并为连续段，返回闭区间列表。"""
     indices = np.flatnonzero(np.asarray(candidate_mask, dtype=bool))
     if indices.size == 0:
         return []
-    splits = np.split(indices, np.flatnonzero(np.diff(indices) > int(gap) + 1) + 1)
+    separate = np.diff(indices) > int(gap) + 1
+    if blocked_mask is not None:
+        separate |= np.diff(np.cumsum(blocked_mask)[indices]) > 0
+    splits = np.split(indices, np.flatnonzero(separate) + 1)
     return [(int(run[0]), int(run[-1])) for run in splits]
 
 
@@ -108,6 +112,13 @@ def _per_row_median(intensities):
     """返回每条谱的稳健中值，零/负值用 1 兜底以支持归一化。"""
     medians = np.median(np.asarray(intensities, dtype=np.float64), axis=1)
     return np.where(medians > _EPS, medians, 1.0)
+
+
+def _median_filter_valid(values, window: int, valid):
+    filtered = values.copy()
+    for band in contiguous_valid_slices(valid):
+        filtered[band] = median_filter_1d(values[band], window, dtype=np.float64)
+    return filtered
 
 
 def build_folder_cosmic_reference(
@@ -120,18 +131,20 @@ def build_folder_cosmic_reference(
     if values.ndim != 2 or values.shape[0] == 0:
         return None
     rows = values
+    valid = np.ones(rows.shape[1], dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    if not valid.any():
+        raise ValueError("宇宙射线检测没有有效波段")
     median = np.median(rows, axis=0)
-    smoothed = median_filter_1d(median, options.reference_smooth_window, dtype=np.float64)
+    smoothed = _median_filter_valid(median, options.reference_smooth_window, valid)
     elevation = median - smoothed
-    mad = 1.4826 * float(np.median(np.abs(elevation - np.median(elevation))))
-    span = float(np.ptp(median))
+    valid_elevation = elevation[valid]
+    mad = 1.4826 * float(np.median(np.abs(valid_elevation - np.median(valid_elevation))))
+    span = float(np.ptp(median[valid]))
     threshold = max(options.guard_mad_factor * mad, options.guard_ptp_fraction * span)
     threshold = max(threshold, _EPS)
-    guard_mask = elevation > threshold
-    if valid_mask is not None:
-        guard_mask &= np.asarray(valid_mask, dtype=bool)
+    guard_mask = (elevation > threshold) & valid
 
-    row_base = _per_row_median(rows)[:, None]
+    row_base = _per_row_median(rows[:, valid])[:, None]
     normalized_rows = rows / row_base
     normalized_median = np.median(normalized_rows, axis=0)
     normalized_mad = 1.4826 * np.median(np.abs(normalized_rows - normalized_median), axis=0)
@@ -146,11 +159,23 @@ def build_folder_cosmic_reference(
     )
 
 
-def _fill_run(values, start: int, stop: int, neighbor_points: int) -> bool:
+def _run_neighbors(values, valid, start: int, stop: int, width: int):
+    """只取同一有效波段内的邻点。"""
+    left_start = max(start - width, 0)
+    right_stop = stop + 1 + width
+    left_breaks = np.flatnonzero(~valid[left_start:start])
+    right_breaks = np.flatnonzero(~valid[stop + 1:right_stop])
+    if left_breaks.size:
+        left_start += int(left_breaks[-1]) + 1
+    if right_breaks.size:
+        right_stop = stop + 1 + int(right_breaks[0])
+    return values[left_start:start], values[stop + 1:right_stop]
+
+
+def _fill_run(values, start: int, stop: int, neighbor_points: int, valid) -> bool:
     """用两侧中值线性插值替换一段；无可用邻点时返回 True 表示跳过。"""
     count = stop - start + 1
-    left = values[max(start - neighbor_points, 0):start]
-    right = values[stop + 1:stop + 1 + neighbor_points]
+    left, right = _run_neighbors(values, valid, start, stop, neighbor_points)
     if left.size and right.size:
         values[start:stop + 1] = np.linspace(
             float(np.median(left)),
@@ -185,20 +210,20 @@ def remove_spectrum_spikes(
     iterations = 0
 
     for _ in range(int(options.max_iterations)):
-        local = median_filter_1d(cleaned, options.local_window, dtype=np.float64)
+        local = _median_filter_valid(cleaned, options.local_window, valid)
         z = compute_robust_z(cleaned - local, valid)
         if z is None:
             break
         above = (z > options.z_threshold) & valid
         guarded_hit |= above & guard
-        runs = collect_candidate_runs(above & ~guard, gap=options.run_gap)
+        runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard | ~valid)
         if not runs:
             break
         iterations += 1
         changed = False
         for start, stop in runs:
             max_z = max(max_z, float(np.max(z[start:stop + 1])))
-            if _fill_run(cleaned, start, stop, options.neighbor_points):
+            if _fill_run(cleaned, start, stop, options.neighbor_points, valid):
                 edge_skipped += 1
                 continue
             removed_points += stop - start + 1
@@ -245,7 +270,7 @@ def remove_spectrum_plateau_leaks(
         above = (z > options.plateau_z_threshold) & valid
         guarded_hit |= above & guard
         ratio = normalized / np.maximum(reference.normalized_median, _EPS)
-        runs = collect_candidate_runs(above & ~guard, gap=options.run_gap)
+        runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard | ~valid)
         if not runs:
             break
         iterations += 1
@@ -254,18 +279,13 @@ def remove_spectrum_plateau_leaks(
             max_z = max(max_z, float(np.max(z[start:stop + 1])))
             if stop - start + 1 > options.plateau_run_max:
                 continue
-            if guard[start:stop + 1].any():
-                continue
             inside = float(np.max(ratio[start:stop + 1]))
-            outside = np.concatenate([
-                ratio[max(start - _PLATEAU_OUTSIDE_POINTS, 0):start],
-                ratio[stop + 1:stop + 1 + _PLATEAU_OUTSIDE_POINTS],
-            ])
+            outside = np.concatenate(_run_neighbors(ratio, valid, start, stop, _PLATEAU_OUTSIDE_POINTS))
             if inside < options.plateau_inside_ratio:
                 continue
             if outside.size and float(np.max(outside)) > options.plateau_outside_ratio:
                 continue
-            if _fill_run(cleaned, start, stop, options.neighbor_points):
+            if _fill_run(cleaned, start, stop, options.neighbor_points, valid):
                 edge_skipped += 1
                 continue
             removed_points += stop - start + 1

@@ -64,7 +64,10 @@ def run_affine_calibration(
                     reports.append({**analysis, "date": date_name, "status": status})
                     continue
                 applied = approve_and_apply_date(date_dir, output)
-                record_affine_approval(source, date_name, applied.get("approved_at"), applied["scale"], applied["offset"])
+                record_affine_approval(
+                    source, date_name, applied.get("approved_at"), applied["scale"], applied["offset"],
+                    shift_dir=output / date_name,
+                )
                 reports.append({**analysis, **applied, "date": date_name, "status": "manual_approved"})
         except (OSError, RuntimeError, ValueError, TypeError) as error:
             reports.append({"date": date_name, "status": "error", "error": str(error)})
@@ -81,8 +84,11 @@ def run_date_rebuild(
     """仅复用参数重建所选日期的 shift；下游沿用已有待同步标记。"""
     if load_date_affine_parameters(shift_root, date_name) is None:
         raise ValueError("缺少已确认的仿射参数，请先完成该日期校准")
+    target = (shift_root / date_name).resolve()
+    if shift_root.resolve() not in target.parents:
+        raise ValueError("日期目录超出 shift 数据根目录")
     working = state.copy()
-    snapshots = [shift_root / date_name, lineage_path(data_root), state_file]
+    snapshots = [target, lineage_path(data_root), state_file]
     with file_ops.preserve_paths(snapshots):
         rebuilt = rebuild_shift_data(data_root, shift_root, [date_name])[0]
         if rebuilt["status"] != "rebuilt":

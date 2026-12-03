@@ -41,20 +41,6 @@ def _normalize_numpy(values, method: str, eps: float):
     raise AssertionError(method)
 
 
-def _normalize_numpy_preserve_nan(values, method: str, eps: float):
-    """仅对每行有限位置归一化，并保留原有 NaN。"""
-    output = np.full(values.shape, np.nan, dtype=np.float32)
-    flat_values = values.reshape(-1, values.shape[-1])
-    flat_output = output.reshape(-1, output.shape[-1])
-    for index, row in enumerate(flat_values):
-        finite = np.isfinite(row)
-        if finite.any():
-            flat_output[index, finite] = _normalize_numpy(
-                row[finite].astype(np.float32, copy=False), method, eps
-            ).astype(np.float32, copy=False)
-    return output
-
-
 def _normalize_tensor(values, method: str, eps: float):
     """沿最后一维完成 PyTorch 张量归一化。"""
     if method == "none":
@@ -73,32 +59,16 @@ def _normalize_tensor(values, method: str, eps: float):
     raise AssertionError(method)
 
 
-def _normalize_tensor_preserve_nan(values, method: str, eps: float):
-    """在张量上按有限位置归一化，同时保留 NaN 掩码。"""
-    output = torch.full_like(values, torch.nan)
-    flat_values = values.reshape(-1, values.shape[-1])
-    flat_output = output.reshape(-1, output.shape[-1])
-    for index, row in enumerate(flat_values):
-        finite = torch.isfinite(row)
-        if bool(finite.any()):
-            flat_output[index, finite] = _normalize_tensor(row[finite], method, eps)
-    return output
-
-
-def normalize_spectrum(data, method: str, eps: float = EPS, preserve_nan_enable: bool = False):
+def normalize_spectrum(data, method: str, eps: float = EPS):
     """按最后一维归一化单条或多条光谱，支持 ``none/snv/minmax/l2``。"""
     method = _normalize_method(method)
     if torch is not None and isinstance(data, torch.Tensor):
         values = data.to(dtype=torch.float32)
         if values.ndim == 0:
             raise ValueError("normalize_spectrum 需要至少一维输入")
-        if preserve_nan_enable:
-            return _normalize_tensor_preserve_nan(values, method, eps)
         return _normalize_tensor(values, method, eps)
 
     values = np.asarray(data, dtype=np.float32)
     if values.ndim == 0:
         raise ValueError("normalize_spectrum 需要至少一维输入")
-    if preserve_nan_enable:
-        return _normalize_numpy_preserve_nan(values, method, eps)
     return _normalize_numpy(values, method, eps).astype(np.float32, copy=False)

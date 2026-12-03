@@ -17,7 +17,7 @@ import torch
 from matplotlib.cm import ScalarMappable
 from matplotlib.lines import Line2D
 
-from ramanv2.common.plotting import configure_matplotlib_fonts
+from ramanv2.common.plotting import CATEGORICAL_PALETTE, configure_matplotlib_fonts
 
 
 configure_matplotlib_fonts()
@@ -157,7 +157,9 @@ def _resolve_umap_color_map(class_count: int):
         return plt.get_cmap("tab10")
     if class_count <= 20:
         return plt.get_cmap("tab20")
-    return plt.get_cmap("hsv")
+    if class_count <= len(CATEGORICAL_PALETTE):
+        return colors.ListedColormap(CATEGORICAL_PALETTE[:class_count])
+    return colors.ListedColormap(plt.get_cmap("hsv")(np.linspace(0, 1, class_count, endpoint=False)))
 
 
 def _resolve_umap_limits(points: np.ndarray) -> tuple[tuple[float, float], tuple[float, float]]:

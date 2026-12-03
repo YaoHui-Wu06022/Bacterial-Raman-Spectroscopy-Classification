@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import shutil
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -133,18 +135,16 @@ def initialize_folder_lineage(
                     continue
                 record = _ensure_folder(payload, date_dir.name, folder_dir.name)
                 key = f"{date_dir.name}/{folder_dir.name}"
+                was_discovered = key in discovered
                 discovered.add(key)
                 record["genus"] = prefix_to_genus.get(str(record.get("prefix", "")).upper(), record.get("genus", ""))
                 if status == "active":
                     record["folder_status"] = "active"
                 elif status == "folder_deleted":
                     record["folder_status"] = "folder_deleted"
-                elif record.get("folder_status") != "folder_deleted":
+                elif not was_discovered and record.get("folder_status") != "folder_deleted":
                     record["folder_status"] = "manual_deleted"
-                file_records = record.setdefault("files", {})
-                if not isinstance(file_records, dict):
-                    file_records = {}
-                    record["files"] = file_records
+                file_records = _file_records(record)
                 for file_path in files:
                     relative = file_path.relative_to(folder_dir).as_posix()
                     file_records.setdefault(
@@ -176,12 +176,7 @@ def initialize_folder_lineage(
             continue
         if date_names is not None and record.get("date") not in date_names:
             continue
-        file_records = record.get("files", {})
-        if isinstance(file_records, dict):
-            active_count = sum(1 for item in file_records.values() if isinstance(item, dict) and item.get("status") == "active")
-            deleted_count = sum(1 for item in file_records.values() if isinstance(item, dict) and item.get("status") == "manual_deleted")
-            record["active_file_count"] = active_count
-            record["deleted_file_count"] = deleted_count
+        _refresh_file_counts(record)
         if key not in discovered:
             # 小球与派生目录本就不参与扫描，不能被"未发现即整夹删除"误判。
             if record.get("folder_status") == "active" and str(record.get("folder", "")) not in SPECIAL_FOLDER_NAMES:
@@ -196,41 +191,66 @@ def initialize_folder_lineage(
     return payload
 
 
+def _file_records(record: dict[str, object]) -> dict:
+    files = record.get("files")
+    if not isinstance(files, dict):
+        files = {}
+        record["files"] = files
+    return files
+
+
+def _refresh_file_counts(record: dict[str, object]) -> None:
+    counts = Counter(item.get("status") for item in _file_records(record).values() if isinstance(item, dict))
+    record["active_file_count"] = counts["active"]
+    record["deleted_file_count"] = counts["manual_deleted"]
+    record["analysis_deleted_count"] = counts["analysis_deleted"]
+
+
+@contextmanager
+def _edit_file_records(data_root: Path | str, paths):
+    """统一解析相对路径，按来源汇总计数后一次提交走向记录。"""
+    payload = load_folder_lineage(data_root)
+    now = datetime.now(timezone.utc).isoformat()
+    touched = {}
+
+    def entries():
+        for item in paths:
+            normalized = str(item).replace("\\", "/")
+            parts = normalized.split("/", 2)
+            if len(parts) != 3:
+                continue
+            date_name, folder_name, relative = parts
+            record = _ensure_folder(payload, date_name, folder_name)
+            touched[date_name, folder_name] = record
+            yield item, normalized, relative, record, _file_records(record)
+
+    yield payload, now, entries()
+    for record in touched.values():
+        _refresh_file_counts(record)
+        record["updated_at"] = now
+    payload["updated_at"] = now
+    write_folder_lineage(data_root, payload)
+
+
 def record_manual_move(
     data_root: Path | str,
     relative_paths: list[str] | tuple[str, ...] | set[str],
     reason: str,
 ) -> dict[str, object]:
-    payload = load_folder_lineage(data_root)
-    now = datetime.now(timezone.utc).isoformat()
-    for item in relative_paths:
-        normalized = str(item).replace("\\", "/")
-        parts = normalized.split("/")
-        if len(parts) < 3:
-            continue
-        date_name, folder_name = parts[0], parts[1]
-        relative = "/".join(parts[2:])
-        record = _ensure_folder(payload, date_name, folder_name)
-        files = record.setdefault("files", {})
-        if not isinstance(files, dict):
-            files = {}
-            record["files"] = files
-        files[relative] = {
-            "status": "manual_deleted",
-            "source_path": normalized,
-            "deleted_path": f"{MANUAL_DELETE_RELATIVE.as_posix()}/{normalized}",
-            "reason": reason,
-            "recorded_at": now,
-        }
-        record["init_pending"] = True
-        record["folder_status"] = "folder_deleted" if reason in {"folder_remove", "date_remove", "prefix_folder_remove"} else "active"
-        record.setdefault("cleaning", {}).setdefault("history", []).append(
-            {"operation": reason, "path": relative, "recorded_at": now}
-        )
-        record.setdefault("history", []).append({"operation": reason, "path": relative, "recorded_at": now})
-        record["updated_at"] = now
-    payload["updated_at"] = now
-    write_folder_lineage(data_root, payload)
+    with _edit_file_records(data_root, relative_paths) as (payload, now, entries):
+        for _, normalized, relative, record, files in entries:
+            files[relative] = {
+                "status": "manual_deleted",
+                "source_path": normalized,
+                "deleted_path": f"{MANUAL_DELETE_RELATIVE.as_posix()}/{normalized}",
+                "reason": reason,
+                "recorded_at": now,
+            }
+            record["init_pending"] = True
+            record["folder_status"] = "folder_deleted" if reason in {"folder_remove", "date_remove", "prefix_folder_remove"} else "active"
+            entry = {"operation": reason, "path": relative, "recorded_at": now}
+            record.setdefault("cleaning", {}).setdefault("history", []).append(entry)
+            record.setdefault("history", []).append(dict(entry))
     return payload
 
 
@@ -239,33 +259,18 @@ def record_folder_move(
     relative_paths: list[str] | tuple[str, ...] | set[str],
 ) -> dict[str, object]:
     """记录整夹删除，覆盖同一文件夹此前的人工删除状态。"""
-    payload = load_folder_lineage(data_root)
-    now = datetime.now(timezone.utc).isoformat()
-    for item in relative_paths:
-        normalized = str(item).replace("\\", "/")
-        parts = normalized.split("/")
-        if len(parts) < 3:
-            continue
-        date_name, folder_name = parts[0], parts[1]
-        relative = "/".join(parts[2:])
-        record = _ensure_folder(payload, date_name, folder_name)
-        files = record.setdefault("files", {})
-        if not isinstance(files, dict):
-            files = {}
-            record["files"] = files
-        files[relative] = {
-            "status": "manual_deleted",
-            "source_path": normalized,
-            "deleted_path": f"{FOLDER_DELETE_RELATIVE.as_posix()}/{normalized}",
-            "reason": "folder_remove",
-            "recorded_at": now,
-        }
-        record["init_pending"] = True
-        record["folder_status"] = "folder_deleted"
-        record.setdefault("history", []).append({"operation": "folder_remove", "path": normalized, "recorded_at": now})
-        record["updated_at"] = now
-    payload["updated_at"] = now
-    write_folder_lineage(data_root, payload)
+    with _edit_file_records(data_root, relative_paths) as (payload, now, entries):
+        for _, normalized, relative, record, files in entries:
+            files[relative] = {
+                "status": "manual_deleted",
+                "source_path": normalized,
+                "deleted_path": f"{FOLDER_DELETE_RELATIVE.as_posix()}/{normalized}",
+                "reason": "folder_remove",
+                "recorded_at": now,
+            }
+            record["init_pending"] = True
+            record["folder_status"] = "folder_deleted"
+            record.setdefault("history", []).append({"operation": "folder_remove", "path": normalized, "recorded_at": now})
     return payload
 
 
@@ -273,92 +278,37 @@ def record_analysis_removal(
     data_root: Path | str,
     removed: dict[str, str],
 ) -> dict[str, object]:
-    """记录 init 前的分析剔除；removed 为 cosmic 相对路径到归档相对路径的映射。"""
-    payload = load_folder_lineage(data_root)
-    now = datetime.now(timezone.utc).isoformat()
-    touched: dict[str, dict[str, object]] = {}
-    for source_relative, archive_relative in removed.items():
-        normalized = str(source_relative).replace("\\", "/")
-        parts = normalized.split("/")
-        if len(parts) < 3:
-            continue
-        date_name, folder_name = parts[0], parts[1]
-        relative = "/".join(parts[2:])
-        record = _ensure_folder(payload, date_name, folder_name)
-        files = record.setdefault("files", {})
-        if not isinstance(files, dict):
-            files = {}
-            record["files"] = files
-        current = files.get(relative, {})
-        entry = dict(current) if isinstance(current, dict) else {}
-        entry.update(
-            {
-                "status": "analysis_deleted",
-                "source_path": normalized,
-                "analysis_deleted_path": str(archive_relative).replace("\\", "/"),
-                "reason": "analysis_subcluster_removal",
-                "recorded_at": now,
-            }
-        )
-        entry.pop("deleted_path", None)
-        files[relative] = entry
-        record["init_pending"] = True
-        record["folder_status"] = "active"
-        record.setdefault("history", []).append(
-            {
-                "operation": "analysis_anomaly_removal",
-                "path": normalized,
-                "recorded_at": now,
-            }
-        )
-        record["updated_at"] = now
-        touched[f"{date_name}/{folder_name}"] = record
-    for record in touched.values():
-        file_records = record.get("files", {})
-        if isinstance(file_records, dict):
-            record["active_file_count"] = sum(
-                1
-                for item in file_records.values()
-                if isinstance(item, dict) and item.get("status") == "active"
+    """记录分析剔除，保留该谱此前的走向字段。"""
+    with _edit_file_records(data_root, removed) as (payload, now, entries):
+        for source, normalized, relative, record, files in entries:
+            current = files.get(relative)
+            entry = dict(current) if isinstance(current, dict) else {}
+            entry.update(
+                status="analysis_deleted",
+                source_path=normalized,
+                analysis_deleted_path=str(removed[source]).replace("\\", "/"),
+                reason="analysis_subcluster_removal",
+                recorded_at=now,
             )
-            record["deleted_file_count"] = sum(
-                1
-                for item in file_records.values()
-                if isinstance(item, dict) and item.get("status") == "manual_deleted"
-            )
-            record["analysis_deleted_count"] = sum(
-                1
-                for item in file_records.values()
-                if isinstance(item, dict) and item.get("status") == "analysis_deleted"
-            )
-    payload["updated_at"] = now
-    write_folder_lineage(data_root, payload)
+            entry.pop("deleted_path", None)
+            files[relative] = entry
+            record["init_pending"] = True
+            record["folder_status"] = "active"
+            record.setdefault("history", []).append({"operation": "analysis_anomaly_removal", "path": normalized, "recorded_at": now})
     return payload
 
 
 def record_restore(data_root: Path | str, relative_paths: list[str] | tuple[str, ...] | set[str]) -> dict[str, object]:
-    payload = load_folder_lineage(data_root)
-    now = datetime.now(timezone.utc).isoformat()
-    for item in relative_paths:
-        normalized = str(item).replace("\\", "/")
-        parts = normalized.split("/")
-        if len(parts) < 3:
-            continue
-        record = _ensure_folder(payload, parts[0], parts[1])
-        files = record.setdefault("files", {})
-        if isinstance(files, dict):
-            relative = "/".join(parts[2:])
-            current = files.get(relative, {})
+    with _edit_file_records(data_root, relative_paths) as (payload, now, entries):
+        for _, normalized, relative, record, files in entries:
+            current = files.get(relative)
             files[relative] = {**(current if isinstance(current, dict) else {}), "status": "active", "restored_at": now}
-        record["folder_status"] = "active"
-        record.setdefault("cleaning", {}).setdefault("history", []).append(
-            {"operation": "restore", "path": "/".join(parts[2:]), "recorded_at": now}
-        )
-        record.setdefault("history", []).append({"operation": "restore", "path": normalized, "recorded_at": now})
-        record["init_pending"] = True
-        record["updated_at"] = now
-    payload["updated_at"] = now
-    write_folder_lineage(data_root, payload)
+            record["folder_status"] = "active"
+            record.setdefault("cleaning", {}).setdefault("history", []).append(
+                {"operation": "restore", "path": relative, "recorded_at": now}
+            )
+            record.setdefault("history", []).append({"operation": "restore", "path": normalized, "recorded_at": now})
+            record["init_pending"] = True
     return payload
 
 
@@ -366,45 +316,15 @@ def record_purge(
     data_root: Path | str,
     relative_paths: list[str] | tuple[str, ...] | set[str],
 ) -> dict[str, object]:
-    """记录人工删除区的彻底删除：文件状态改为 purged，并移除可恢复路径。"""
-    payload = load_folder_lineage(data_root)
-    now = datetime.now(timezone.utc).isoformat()
-    touched: dict[str, dict[str, object]] = {}
-    for item in relative_paths:
-        normalized = str(item).replace("\\", "/")
-        parts = normalized.split("/")
-        if len(parts) < 3:
-            continue
-        date_name, folder_name = parts[0], parts[1]
-        relative = "/".join(parts[2:])
-        record = _ensure_folder(payload, date_name, folder_name)
-        files = record.setdefault("files", {})
-        if not isinstance(files, dict):
-            files = {}
-            record["files"] = files
-        current = files.get(relative, {})
-        entry = dict(current) if isinstance(current, dict) else {}
-        entry.update({"status": "purged", "purged_at": now})
-        entry.pop("deleted_path", None)
-        files[relative] = entry
-        record.setdefault("history", []).append(
-            {"operation": "purge", "path": normalized, "recorded_at": now}
-        )
-        record["updated_at"] = now
-        touched[f"{date_name}/{folder_name}"] = record
-    for record in touched.values():
-        file_records = record.get("files", {})
-        if isinstance(file_records, dict):
-            record["active_file_count"] = sum(
-                1 for item in file_records.values()
-                if isinstance(item, dict) and item.get("status") == "active"
-            )
-            record["deleted_file_count"] = sum(
-                1 for item in file_records.values()
-                if isinstance(item, dict) and item.get("status") == "manual_deleted"
-            )
-    payload["updated_at"] = now
-    write_folder_lineage(data_root, payload)
+    """记录人工删除区的彻底删除，移除可恢复路径。"""
+    with _edit_file_records(data_root, relative_paths) as (payload, now, entries):
+        for _, normalized, relative, record, files in entries:
+            current = files.get(relative)
+            entry = dict(current) if isinstance(current, dict) else {}
+            entry.update(status="purged", purged_at=now)
+            entry.pop("deleted_path", None)
+            files[relative] = entry
+            record.setdefault("history", []).append({"operation": "purge", "path": normalized, "recorded_at": now})
     return payload
 
 
@@ -521,7 +441,7 @@ def _record_has_data(root: Path, record: dict[str, object]) -> bool:
     return (root / date_name / folder_name).is_dir()
 
 
-def _record_reviewed(record: dict[str, object]) -> bool:
+def is_folder_reviewed(record: dict[str, object]) -> bool:
     """文件夹是否已完成清洗审核；旧记录没有 reviewed 时沿用原状态推断。"""
     if record.get("folder_status") == "folder_deleted":
         return True
@@ -548,10 +468,7 @@ def mark_folders_reviewed(
         record = folders.get(source_id)
         if not isinstance(record, dict) or record.get("folder_status") == "folder_deleted":
             continue
-        current = record.get("reviewed")
-        if current is None:
-            current = record.get("folder_status") in {"active", "manual_deleted"}
-        if bool(current) == bool(reviewed):
+        if is_folder_reviewed(record) == bool(reviewed):
             continue
         record["reviewed"] = bool(reviewed)
         record["updated_at"] = now
@@ -596,7 +513,7 @@ def sync_pipeline_state_from_lineage(data_root: Path | str, state: PipelineState
     init_dates: set[str] = set()
     cleaning_dates: set[str] = set()
     for date_name, records in by_date.items():
-        if records and all(_record_reviewed(item) for item in records):
+        if records and all(is_folder_reviewed(item) for item in records):
             cleaning_dates.add(date_name)
         if records and all(isinstance(item.get("affine"), dict) and item["affine"].get("status") == "approved" for item in records):
             affine_dates.add(date_name)
@@ -715,6 +632,7 @@ def _move_folder_contents(source_folder: Path, target_folder: Path) -> list[tupl
 
 
 __all__ = [
+    "is_folder_reviewed",
     "FOLDER_DELETE_RELATIVE",
     "apply_output_path",
     "has_active_source_folders",

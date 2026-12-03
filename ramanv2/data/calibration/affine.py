@@ -19,7 +19,6 @@ from ramanv2.data.arc_data import is_arc_data_name, list_arc_data_paths, read_ar
 from ramanv2.common.file_ops import (
     create_temporary_path,
     publish_directory,
-    publish_file,
     publish_files,
     read_json,
     write_json,

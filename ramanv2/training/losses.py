@@ -31,7 +31,7 @@ def compute_linear_weight(
     """在指定 epoch 区间内线性调整辅助损失权重。"""
     if epoch < start:
         return minimum
-    if epoch > end:
+    if epoch >= end:
         return maximum
 
     ratio = (epoch - start) / (end - start)
@@ -46,7 +46,7 @@ def compute_difficulty_weights(
     """按当前 EMA 难度从基础类别权重重新计算，避免逐轮累乘。"""
     difficulty = ema_class_ce / (ema_class_ce.mean() + 1e-12)
     factor = 1.0 + difficulty_weight * (difficulty - 1.0)
-    weights = base_weights * factor
+    weights = base_weights * factor.clamp_min(1e-6)
     return weights / (weights.mean() + 1e-12)
 
 
@@ -62,7 +62,7 @@ class FocalLoss(torch.nn.Module):
         super().__init__()
         self.gamma = gamma
         self.weight = weight
-        self.ignore_index = ignore_index
+        self.ignore_index = -100 if ignore_index is None else ignore_index
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """以 float32 计算分类损失，避免混合精度下高置信样本过早舍入。"""
@@ -74,12 +74,11 @@ class FocalLoss(torch.nn.Module):
             reduction="none",
             ignore_index=self.ignore_index,
         )
-        if self.ignore_index is not None:
-            valid_mask = targets != self.ignore_index
-            if not valid_mask.any():
-                return torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
-            targets = targets[valid_mask]
-            ce_loss = ce_loss[valid_mask]
+        valid_mask = targets != self.ignore_index
+        if not valid_mask.any():
+            return torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
+        targets = targets[valid_mask]
+        ce_loss = ce_loss[valid_mask]
 
         focal_factor = (1 - torch.exp(-ce_loss)) ** self.gamma
         if self.weight is not None:
@@ -116,6 +115,8 @@ class SupConLoss(torch.nn.Module):
     def __init__(self, tau: float = 0.1) -> None:
         super().__init__()
         self.tau = float(tau)
+        if self.tau <= 0:
+            raise ValueError("对比学习温度必须大于 0")
 
     def forward(self, features: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """以同类样本为正样本，计算有效 anchor 的平均对比损失。"""
@@ -124,7 +125,7 @@ class SupConLoss(torch.nn.Module):
             return torch.tensor(0.0, device=features.device)
 
         normalized = torch.nn.functional.normalize(features, p=2, dim=1)
-        similarity = torch.matmul(normalized, normalized.t()) / self.tau
+        similarity = torch.matmul(normalized, normalized.t()).float() / self.tau
         off_diagonal_mask = torch.ones_like(similarity, dtype=torch.bool)
         off_diagonal_mask.fill_diagonal_(False)
 
@@ -133,12 +134,9 @@ class SupConLoss(torch.nn.Module):
         if not positive_mask.any():
             return torch.tensor(0.0, device=features.device)
 
-        similarity = similarity - similarity.max(dim=1, keepdim=True).values.detach()
-        exp_similarity = torch.exp(similarity) * off_diagonal_mask.float()
         positive_count = positive_mask.sum(dim=1)
         valid_anchor_mask = positive_count > 0
-        log_probability = similarity - torch.log(exp_similarity.sum(dim=1, keepdim=True) + 1e-12)
-        positive_log_probability = (
-            (log_probability * positive_mask.float()).sum(dim=1) / (positive_count + 1e-12)
-        )
+        logits = similarity.masked_fill(~off_diagonal_mask, -torch.inf)
+        log_probability = logits - torch.logsumexp(logits, dim=1, keepdim=True)
+        positive_log_probability = log_probability.masked_fill(~positive_mask, 0).sum(dim=1) / positive_count.clamp_min(1)
         return -positive_log_probability[valid_anchor_mask].mean()

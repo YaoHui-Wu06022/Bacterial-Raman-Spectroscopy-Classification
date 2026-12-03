@@ -85,6 +85,13 @@ def _dataset_mapping_for_spec(spec):
 
 
 def run_command(args: argparse.Namespace) -> int:
+    if args.command == "plot-prefix":
+        from ramanv2.data.plots.prefix import build_prefix_plots
+
+        hierarchy = resolve_selection(profile_id=args.profile).hierarchy if args.profile else None
+        outputs = build_prefix_plots(args.input_root, args.output_root, args.force_enable, hierarchy=hierarchy)
+        print(f"figures={len(outputs)}")
+        return 0
     selection = resolve_selection(
         getattr(args, "dataset", DEFAULT_DATASET_ID),
         getattr(args, "profile", None),
@@ -142,13 +149,12 @@ def run_command(args: argparse.Namespace) -> int:
         print(json.dumps(check_database(metadata_dir, cosmic_root), ensure_ascii=False, indent=2))
         return 0
 
-    from ramanv2.pipeline.state import write_pipeline_state
     from ramanv2.pipeline.lineage import load_pipeline_progress
 
     state_path = pipeline_state_path_for_spec(spec)
     cosmic_root = spec.cosmic_dir
     state = load_pipeline_progress(
-        cosmic_root, state_path, initialize_enable=args.command != "init",
+        cosmic_root, state_path, initialize_enable=args.command not in {"init", "rebuild-shift"},
     )
     if args.command == "clean-status":
         print(json.dumps(state.to_payload(), ensure_ascii=False, indent=2))
@@ -190,22 +196,19 @@ def run_command(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     if args.command == "rebuild-shift":
-        from ramanv2.pipeline.calibration import rebuild_shift_data
-        from ramanv2.pipeline.state import invalidate_downstream
+        from ramanv2.pipeline.calibration import load_date_affine_parameters, run_date_rebuild
 
-        reports = rebuild_shift_data(
-            spec.cosmic_dir,
-            spec.shift_dir,
-            args.date_names,
-        )
-        for report in reports:
-            date_name = str(report["date"])
-            if report.get("status") == "rebuilt":
-                state.affine_completed_dates.add(date_name)
-                invalidate_downstream(state, [date_name])
+        reports = []
+        for date_name in args.date_names:
+            try:
+                if load_date_affine_parameters(spec.shift_dir, date_name) is None:
+                    reports.append({"date": date_name, "status": "needs_calibration", "spectrum_count": 0, "folders": []})
+                    continue
+                reports.append(run_date_rebuild(cosmic_root, spec.shift_dir, state, state_path, date_name))
+            except (ValueError, RuntimeError, OSError) as error:
+                reports.append({"date": date_name, "status": "error", "error": str(error)})
         report_path = spec.metadata_dir / "shift_rebuild_report.json"
         write_json(report_path, reports)
-        write_pipeline_state(state_path, state)
         print(json.dumps(reports, ensure_ascii=False, indent=2))
         return 0
     if args.command == "rebuild-records":
@@ -225,22 +228,6 @@ def run_command(args: argparse.Namespace) -> int:
             cosmic_root,
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        return 0
-    if args.command == "plot-prefix":
-        from ramanv2.data.plots.prefix import build_prefix_plots
-
-        hierarchy = (
-            resolve_selection(profile_id=args.profile).hierarchy
-            if getattr(args, "profile", None)
-            else None
-        )
-        outputs = build_prefix_plots(
-            args.input_root,
-            args.output_root,
-            args.force_enable,
-            hierarchy=hierarchy,
-        )
-        print(f"figures={len(outputs)}")
         return 0
     raise RuntimeError(f"未知 pipeline 命令：{args.command}")
 

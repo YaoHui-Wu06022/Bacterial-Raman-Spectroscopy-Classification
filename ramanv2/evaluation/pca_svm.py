@@ -23,9 +23,7 @@ from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation.metrics_report import write_baseline_report, write_pca_scatter
 from ramanv2.experiments.data_context import (
     ExperimentDataContext,
-    load_experiment_data_context,
     resolve_run_class_ids,
-    resolve_run_entry,
 )
 from ramanv2.experiments.run_context import BASELINE_VAL_RESULT_DIR_NAME
 from ramanv2.experiments.run_manifest import RunEntry
@@ -44,16 +42,6 @@ class BaselineSpec:
     svm_kernel: str = "rbf"
     svm_gamma: str = "scale"
     random_state: int = 42
-
-
-def evaluate_baseline_run(
-    source_dir: Path | str,
-    level_name: str,
-    spec: BaselineSpec = BaselineSpec(),
-) -> Path:
-    """在一个模型槽位的类别空间中拟合并评估 PCA-SVM。"""
-    context = load_experiment_data_context(source_dir)
-    return evaluate_baseline_slot(context, resolve_run_entry(context, level_name), spec)
 
 
 def evaluate_baseline_slot(context: ExperimentDataContext, run_entry: RunEntry, spec: BaselineSpec) -> Path:

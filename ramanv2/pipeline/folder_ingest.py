@@ -14,7 +14,7 @@ from typing import Callable, Mapping
 import numpy as np
 
 from ramanv2.data.arc_data import count_arc_data, read_arc_data
-from ramanv2.common.file_ops import create_temporary_path, rename_directory, write_json
+from ramanv2.common.file_ops import create_temporary_path, preserve_paths, rename_directory, write_json
 from ramanv2.data.naming import BEAD_FOLDER_NAME, is_date_name
 from ramanv2.data.datasets import DATASET_RAW_DIR_NAME, DatasetSpec
 from ramanv2.data.folder_cosmic import (
@@ -31,7 +31,8 @@ from ramanv2.pipeline.state import (
     pipeline_state_path_for_spec,
     write_pipeline_state,
 )
-from ramanv2.pipeline.lineage import initialize_folder_lineage, sync_pipeline_state_from_lineage
+from ramanv2.pipeline.lineage import initialize_folder_lineage, lineage_path, mark_folders_reviewed, sync_pipeline_state_from_lineage
+from ramanv2.spectra.bad_bands import build_valid_mask
 
 
 _PREFIX_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
@@ -294,7 +295,8 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
     else:
         options = spec.cosmic_removal if config_enabled else replace(spec.cosmic_removal, enable=True)
         _notify(request.progress_callback, "检测与替换尖峰", 1, 3)
-        cleaned, report = clean_spectrum_folder(folder, options)
+        valid_mask = build_valid_mask(folder.wavenumbers[0], spec.bad_bands)
+        cleaned, report = clean_spectrum_folder(folder, options, valid_mask)
         options_payload = build_folder_cosmic_payload(options)
         options_hash = hashlib.sha256(
             json.dumps(options_payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -310,6 +312,7 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
         "target_exists": target_exists,
         "options": options_payload,
         "options_hash": options_hash,
+        "bad_bands": [list(band) for band in spec.bad_bands] if not request.bead else [],
     })
     blocked = _blocked_reason(report)
     if blocked is not None:
@@ -322,6 +325,8 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
 
     temporary = create_temporary_path(target)
     temporary.mkdir(parents=True, exist_ok=False)
+    state_path = pipeline_state_path_for_spec(spec)
+    report_path = spec.metadata_dir / _REPORT_NAME
     try:
         _notify(request.progress_callback, "写出无文件头光谱", 2, 3)
         write_spectrum_folder(folder, cleaned, temporary)
@@ -329,22 +334,26 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
         if target.exists():
             raise ValueError(f"目标已存在，不覆盖：{target}")
         _notify(request.progress_callback, "生成 cosmic_data", 3, 3)
-        rename_directory(temporary, target)
+        with preserve_paths([target, state_path, lineage_path(spec.cosmic_dir), report_path]):
+            rename_directory(temporary, target)
+            _notify(request.progress_callback, "刷新入库记录", 3, 3)
+            initialize_folder_lineage(spec.cosmic_dir, date_names={date_text})
+            state = load_pipeline_state(state_path)
+            if not request.bead:
+                state.cleaning.folder_catalog.setdefault(date_text, set()).add(prefix_text)
+                state.cleaning.completed_folder_keys.discard(folder.folder_key)
+                mark_folders_reviewed(spec.cosmic_dir, [folder.folder_key], reviewed=False)
+            refresh_fingerprints(spec.metadata_dir, spec.cosmic_dir)
+            sync_pipeline_state_from_lineage(spec.cosmic_dir, state)
+            invalidate_downstream(state, [date_text])
+            write_pipeline_state(state_path, state)
+            report["applied"] = True
+            report["report_path"] = str(report_path)
+            write_json(report_path, report)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary, ignore_errors=True)
 
-    _notify(request.progress_callback, "刷新入库记录", 3, 3)
-    initialize_folder_lineage(spec.cosmic_dir, date_names={date_text})
-    refresh_fingerprints(spec.metadata_dir, spec.cosmic_dir)
-    state_path = pipeline_state_path_for_spec(spec)
-    state = load_pipeline_state(state_path)
-    sync_pipeline_state_from_lineage(spec.cosmic_dir, state)
-    invalidate_downstream(state, [date_text])
-    write_pipeline_state(state_path, state)
-    report["applied"] = True
-    report["report_path"] = str(spec.metadata_dir / _REPORT_NAME)
-    write_json(spec.metadata_dir / _REPORT_NAME, report)
     return report
 
 

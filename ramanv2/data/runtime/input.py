@@ -70,58 +70,21 @@ def build_model_input(
     values = values.copy()
     segment_bounds = input_spec.segment_bounds or ((0, values.size),)
 
-    source = torch.as_tensor(values, dtype=torch.float32, device=device).view(1, 1, -1)
     normalized = normalize_spectrum(values, input_spec.norm_method)
-    signal = torch.as_tensor(normalized, dtype=torch.float32, device=device).view(1, 1, -1)
-
-    smooth_signal = None
+    channels = [torch.as_tensor(normalized, dtype=torch.float32, device=device)]
+    if input_spec.smooth_enable or input_spec.d1_enable:
+        source = torch.as_tensor(values, dtype=torch.float32, device=device).view(1, 1, -1)
+        smoothed = _segment_conv1d(source, smooth_kernel, segment_bounds, input_spec.smooth_window // 2)
     if input_spec.smooth_enable:
-        smooth_values = _segment_conv1d(
-            source,
-            smooth_kernel,
-            segment_bounds,
-            input_spec.smooth_window // 2,
-        )[0, 0]
-        smooth_values = normalize_spectrum(smooth_values, input_spec.norm_method)
-        smooth_signal = smooth_values.view(1, 1, -1)
-
-    d1_signal = None
+        channels.append(normalize_spectrum(smoothed[0, 0], input_spec.norm_method))
     if input_spec.d1_enable:
         d1_values = _segment_conv1d(
-            source,
-            smooth_kernel,
-            segment_bounds,
-            input_spec.smooth_window // 2,
-        )
-        d1_values = _segment_conv1d(
-            d1_values,
+            smoothed,
             d1_kernel,
             segment_bounds,
             input_spec.d1_window // 2,
         )[0, 0]
-        d1_values = d1_values / input_spec.step_cm
-        d1_values = normalize_spectrum(d1_values, input_spec.norm_method)
-        d1_signal = d1_values.view(1, 1, -1)
-
-    return _build_input_channels(signal, input_spec, smooth_signal, d1_signal)
-
-
-def _build_input_channels(
-    signal: torch.Tensor,
-    input_spec: InputSpec,
-    smooth_signal: torch.Tensor | None,
-    d1_signal: torch.Tensor | None,
-) -> torch.Tensor:
-    """按输入规格堆叠原始、平滑和一阶导数通道。"""
-    channels = [signal[0, 0]]
-    if input_spec.smooth_enable:
-        if smooth_signal is None:
-            raise ValueError("smooth_enable=True 时必须提供平滑通道")
-        channels.append(smooth_signal[0, 0])
-    if input_spec.d1_enable:
-        if d1_signal is None:
-            raise ValueError("d1_enable=True 时必须提供一阶导数通道")
-        channels.append(d1_signal[0, 0])
+        channels.append(normalize_spectrum(d1_values / input_spec.step_cm, input_spec.norm_method))
     if len(channels) != input_spec.in_channels:
         raise ValueError("输入规格通道数与构建结果不一致")
     return torch.stack(channels, dim=0)

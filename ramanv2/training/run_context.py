@@ -61,6 +61,10 @@ def open_run_context(
         _clear_derived_results(target_dir)
     log_dir = target_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    if not resume_enable:
+        for name in (METRICS_LOG_FILE_NAME, DIAGNOSTIC_FILE_NAME):
+            (log_dir / name).unlink(missing_ok=True)
+        (target_dir / CHECKPOINT_FILE_NAME).unlink(missing_ok=True)
     log_path = log_dir / RUN_LOG_FILE_NAME
     log_mode = "a" if resume_enable and log_path.is_file() else "w"
     return RunContext(

@@ -41,30 +41,6 @@ def select_level_targets(labels: torch.Tensor, level_index: int | None = None) -
     return labels[:, target_index]
 
 
-def resolve_allowed_indices(
-    class_names: Sequence[str],
-    allowed_values: Sequence[int | str] | int | str | None,
-) -> list[int]:
-    """将类别名称或全局索引解析为排序后的允许索引。"""
-    if not allowed_values:
-        return []
-    values = (
-        list(allowed_values)
-        if isinstance(allowed_values, (list, tuple, set))
-        else [allowed_values]
-    )
-    index_by_name = {name: index for index, name in enumerate(class_names)}
-    return sorted(
-        {
-            int(value)
-            if isinstance(value, int)
-            else index_by_name[str(value)]
-            for value in values
-            if isinstance(value, int) or str(value) in index_by_name
-        }
-    )
-
-
 def select_parent_indices(
     labels: np.ndarray,
     indices: np.ndarray | list[int],

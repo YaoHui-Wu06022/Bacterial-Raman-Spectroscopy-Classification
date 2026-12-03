@@ -338,18 +338,18 @@ def build_changed_plot_groups(
 ) -> set[tuple[str, str]]:
     """比较前后文件夹集合，返回需要重画的属与前缀分组。"""
     current_map = {
-        (row["genus"], row["folder"]): row["prefix"]
+        (row["genus"], row["folder"]): row
         for row in current_state
     }
     changed = set()
     for folder_key in set(current_map) | set(prior_state):
-        current_row = next((row for row in current_state if (row["genus"], row["folder"]) == folder_key), None)
-        current_prefix = current_row.get("prefix") if current_row else None
+        current_row = current_map.get(folder_key, {})
+        current_prefix = current_row.get("prefix")
         prior_value = prior_state.get(folder_key)
         prior_prefix = prior_value.get("prefix") if isinstance(prior_value, dict) else prior_value
-        current_signature = (current_row or {}).get("file_signature")
+        current_signature = current_row.get("file_signature")
         prior_signature = prior_value.get("file_signature") if isinstance(prior_value, dict) else None
-        current_count = (current_row or {}).get("file_count")
+        current_count = current_row.get("file_count")
         prior_count = prior_value.get("file_count") if isinstance(prior_value, dict) else None
         if current_prefix == prior_prefix and (
             not current_signature
@@ -400,7 +400,7 @@ def plot_prefix_group(
     )
     for curve_index, subplot in enumerate(axes):
         values = [items[curve_index] for items in curves.values()]
-        finite = np.concatenate([value[np.isfinite(value)] for value in values if np.isfinite(value).any()])
+        finite = np.concatenate([value[np.isfinite(value)] for value in values])
         span = float(np.percentile(finite, 95) - np.percentile(finite, 5)) if finite.size else 1.0
         offset = 0.0 if curve_index == 0 else max(span * (0.85 if curve_index == 1 else 1.05), 2.0 if curve_index == 1 else 1.05)
         for index, (name, items) in enumerate(curves.items()):
@@ -427,7 +427,7 @@ def plot_prefix_group(
     save_figure(figure, output_path, dpi=FIGURE_DPI_PREFIX)
 
 
-def plot_prefix_init(
+def build_prefix_plots(
     init_dir: Path | str,
     output_dir: Path | str,
     force_enable: bool = False,
@@ -496,31 +496,13 @@ def plot_prefix_init(
                 plot_config.input.norm_method,
             )
             outputs.append(output_path)
+        else:
+            output_path.unlink(missing_ok=True)
         if progress_callback is not None:
             progress_callback(group_name, prefix, index, total)
     _prune_folder_median_cache(cache_root, state)
     write_plot_state(figure_dir / "prefix_plot_state.csv", state)
     return outputs
-
-
-def build_prefix_plots(
-    init_root: Path | str,
-    output_root: Path | str,
-    force_enable: bool = False,
-    config: PrefixPlotConfig | None = None,
-    *,
-    hierarchy: HierarchySpec | None = None,
-    progress_callback: Callable[[str, str, int, int], None] | None = None,
-) -> list[Path]:
-    """为指定 init 目录生成同前缀总览图。"""
-    return plot_prefix_init(
-        init_root,
-        output_root,
-        force_enable,
-        config,
-        hierarchy=hierarchy,
-        progress_callback=progress_callback,
-    )
 
 
 def build_prefix_plots_for_groups(
@@ -541,7 +523,9 @@ def build_prefix_plots_for_groups(
     outputs: list[Path] = []
     for genus, prefix in sorted(wanted, key=lambda item: (build_natural_key(item[0]), build_natural_key(item[1]))):
         genus_dir = input_dir / genus
+        output_path = figure_dir / genus / f"{prefix}.png"
         if not genus_dir.is_dir():
+            output_path.unlink(missing_ok=True)
             continue
         folders = [
             folder
@@ -559,8 +543,8 @@ def build_prefix_plots_for_groups(
             )
             if median_curves is not None:
                 curves[folder.name] = median_curves
-        output_path = figure_dir / genus / f"{prefix}.png"
         if not curves:
+            output_path.unlink(missing_ok=True)
             continue
         plot_prefix_group(
             curves,
@@ -581,6 +565,5 @@ __all__ = [
     "build_prefix_plots",
     "build_prefix_plots_for_groups",
     "build_plot_state",
-    "plot_prefix_init",
     "resolve_plot_config",
 ]

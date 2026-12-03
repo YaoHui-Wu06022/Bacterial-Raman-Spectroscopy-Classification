@@ -137,7 +137,7 @@ def _fit_pseudo_voigt_peak(
             evaluate_pseudo_voigt,
             x,
             y,
-            p0=initial,
+            p0=np.clip(initial, lower, upper),
             bounds=(lower, upper),
             maxfev=30000,
         )
@@ -225,7 +225,7 @@ def _fit_overlapping_auxiliary_peak(
             evaluate_double_pseudo_voigt,
             x,
             y,
-            p0=initial,
+            p0=np.clip(initial, lower, upper),
             bounds=(lower, upper),
             maxfev=50000,
         )
@@ -317,10 +317,11 @@ def fit_primary_peaks(wavenumbers: np.ndarray, intensities: np.ndarray) -> dict[
     initial = _fit_primary(
         wavenumbers, intensities, {target: target for target in PRIMARY_PEAKS}, INITIAL_RADIUS
     )
-    if any(initial[target].center is None for target in PRIMARY_PEAKS):
+    anchors = [target for target in PRIMARY_PEAKS if initial[target].status == "ok"]
+    if len(anchors) < 2:
         return initial
-    raw = np.asarray([initial[target].center for target in PRIMARY_PEAKS], dtype=np.float64)
-    scale, offset = np.polyfit(raw, PRIMARY_PEAKS, 1)
+    raw = np.asarray([initial[target].center for target in anchors], dtype=np.float64)
+    scale, offset = np.polyfit(raw, anchors, 1)
     return {
         target: _fit_pseudo_voigt_peak(
             wavenumbers, intensities, target, (target - offset) / scale,

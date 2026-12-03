@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 
@@ -14,6 +16,7 @@ def compute_layer_attribution(
     labels: torch.Tensor,
 ) -> dict[str, float]:
     """计算可分析层的归一化 ``mean(abs(activation × gradient))`` 分数。"""
+    model.eval()
     modules = _collect_attribution_modules(model)
     activations: dict[str, torch.Tensor] = {}
     gradients: dict[str, torch.Tensor] = {}
@@ -21,11 +24,14 @@ def compute_layer_attribution(
     for name, module in modules.items():
         hooks.append(module.register_forward_hook(_build_forward_hook(activations, name)))
         hooks.append(module.register_full_backward_hook(_build_backward_hook(gradients, name)))
+    has_rnn = any(isinstance(module, nn.RNNBase) for module in model.modules())
+    grad_context = torch.backends.cudnn.flags(enabled=False) if has_rnn else nullcontext()
     try:
-        values = inputs.detach().requires_grad_(True)
-        logits = model(values)
-        model.zero_grad(set_to_none=True)
-        logits.gather(1, labels[:, None]).sum().backward()
+        with grad_context:
+            values = inputs.detach().requires_grad_(True)
+            logits = model(values)
+            model.zero_grad(set_to_none=True)
+            logits.gather(1, labels[:, None]).sum().backward()
         scores = {
             name: float((activations[name] * gradients[name]).abs().mean().item())
             for name in activations
@@ -54,7 +60,7 @@ def _collect_attribution_modules(model: torch.nn.Module) -> dict[str, torch.nn.M
     for name, module in model.named_modules():
         if isinstance(module, (ResidualBottleneck1D, nn.TransformerEncoderLayer, nn.LSTM)):
             modules[name] = module
-        elif name in ("conv1", "input_proj"):
+        elif name in ("conv1", "input_proj") or (name.startswith("stem_branches.") and name.count(".") == 1):
             modules[name] = module
     if modules:
         return modules
@@ -67,6 +73,8 @@ def _collect_attribution_modules(model: torch.nn.Module) -> dict[str, torch.nn.M
 
 def _resolve_layer_group_name(name: str) -> str:
     """将模块路径映射为日志使用的 stage 名称。"""
+    if name.startswith("stem_branches"):
+        return "stem"
     if name.startswith("transformer"):
         return "transformer"
     if name.startswith("lstm"):

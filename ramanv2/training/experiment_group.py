@@ -64,6 +64,8 @@ def build_experiment_group(
             "profile_id": profile.profile_id,
             "label_schema": selection.hierarchy.label_schema,
             "bad_bands": selection.spec.bad_bands,
+            "seed": int(seed),
+            "train_split": float(train_ratio),
         }
     )
     if (
@@ -71,6 +73,8 @@ def build_experiment_group(
         or config.dataset.profile_id != profile.profile_id
     ):
         raise ValueError("传入的 config 与当前数据集不匹配")
+    if config.execution.seed != int(seed) or config.training.train_split != float(train_ratio):
+        raise ValueError("传入的 config 与切分的 seed 或 train_ratio 不匹配")
     output_root = (
         Path(project_root).resolve()
         / "output"

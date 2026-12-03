@@ -51,20 +51,17 @@ def publish_experiment_archive(
         return None
     archive_path = Path(output_root).resolve() / f"{source.name}.zip"
     temporary_base = create_temporary_path(archive_path)
-    temporary_archive: Path | None = None
+    temporary_archive = Path(f"{temporary_base}.zip")
     try:
-        temporary_archive = Path(
-            shutil.make_archive(
-                str(temporary_base),
-                "zip",
-                root_dir=source.parent,
-                base_dir=source.name,
-            )
+        shutil.make_archive(
+            str(temporary_base),
+            "zip",
+            root_dir=source.parent,
+            base_dir=source.name,
         )
         publish_file(temporary_archive, archive_path)
     finally:
-        if temporary_archive is not None:
-            temporary_archive.unlink(missing_ok=True)
+        temporary_archive.unlink(missing_ok=True)
     print(f"experiment_archive = {archive_path}")
     print(f"size = {archive_path.stat().st_size / 2**20:.1f} MiB")
     print(f"sha256 = {file_sha256(archive_path)}")

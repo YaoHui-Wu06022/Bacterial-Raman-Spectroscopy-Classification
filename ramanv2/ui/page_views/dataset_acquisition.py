@@ -9,7 +9,7 @@ import streamlit as st
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
 from ramanv2.core.config import InputConfig
 from ramanv2.data.builders.train_test import build_test, build_train
-from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, parse_folder_prefix
+from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.plots.prefix import PrefixPlotConfig, build_prefix_plots
 from ramanv2.pipeline.calibration import run_folder_offset
@@ -568,20 +568,14 @@ def _render_flat_label_counts(context: PageContext) -> None:
         return
     if not st.checkbox("查看类别数量统计", key="show_flat_label_counts"):
         return
-    counts: dict[str, list[int]] = {}
-    for folder in sorted(context.init_root.rglob("*"), key=lambda path: build_natural_key(path.as_posix())):
-        if not folder.is_dir() or not CANONICAL_FOLDER_PATTERN.fullmatch(folder.name):
-            continue
-        try:
-            label = context.hierarchy.resolve_values(folder.name)["level_1"]
-        except (KeyError, ValueError):
-            label = folder.parent.name if folder.parent != context.init_root else folder.name
-        entry = counts.setdefault(label, [0, 0])
-        entry[0] += 1
-        entry[1] += count_arc_data(folder)
+    counts = cached_dataset_taxon_counts(
+        str(context.init_root.resolve()),
+        json.dumps(context.hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
+        ui_cache_version("dataset"),
+    )
     rows = [
-        {"类别": label, "来源组数": values[0], "光谱数": values[1]}
-        for label, values in sorted(counts.items(), key=lambda item: build_natural_key(item[0]))
+        {"类别": row["values"][0], "来源组数": row["folder_count"], "光谱数": row["file_count"]}
+        for row in counts["rows"]
     ]
     st.dataframe(rows, hide_index=True, width="stretch")
 

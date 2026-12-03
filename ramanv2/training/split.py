@@ -53,7 +53,7 @@ def build_global_train_task(
         label_map=None,
         train_indices=task_train_indices,
         val_indices=task_val_indices,
-        weight_labels=_freeze_labels(
+        weight_labels=_freeze_indices(
             dataset.level_labels[task_train_indices, level_index]
         ),
         parent_id=None,
@@ -109,10 +109,10 @@ def build_parent_train_task(
         level_index=level_index,
         head_names=tuple(dataset.head_names),
         visible_class_ids=child_ids,
-        label_map=_freeze_labels(label_map),
+        label_map=_freeze_indices(label_map),
         train_indices=task_train_indices,
         val_indices=task_val_indices,
-        weight_labels=_freeze_labels(
+        weight_labels=_freeze_indices(
             label_map[dataset.level_labels[task_train_indices, level_index]]
         ),
         parent_id=int(parent_id),
@@ -125,13 +125,6 @@ def _freeze_indices(indices: np.ndarray | list[int]) -> np.ndarray:
     frozen_indices = np.asarray(indices, dtype=np.int64).copy()
     frozen_indices.setflags(write=False)
     return frozen_indices
-
-
-def _freeze_labels(labels: np.ndarray) -> np.ndarray:
-    """复制并冻结任务持有的标签或局部映射数组。"""
-    frozen_labels = np.asarray(labels, dtype=np.int64).copy()
-    frozen_labels.setflags(write=False)
-    return frozen_labels
 
 
 def build_split_indices(
@@ -159,17 +152,6 @@ def split_by_lowest_level_ratio(
 ) -> tuple[list[int], list[int]]:
     """按最后一个真实层级分组，执行样本级 train/val 切分。"""
     lowest_level = dataset.level_names[-1]
-    return _split_indices_by_sample(dataset, lowest_level, train_ratio, seed, min_train_samples)
-
-
-def _split_indices_by_sample(
-    dataset: Any,
-    lowest_level: str,
-    train_ratio: float,
-    seed: int,
-    min_train_samples: int,
-) -> tuple[list[int], list[int]]:
-    """在每个层级分组内随机切分样本。"""
     random_state = np.random.RandomState(seed)
     indices_by_group: dict[Any, list[int]] = {}
     for index in range(len(dataset)):

@@ -33,5 +33,6 @@ def run_command(args: argparse.Namespace) -> int:
         evaluate_enable=not args.no_evaluate,
         plot_train_mean_enable=args.plot_train_mean,
     )
-    merge_level_test_inference_summary(inference_dir, normalize_level_name(args.level))
+    if args.input_dir is None and args.one_dir is None and not args.no_evaluate:
+        merge_level_test_inference_summary(inference_dir, normalize_level_name(args.level))
     return 0

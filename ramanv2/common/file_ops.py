@@ -113,22 +113,13 @@ def write_text_atomic(target_path: Path | str, text: str) -> Path:
     try:
         # 固定 LF，避免 Windows 的 CRLF 让同一份文件在不同平台哈希不一致。
         temporary.write_text(text, encoding="utf-8", newline="\n")
-        for attempt, delay in enumerate((0.0, 0.05, 0.2, 0.5)):
-            if delay:
-                time.sleep(delay)
-            try:
-                os.replace(temporary, target)
-                return target
-            except PermissionError:
-                if attempt == 3:
-                    raise
+        return publish_file(temporary, target)
     finally:
         if temporary.exists():
             try:
                 temporary.unlink()
             except OSError:
                 pass
-    return target
 
 
 def publish_directory(temp_path: Path | str, target_path: Path | str) -> Path:
@@ -221,16 +212,16 @@ def publish_files(files: dict[Path | str, Path | str]) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
                 backup = target.with_name(f".{target.name}.{uuid4().hex}.backup")
-                os.replace(target, backup)
+                publish_file(target, backup)
                 backups.append((target, backup))
-            os.replace(temporary, target)
+            publish_file(temporary, target)
             published.append(target)
     except Exception:
         for target in reversed(published):
             target.unlink(missing_ok=True)
         for target, backup in reversed(backups):
             if backup.exists() and not target.exists():
-                os.replace(backup, target)
+                publish_file(backup, target)
         raise
     else:
         for _, backup in backups:

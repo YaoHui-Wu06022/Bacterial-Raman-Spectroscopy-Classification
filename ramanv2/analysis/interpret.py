@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 
-from ramanv2.analysis.attribution_report import save_task_reports, write_aggregate_reports
+from ramanv2.analysis.attribution_report import save_task_reports
 from ramanv2.analysis.embedding import write_train_val_umap
 from ramanv2.analysis.integrated_gradients import (
     collect_task_inputs,
@@ -20,6 +20,8 @@ from ramanv2.analysis.layer_attribution import (
     compute_layer_attribution,
     merge_layer_attribution_scores,
 )
+from ramanv2.common.file_ops import create_temporary_path, publish_directory, publish_file, remove_path
+from ramanv2.common.device import resolve_device
 from ramanv2.experiments.run_context import (
     ANALYSIS_LOG_FILE_NAME,
     ANALYSIS_RESULT_DIR_NAME,
@@ -78,12 +80,13 @@ def umap_slot(
     source_dir: str,
     level_name: str,
     device: str | None = None,
+    train_dir: Path | str | None = None,
 ) -> Path:
     """只为一个模型槽位重新生成 Train/Val 联合 UMAP。"""
-    context = load_experiment_data_context(source_dir)
+    context = load_experiment_data_context(source_dir, train_dir=train_dir)
     level = resolve_level_name(context, level_name)
     task = build_slot_task(context, level)
-    target_device = _resolve_device(device)
+    target_device = resolve_device(device)
     predictor = load_predictor(task.slot_dir, target_device, task.level_name)
     model = predictor.load_model(task.level_name, task.entry, task.parent_id)
     output_path = (
@@ -93,7 +96,12 @@ def umap_slot(
         / UMAP_FIGURE_NAME
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    _save_task_umap(context, task, model, target_device, output_path)
+    temp_path = create_temporary_path(output_path).with_suffix(output_path.suffix)
+    try:
+        _save_task_umap(context, task, model, target_device, temp_path)
+        publish_file(temp_path, output_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return output_path
 
 
@@ -161,42 +169,39 @@ def _run_slot_analysis(
     umap_enable: bool,
 ) -> Path:
     """执行单模型分析并写入槽位 analysis_result。"""
-    device = _resolve_device(device_value)
+    device = resolve_device(device_value)
     output_dir = Path(task.slot_dir) / ANALYSIS_RESULT_DIR_NAME
-    figure_dir, log_dir = _prepare_analysis_dirs(output_dir)
-    summaries = [
-        _analyze_task(
+    temp_dir = create_temporary_path(output_dir)
+    try:
+        figure_dir, log_dir = _prepare_analysis_dirs(temp_dir)
+        channel, layer_scores = _analyze_task(
             context,
             task,
             device,
             figure_dir,
             collect_embedding=umap_enable,
-            write_reports_enable=True,
             attribution_batch_count=attribution_batch_count,
         )
-    ]
-    write_aggregate_reports(
-        summaries,
-        figure_dir,
-        _resolve_channel_names(context.input_spec),
-        expected_wavenumbers(context.config.input),
-        context.config.input.bad_bands,
-        context.config.analysis.row_norm,
-        context.config.analysis.separate_class_plots_use,
-    )
-    se_lines = write_se_summary([task], log_dir / "se_summary.txt")
-    _write_analysis_log(
-        summaries,
-        log_dir / ANALYSIS_LOG_FILE_NAME,
-        tasks=[task],
-        level_name=task.level_name,
-        device=device,
-        execution_config=context.config.execution,
-        channel_names=_resolve_channel_names(context.input_spec),
-        se_lines=se_lines,
-        figure_dir=figure_dir,
-        separate_class_plots_enable=context.config.analysis.separate_class_plots_use,
-    )
+        se_lines = build_se_summary_lines(task)
+        if se_lines:
+            (log_dir / "se_summary.txt").write_text("\n".join(se_lines) + "\n", encoding="utf-8")
+        _write_analysis_log(
+            channel,
+            merge_layer_attribution_scores(layer_scores),
+            log_dir / ANALYSIS_LOG_FILE_NAME,
+            band_count=len(task.class_names),
+            level_name=task.level_name,
+            device=device,
+            execution_config=context.config.execution,
+            channel_names=_resolve_channel_names(context.input_spec),
+            se_lines=se_lines,
+            figure_dir=output_dir / figure_dir.name,
+            separate_class_plots_enable=context.config.analysis.separate_class_plots_use,
+        )
+        publish_directory(temp_dir, output_dir)
+    finally:
+        if temp_dir.exists():
+            remove_path(temp_dir)
     return output_dir
 
 
@@ -206,9 +211,8 @@ def _analyze_task(
     device,
     figure_dir: Path,
     collect_embedding: bool,
-    write_reports_enable: bool,
     attribution_batch_count: int | None = None,
-) -> dict:
+) -> tuple[np.ndarray, dict[str, float]]:
     """执行一个模型任务的 IG、层归因、图表和可选 UMAP。"""
     predictor = load_predictor(task.slot_dir, device, task.level_name)
     model = predictor.load_model(task.level_name, task.entry, task.parent_id)
@@ -248,39 +252,22 @@ def _analyze_task(
         len(task.class_ids),
     )
     layer_scores = compute_layer_attribution(model, inputs[:batch_size], labels[:batch_size])
-    tag = (
-        task.level_name
-        if task.parent_id is None
-        else f"{task.level_name}_parent_{task.parent_id}"
+    save_task_reports(
+        figure_dir,
+        task.class_names,
+        result.channel_importance,
+        result.band_importance,
+        result.mean_spectra,
+        layer_scores,
+        _resolve_channel_names(context.input_spec),
+        expected_wavenumbers(context.config.input),
+        context.config.input.bad_bands,
+        config.row_norm,
+        config.separate_class_plots_use,
     )
-    if write_reports_enable:
-        save_task_reports(
-            figure_dir,
-            task.class_names,
-            result.channel_importance,
-            result.band_importance,
-            result.mean_spectra,
-            layer_scores,
-            _resolve_channel_names(context.input_spec),
-            expected_wavenumbers(context.config.input),
-            context.config.input.bad_bands,
-            config.row_norm,
-            config.separate_class_plots_use,
-        )
     if collect_embedding:
         _save_task_umap(context, task, model, device, figure_dir / UMAP_FIGURE_NAME)
-    return {
-        "class_ids": task.class_ids,
-        "class_names": task.class_names,
-        "channel": result.channel_importance,
-        "band": result.band_importance,
-        "counts": result.sample_counts,
-        "mean": result.mean_spectra,
-        "mean_counts": result.mean_counts,
-        "weight": result.sample_count,
-        "layer": layer_scores,
-        "log": f"{tag}: samples={result.sample_count}, classes={len(task.class_ids)}",
-    }
+    return result.channel_importance, layer_scores
 
 
 def _save_task_umap(context, task, model, device, output_path: Path) -> None:
@@ -321,15 +308,11 @@ def _prepare_analysis_dirs(output_dir: Path) -> tuple[Path, Path]:
     return figure_dir, log_dir
 
 
-def _resolve_device(device_value: str | None) -> torch.device:
-    """解析分析使用的运行设备。"""
-    return torch.device(device_value or ("cuda" if torch.cuda.is_available() else "cpu"))
-
-
 def _write_analysis_log(
-    summaries,
+    channel: np.ndarray,
+    layer_scores: dict[str, float],
     output_path: Path,
-    tasks,
+    band_count: int,
     level_name: str,
     device: torch.device,
     execution_config,
@@ -339,9 +322,6 @@ def _write_analysis_log(
     separate_class_plots_enable: bool,
 ) -> None:
     """按稳定段落写入通道、层、SE 与波段归因摘要日志。"""
-    channel = _aggregate_summary_values(summaries, "channel")
-    layer_scores = _aggregate_layer_scores(summaries)
-    band_count = len({name for summary in summaries for name in summary["class_names"]})
     lines = [
         f"Analysis target: {level_name}",
         "Using device: "
@@ -372,49 +352,21 @@ def _write_analysis_log(
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _aggregate_summary_values(summaries, field_name: str) -> np.ndarray:
-    """按分析样本量加权聚合摘要数组，用于整体日志。"""
-    weights = np.asarray([summary["weight"] for summary in summaries], dtype=float)
-    values = sum(summary[field_name] * weight for summary, weight in zip(summaries, weights))
-    return values / max(float(weights.sum()), 1.0)
-
-
-def _aggregate_layer_scores(summaries) -> dict[str, float]:
-    """按分析样本量加权聚合各任务的层归因分数。"""
-    weights = np.asarray([summary["weight"] for summary in summaries], dtype=float)
-    scores: dict[str, float] = {}
-    for summary, weight in zip(summaries, weights):
-        for name, value in summary["layer"].items():
-            scores[name] = scores.get(name, 0.0) + value * weight
-    total = max(float(weights.sum()), 1.0)
-    normalized = {name: value / total for name, value in scores.items()}
-    return merge_layer_attribution_scores(normalized)
-
-
-def write_se_summary(tasks, output_path: Path) -> list[str]:
-    """汇总各分析模型槽位的 SE sidecar，并写入独立摘要文件。"""
-    lines = build_se_summary_lines(tasks)
-    if lines:
-        output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return lines
-
-
-def build_se_summary_lines(tasks) -> list[str]:
+def build_se_summary_lines(task) -> list[str]:
     """读取 SE 通道缩放统计并整理为分析日志行。"""
     lines: list[str] = []
-    for task in tasks:
-        stats_path = Path(task.slot_dir) / "se_stats.pt"
-        if not stats_path.is_file():
-            continue
-        stats = torch.load(stats_path, map_location="cpu")
-        for name, values in stats.items():
-            lines.append(
-                f"{name}: mean={float(values['channel_mean'].mean()):.4f}, "
-                f"std={float(values['channel_std'].mean()):.4f}, "
-                f"min={float(values['channel_min'].min()):.4f}, "
-                f"max={float(values['channel_max'].max()):.4f}, "
-                f"samples={int(values['sample_count'])}"
-            )
+    stats_path = Path(task.slot_dir) / "se_stats.pt"
+    if not stats_path.is_file():
+        return lines
+    stats = torch.load(stats_path, map_location="cpu")
+    for name, values in stats.items():
+        lines.append(
+            f"{name}: mean={float(values['channel_mean'].mean()):.4f}, "
+            f"std={float(values['channel_std'].mean()):.4f}, "
+            f"min={float(values['channel_min'].min()):.4f}, "
+            f"max={float(values['channel_max'].max()):.4f}, "
+            f"samples={int(values['sample_count'])}"
+        )
     return lines
 
 

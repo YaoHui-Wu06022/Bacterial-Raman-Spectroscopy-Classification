@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import torch
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from ramanv2.common.file_ops import append_json_line, write_json
+from ramanv2.common.file_ops import append_json_line, publish_files, write_json, write_text_atomic
+from ramanv2.data.labels import select_level_targets
 from ramanv2.training.train_spec import ExecutionSpec, MixupSpec, TrainingSpec
 from ramanv2.common.device import resolve_device
 from ramanv2.training.checkpoint import (
@@ -65,7 +68,6 @@ def run_train_loop(
     runtime_spec: ExecutionSpec,
     train_artifacts: TrainArtifacts,
     log_message: Callable[[str], None],
-    apply_training_mode: Callable[[torch.nn.Module], None] | None = None,
 ) -> TrainResult:
     """执行单个层级或父类子模型的完整 epoch 训练与验证。"""
     device = resolve_device(use_gpu_enable=runtime_spec.use_gpu_enable)
@@ -87,7 +89,10 @@ def run_train_loop(
         train_state,
         log_message,
     )
+    if runtime_spec.resume_enable and train_artifacts.metrics_path is not None:
+        _trim_training_metrics(train_artifacts.metrics_path, start_epoch)
     if start_epoch > train_spec.epochs:
+        remove_training_checkpoint(train_artifacts.checkpoint_path, log_message)
         return TrainResult(
             train_artifacts.model_path,
             train_artifacts.se_stats_path,
@@ -97,104 +102,93 @@ def run_train_loop(
         )
 
     diagnostic_written_enable = False
-    try:
-        for epoch in range(start_epoch, train_spec.epochs + 1):
-            if isinstance(train_loader.batch_sampler, SourceBalancedBatchSampler):
-                train_loader.batch_sampler.set_epoch(epoch)
-            _apply_training_mode(model, apply_training_mode)
-            _update_ema_class_weights(criterion, train_state, train_spec, epoch)
-            align_weight, supcon_weight = _compute_auxiliary_weights(train_spec, epoch)
-            epoch_result, diagnostic_written_enable = _run_train_epoch(
-                model,
-                train_loader,
-                optimizer,
-                scaler,
-                criterion,
-                train_state,
-                train_task,
-                train_spec,
-                runtime_spec,
-                device,
-                label_map_tensor,
-                epoch,
-                align_weight,
-                supcon_weight,
-                train_artifacts.diagnostic_path,
-                diagnostic_written_enable,
-            )
-            _raise_if_model_parameters_are_nonfinite(model, epoch)
-            val_loss, val_accuracy, val_metrics, se_stats = evaluate_validation_loader(
-                model,
-                val_loader,
-                device,
-                train_task.level_index,
-                label_map_tensor=label_map_tensor,
-                amp_enable=amp_enable,
-            )
-            scheduler.step()
-            score = (
-                train_spec.loss.early_stop_f1_weight
-                * val_metrics["macro_f1"]
-                + train_spec.loss.early_stop_accuracy_weight
-                * val_accuracy
-            )
-            _log_epoch_result(
-                log_message,
+    for epoch in range(start_epoch, train_spec.epochs + 1):
+        if isinstance(train_loader.batch_sampler, SourceBalancedBatchSampler):
+            train_loader.batch_sampler.set_epoch(epoch)
+        model.train()
+        _update_ema_class_weights(criterion, train_state, train_spec, epoch)
+        align_weight, supcon_weight = _compute_auxiliary_weights(train_spec, epoch)
+        epoch_result, diagnostic_written_enable = _run_train_epoch(
+            model,
+            train_loader,
+            optimizer,
+            scaler,
+            criterion,
+            train_state,
+            train_task,
+            train_spec,
+            runtime_spec,
+            device,
+            label_map_tensor,
+            epoch,
+            align_weight,
+            supcon_weight,
+            train_artifacts.diagnostic_path,
+            diagnostic_written_enable,
+        )
+        _raise_if_model_parameters_are_nonfinite(model, epoch)
+        val_loss, val_accuracy, val_metrics, se_stats = evaluate_validation_loader(
+            model,
+            val_loader,
+            device,
+            train_task.level_index,
+            label_map_tensor=label_map_tensor,
+            amp_enable=amp_enable,
+        )
+        learning_rate = max(group["lr"] for group in optimizer.param_groups)
+        scheduler.step()
+        score = (
+            train_spec.loss.early_stop_f1_weight
+            * val_metrics["macro_f1"]
+            + train_spec.loss.early_stop_accuracy_weight
+            * val_accuracy
+        )
+        _log_epoch_result(
+            log_message,
+            epoch,
+            epoch_result,
+            val_loss,
+            val_accuracy,
+            val_metrics,
+            learning_rate,
+            train_spec,
+            score,
+        )
+        if train_artifacts.metrics_path is not None:
+            write_training_metrics(
+                train_artifacts.metrics_path,
                 epoch,
                 epoch_result,
                 val_loss,
                 val_accuracy,
                 val_metrics,
-                optimizer,
-                train_spec,
+                learning_rate,
                 score,
             )
-            if train_artifacts.metrics_path is not None:
-                write_training_metrics(
-                    train_artifacts.metrics_path,
-                    epoch,
-                    epoch_result,
-                    val_loss,
-                    val_accuracy,
-                    val_metrics,
-                    optimizer.param_groups[0]["lr"],
-                    score,
-                )
-            _update_best_model(
-                model,
-                se_stats,
-                train_state,
-                train_artifacts,
-                epoch,
-                score,
-                log_message,
+        improved_enable = score > train_state.best_score
+        if improved_enable:
+            train_state.best_score = score
+            train_state.best_epoch = epoch
+            train_state.patience_counter = 0
+        else:
+            train_state.patience_counter += 1
+        if improved_enable or epoch % runtime_spec.checkpoint_interval == 0:
+            _save_epoch_artifacts(
+                train_artifacts, train_state, epoch, model, optimizer, scheduler, scaler,
+                se_stats, improved_enable,
             )
-            # 验证集已全部预测正确，无需继续消耗后续训练轮次。
-            if val_accuracy >= 1.0:
-                log_message("EarlyStopping Triggered by 100% validation accuracy!")
-                break
-            if epoch % runtime_spec.checkpoint_interval == 0:
-                write_training_checkpoint(
-                    train_artifacts.checkpoint_path,
-                    epoch,
-                    model,
-                    optimizer,
-                    scheduler,
-                    train_state.best_score,
-                    train_state.best_epoch,
-                    train_state.patience_counter,
-                    train_state.ema_class_ce,
-                    scaler,
-                )
-            log_message(f"[{train_task.model_tag}] ------------------------------------------------")
-            if train_state.patience_counter >= train_spec.patience:
-                log_message("EarlyStopping Triggered by weighted score!")
-                break
-    except Exception:
-        raise
-    else:
-        remove_training_checkpoint(train_artifacts.checkpoint_path, log_message)
-        log_message(f"=== Best model epoch: {train_state.best_epoch} ===")
+        if improved_enable:
+            log_message("  --> Best model updated! (EarlyStop score improved)")
+        # 验证集已全部预测正确，无需继续消耗后续训练轮次。
+        if val_accuracy >= 1.0:
+            log_message("EarlyStopping Triggered by 100% validation accuracy!")
+            break
+        log_message(f"[{train_task.model_tag}] ------------------------------------------------")
+        if train_state.patience_counter >= train_spec.patience:
+            log_message("EarlyStopping Triggered by weighted score!")
+            break
+    remove_training_checkpoint(train_artifacts.checkpoint_path, log_message)
+    log_message(f"=== Best model epoch: {train_state.best_epoch} ===")
     return TrainResult(
         train_artifacts.model_path,
         train_artifacts.se_stats_path,
@@ -235,8 +229,10 @@ def _restore_train_state(
     log_message: Callable[[str], None],
 ) -> int:
     """根据 checkpoint 恢复训练状态，并返回下一轮 epoch。"""
-    if not runtime_spec.resume_enable or not train_artifacts.checkpoint_path.exists():
+    if not runtime_spec.resume_enable:
         return 1
+    if not train_artifacts.checkpoint_path.is_file():
+        raise FileNotFoundError(f"恢复训练缺少 checkpoint：{train_artifacts.checkpoint_path}")
     (
         start_epoch,
         train_state.best_score,
@@ -256,16 +252,6 @@ def _restore_train_state(
         train_state.ema_class_ce = ema_class_ce
     _raise_if_model_parameters_are_nonfinite(model, start_epoch - 1)
     return start_epoch
-
-
-def _apply_training_mode(
-    model: torch.nn.Module,
-    apply_training_mode: Callable[[torch.nn.Module], None] | None,
-) -> None:
-    """切换模型训练态，并应用可选的冻结模块策略。"""
-    model.train()
-    if apply_training_mode is not None:
-        apply_training_mode(model)
 
 
 def _update_ema_class_weights(
@@ -334,35 +320,31 @@ def _apply_same_class_mixup(
         or inputs.size(0) < 2
     ):
         return inputs
-    level_labels = _select_training_labels(labels, train_task)
+    level_labels = select_level_targets(labels, train_task.level_index)
     if level_labels.ndim != 1:
         return inputs
 
-    mixed = inputs.clone()
-    any_mixed = False
-    for class_id in torch.unique(level_labels):
-        if int(class_id) < 0:
-            continue
+    mixed = None
+    for class_id in level_labels[level_labels >= 0].unique():
         group = torch.nonzero(level_labels == class_id, as_tuple=False).flatten()
         if group.numel() < 2:
             continue
-        selected = group[torch.rand(group.numel(), device=inputs.device) < mixup.probability]
-        if selected.numel() == 0:
+        positions = torch.nonzero(
+            torch.rand(group.numel(), device=inputs.device) < mixup.probability, as_tuple=True,
+        )[0]
+        if positions.numel() == 0:
             continue
-        group_list = group.tolist()
-        group_positions = {index: position for position, index in enumerate(group_list)}
-        partner_indices = []
-        for index in selected.tolist():
-            offset = int(torch.randint(1, len(group_list), (1,)).item())
-            partner_indices.append(group_list[(group_positions[index] + offset) % len(group_list)])
-        partners = torch.tensor(partner_indices, dtype=torch.long, device=inputs.device)
+        selected = group[positions]
+        offsets = torch.randint(1, group.numel(), positions.shape, device=inputs.device)
+        partners = group[(positions + offsets) % group.numel()]
         lam = torch.distributions.Beta(mixup.alpha, mixup.alpha).sample(
             (selected.numel(),)
         ).to(inputs.device)
         lam = lam.view((selected.numel(),) + (1,) * (inputs.dim() - 1))
+        if mixed is None:
+            mixed = inputs.clone()
         mixed[selected] = lam * inputs[selected] + (1.0 - lam) * inputs[partners]
-        any_mixed = True
-    return mixed if any_mixed else inputs
+    return inputs if mixed is None else mixed
 
 
 def _run_train_epoch(
@@ -471,7 +453,7 @@ def _compute_batch_losses(
     supcon_weight: float,
 ) -> dict[str, torch.Tensor]:
     """计算主分类损失及启用时参与的 Align、SupCon 损失。"""
-    level_targets = _select_training_labels(labels, train_task)
+    level_targets = select_level_targets(labels, train_task.level_index)
     local_targets = map_local_targets(level_targets, label_map_tensor)
     valid_mask = local_targets >= 0
     if valid_mask.any():
@@ -504,16 +486,6 @@ def _compute_batch_losses(
         "logits": valid_logits,
         "targets": valid_targets,
     }
-
-
-def _select_training_labels(
-    labels: torch.Tensor,
-    train_task: TrainTask,
-) -> torch.Tensor:
-    """从单层或多层标签中建立当前 batch 的层级标签视图。"""
-    if labels.ndim != 2:
-        return labels
-    return labels[:, train_task.level_index]
 
 
 def _apply_gradient_step(
@@ -582,26 +554,60 @@ def _update_ema_class_loss(
         )
 
 
-def _update_best_model(
-    model: torch.nn.Module,
-    se_stats: dict[str, dict[str, int | torch.Tensor]],
-    train_state: TrainingState,
+def _save_epoch_artifacts(
     train_artifacts: TrainArtifacts,
+    train_state: TrainingState,
     epoch: int,
-    score: float,
-    log_message: Callable[[str], None],
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler | None,
+    se_stats: dict[str, dict[str, int | torch.Tensor]],
+    improved_enable: bool,
 ) -> None:
-    """仅在验证评分改善时更新模型权重和对应的 SE 统计。"""
-    if score > train_state.best_score:
-        train_state.best_score = score
-        train_state.best_epoch = epoch
-        train_state.patience_counter = 0
-        torch.save(model.state_dict(), train_artifacts.model_path)
+    """最佳模型、SE 统计和同轮恢复状态先写齐，再一并发布。"""
+    with TemporaryDirectory(dir=train_artifacts.checkpoint_path.parent) as temporary:
+        staged = Path(temporary)
+        checkpoint = staged / train_artifacts.checkpoint_path.name
+        write_training_checkpoint(
+            checkpoint, epoch, model, optimizer, scheduler, train_state.best_score,
+            train_state.best_epoch, train_state.patience_counter, train_state.ema_class_ce, scaler,
+        )
+        files = {train_artifacts.checkpoint_path: checkpoint}
+        if not improved_enable:
+            publish_files(files)
+            return
+        weights = staged / train_artifacts.model_path.name
+        torch.save(model.state_dict(), weights)
+        files[train_artifacts.model_path] = weights
         if se_stats:
-            torch.save(se_stats, train_artifacts.se_stats_path)
-        log_message("  --> Best model updated! (EarlyStop score improved)")
-    else:
-        train_state.patience_counter += 1
+            stats = staged / train_artifacts.se_stats_path.name
+            torch.save(se_stats, stats)
+            files[train_artifacts.se_stats_path] = stats
+        publish_files(files)
+
+
+def _trim_training_metrics(path: Path, start_epoch: int) -> None:
+    """恢复周期 checkpoint 时，移除比它更新的旧指标行。"""
+    if not path.is_file():
+        return
+    contents = path.read_text(encoding="utf-8")
+    lines = contents.splitlines()
+    kept = []
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            epoch = json.loads(line)["epoch"]
+        except json.JSONDecodeError:
+            # 进程中断可能只写出最后一行的一部分。
+            if index == len(lines) - 1 and not contents.endswith("\n"):
+                break
+            raise
+        if epoch < start_epoch:
+            kept.append(line)
+    if len(kept) != len(lines):
+        write_text_atomic(path, "".join(line + "\n" for line in kept))
 
 
 def _log_epoch_result(
@@ -611,7 +617,7 @@ def _log_epoch_result(
     val_loss: float,
     val_accuracy: float,
     val_metrics: dict[str, float],
-    optimizer: torch.optim.Optimizer,
+    learning_rate: float,
     train_spec: TrainingSpec,
     score: float,
 ) -> None:
@@ -626,7 +632,7 @@ def _log_epoch_result(
         f"ValAcc={val_accuracy * 100:.2f}%, "
         f"ValMacroF1={val_metrics['macro_f1'] * 100:.2f}%, "
         f"ValMacroRecall={val_metrics['macro_recall'] * 100:.2f}%, "
-        f"LR={optimizer.param_groups[0]['lr']:.2e}, "
+        f"LR={learning_rate:.2e}, "
     )
     log_message(
         f"EarlyStop score = {score:.4f} "

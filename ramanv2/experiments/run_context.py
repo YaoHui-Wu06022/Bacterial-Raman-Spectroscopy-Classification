@@ -72,13 +72,13 @@ def open_experiment_context(
 
 
 def resolve_run_dir(
-    experiment_context: ExperimentContext,
+    experiment_dir: Path,
     level_name: str,
     parent_id: int | None,
     resume_run_dir: Path | str | None = None,
 ) -> Path:
     """计算模型槽位目录，或校验恢复训练指向的目标槽位。"""
-    slot_dir = experiment_context.experiment_dir / level_name
+    slot_dir = experiment_dir / level_name
     if parent_id is not None:
         slot_dir = slot_dir / f"{level_name}_{int(parent_id)}"
     if resume_run_dir is None:

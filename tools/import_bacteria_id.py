@@ -14,7 +14,6 @@ import argparse
 import os
 import shutil
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +21,11 @@ import numpy as np
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from ramanv2.common.file_ops import publish_directory, rename_directory
+
+
 DATASET_DIR = PROJECT_ROOT / "dataset" / "bacteriaID"
 SOURCE_DIR = DATASET_DIR / "_sources"
 
@@ -110,26 +114,26 @@ def write_stage(npy_name: str, stage_root: Path, axis_col: np.ndarray) -> dict[s
     return counts
 
 
-def publish_directory(temp_dir: Path, target_dir: Path, overwrite_enable: bool) -> None:
+def publish_stage_directory(temp_dir: Path, target_dir: Path, overwrite_enable: bool) -> None:
     """发布阶段目录；已存在时默认拒绝，显式覆盖则先备份再替换。"""
+    backup = None
     if target_dir.exists():
         if not overwrite_enable:
             raise FileExistsError(
                 f"目标已存在：{target_dir}；确认重建请加 --overwrite"
             )
         backup = target_dir.with_name(
-            target_dir.name + ".bak-" + datetime.now().strftime("%Y%m%d_%H%M%S")
+            target_dir.name + ".bak-" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         )
-        os.replace(target_dir, backup)
+        rename_directory(target_dir, backup)
+    try:
+        publish_directory(temp_dir, target_dir)
+    except Exception:
+        if backup is not None:
+            rename_directory(backup, target_dir)
+        raise
+    if backup is not None:
         print(f"已备份旧目录：{backup}")
-    for attempt in range(20):
-        try:
-            os.replace(temp_dir, target_dir)
-            return
-        except PermissionError:
-            if attempt == 19:
-                raise
-            time.sleep(0.5)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         temp_dir.mkdir(parents=True)
         try:
             counts = write_stage(npy_name, temp_dir, axis_col)
-            publish_directory(temp_dir, target_dir, args.overwrite)
+            publish_stage_directory(temp_dir, target_dir, args.overwrite)
         except Exception:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise

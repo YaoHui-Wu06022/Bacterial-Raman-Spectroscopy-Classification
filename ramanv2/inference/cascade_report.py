@@ -11,6 +11,30 @@ from ramanv2.common.file_ops import write_json
 
 
 
+FOLDER_TABLE_FIELDS = (
+    "folder",
+    "expected_label",
+    "expected_in_model",
+    "predicted_label",
+    "majority_count",
+    "total_count",
+    "correct_count",
+    "correct_ratio",
+    "folder_correct",
+)
+
+
+def format_folder_table(rows: list[Mapping[str, Any]], evaluate_enable: bool) -> str:
+    columns = FOLDER_TABLE_FIELDS if evaluate_enable else ("folder", "predicted_label", "majority_count", "total_count")
+    lines = ["\t".join(columns)]
+    for row in rows:
+        lines.append("\t".join(
+            f"{float(row[column]):.6f}" if column == "correct_ratio" else str(row[column])
+            for column in columns
+        ))
+    return "\n".join(lines)
+
+
 def write_file_report(
     output_path: Path | str,
     folder_name: str,
@@ -89,28 +113,7 @@ def write_summary_report(
         f"Unevaluated folders: {len(rows) - len(evaluated_rows)}",
         "",
     ]
-    columns = (
-        [
-            "folder",
-            "expected_label",
-            "expected_in_model",
-            "predicted_label",
-            "majority_count",
-            "total_count",
-            "correct_count",
-            "correct_ratio",
-            "folder_correct",
-        ]
-        if evaluate_enable
-        else ["folder", "predicted_label", "majority_count", "total_count"]
-    )
-    lines.append("\t".join(columns))
-    for row in rows:
-        values = [
-            f"{float(row[column]):.6f}" if column == "correct_ratio" else str(row[column])
-            for column in columns
-        ]
-        lines.append("\t".join(values))
+    lines.append(format_folder_table(rows, evaluate_enable))
     Path(output_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {
         "folder_count": len(rows),

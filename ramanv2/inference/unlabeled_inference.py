@@ -13,6 +13,7 @@ from uuid import uuid4
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.data.arc_data import read_arc_data
 from ramanv2.common.device import resolve_device
+from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.common.file_ops import create_temporary_path, publish_directory, write_json
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
@@ -140,6 +141,7 @@ def run_unlabeled_inference(
                 cosmic_options,
                 float(scale),
                 float(offset),
+                dataset_spec.bad_bands if dataset_spec is not None else input_config.bad_bands,
             )
             report = _predict_folder(
                 folder,
@@ -215,13 +217,15 @@ def _build_folder_derived(
     cosmic_options: FolderCosmicOptions,
     scale: float,
     offset: float,
+    bad_bands: tuple[tuple[float, float], ...],
 ) -> Path:
     """生成样本文件夹的 cosmic_data 与 shift_data，返回 shift_data 路径。"""
     raw_dir = folder / RAW_DATA_DIR_NAME
     cosmic_dir = folder / COSMIC_DATA_DIR_NAME
     shift_dir = folder / SHIFT_DATA_DIR_NAME
     spectrum_folder = read_spectrum_folder(raw_dir, folder_key=folder.name)
-    cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options)
+    valid_mask = build_valid_mask(spectrum_folder.wavenumbers[0], bad_bands)
+    cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options, valid_mask)
     if report["status"] != "applied":
         raise RuntimeError(f"{folder.name} 去宇宙射线未完成：{report['status']}")
 

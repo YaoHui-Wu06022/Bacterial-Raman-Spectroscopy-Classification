@@ -22,6 +22,7 @@ from ramanv2.data.arc_data import read_arc_data
 from ramanv2.data.naming import BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.plotting import configure_matplotlib_fonts
+from ramanv2.core.config import InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.pipeline.anomaly_removal import (
@@ -443,7 +444,6 @@ def _render_restore_section(context: PageContext) -> None:
         render_spectrum_grid(
             [_restore_card_data(context.data_root, item) for item in items],
             selected_paths=selected_paths.intersection(page_paths),
-            marked_paths=selected_paths.intersection(page_paths),
             key=grid_key,
             on_change=lambda: _save_restore_selection(grid_key, page_paths),
         )
@@ -676,6 +676,7 @@ def _run_analysis_removal_analysis(context: PageContext, mapping, gate) -> None:
                 mapping,
                 cosmic_folder_keys=set(gate.cosmic_folder_keys),
                 progress_callback=update,
+                input_config=InputConfig(bad_bands=context.bad_bands),
             )
             status.update(
                 label=(
@@ -1077,7 +1078,6 @@ def _render_current_folder(
     render_spectrum_grid(
         _build_cards(context.data_root, items),
         selected_paths=page_marked,
-        marked_paths=page_marked,
         key=grid_key,
         on_change=lambda: _save_grid_selection(context, grid_key, current_folder.key, page_paths),
     )

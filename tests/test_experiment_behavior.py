@@ -191,11 +191,6 @@ def test_level_summary_writes_parent_known_and_cascade_reports(tmp_path, monkeyp
             spec.dataset_dir / "test" / name / f"{name}_cell1.arc_data", np.linspace(400, 1800, 32), intensity
         )
 
-    from ramanv2.evaluation.independent_test import evaluate_test_set
-    from ramanv2.evaluation.model_eval import evaluate_model_run
-
-    evaluate_model_run(experiment / "level_1", "level_1", "cpu")
-    evaluate_test_set(experiment / "level_1", "cpu")
     report = summarize_level_results(experiment, "level_2", "cpu")
     summary_path = experiment / "level_2" / "level_summary"
     assert Path(report["level_summary_dir"]) == summary_path
@@ -209,6 +204,56 @@ def test_level_summary_writes_parent_known_and_cascade_reports(tmp_path, monkeyp
     inference_dir = summary_path / "cascade" / "test_result" / "inference_result"
     assert (inference_dir / "summary.json").is_file()
     assert not (inference_dir / "summary.txt").exists()
+
+    from ramanv2.inference import cascade
+
+    previous = {path.relative_to(summary_path): path.read_bytes() for path in summary_path.rglob("*") if path.is_file()}
+
+    def fail_cascade(*args, **kwargs):
+        raise RuntimeError("simulated inference failure")
+
+    monkeypatch.setattr(cascade, "run_experiment_inference", fail_cascade)
+    with pytest.raises(RuntimeError, match="simulated inference failure"):
+        summarize_level_results(experiment, "level_2", "cpu")
+    assert previous == {path.relative_to(summary_path): path.read_bytes() for path in summary_path.rglob("*") if path.is_file()}
+
+
+def test_experiment_group_snapshot_matches_requested_split(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ramanv2.experiments.snapshot import load_run_snapshot
+    from ramanv2.training import experiment_group
+
+    _, train_dir, _, _, _ = build_experiment_fixture(tmp_path, False)
+    selection = SimpleNamespace(
+        dataset_dir=train_dir.parent, hierarchy=HierarchySpec.flat(),
+        profile=SimpleNamespace(root_train_clean=train_dir.name, profile_id="SAMPLE"),
+        spec=SimpleNamespace(dataset_id="SAMPLE", bad_bands=(), directory=train_dir.parent),
+    )
+    monkeypatch.setattr(experiment_group, "resolve_selection", lambda **kwargs: selection)
+    report = experiment_group.build_experiment_group("SAMPLE", "review", seed=123, train_ratio=0.75,
+                                                     project_root=tmp_path)
+    config = load_run_snapshot(report["experiments"]["main"]["experiment_dir"]).config
+    assert config.execution.seed == 123
+    assert config.training.train_split == 0.75
+    assert report["train_count"] == 9
+
+
+def test_resume_without_checkpoint_preserves_existing_experiment(tmp_path):
+    from types import SimpleNamespace
+
+    from ramanv2.experiments.snapshot import load_run_snapshot
+    from ramanv2.training.workflow import TrainRequest, run_training
+
+    experiment, train_dir, _, _, _ = build_experiment_fixture(tmp_path, False)
+    slot = experiment / "level_1"
+    config = load_run_snapshot(slot).config
+    selection = SimpleNamespace(hierarchy=HierarchySpec.flat())
+    previous = (slot / "model.pt").read_bytes()
+    with pytest.raises(FileNotFoundError, match="checkpoint.pt"):
+        run_training(TrainRequest(config, "level_1", train_dir=train_dir, resume_run_dir=slot, selection=selection))
+    assert (slot / "model.pt").read_bytes() == previous
+    assert not (slot / "logs").exists()
 
 
 def test_training_checkpoint_round_trip(tmp_path):

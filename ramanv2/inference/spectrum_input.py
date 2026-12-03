@@ -13,6 +13,7 @@ from ramanv2.data.arc_data import list_arc_data_paths, read_arc_data
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.spectra.bad_bands import build_valid_mask
+from ramanv2.spectra.preprocess import preprocess_single_spectrum
 
 
 INFERENCE_SAMPLES_PER_FOLDER = 10
@@ -32,18 +33,23 @@ def _cell_key(file_name: str) -> str:
 def sample_folder_spectra(
     spectrum_items: list[tuple[str, Path]],
     limit: int | None = INFERENCE_SAMPLES_PER_FOLDER,
+    *,
+    seed: int | None = None,
+    folder_name: str = "",
 ) -> list[tuple[str, Path]]:
     """每个 cell 至多一条、随机抽取不超过 limit 条；limit 为 None 时返回全部光谱。"""
+    ordered = sorted(spectrum_items, key=lambda item: build_natural_key(item[0]))
     if limit is None:
-        return sorted(spectrum_items, key=lambda item: build_natural_key(item[0]))
+        return ordered
+    rng = random if seed is None else random.Random(f"{seed}:{folder_name}")
     groups: dict[str, list[tuple[str, Path]]] = {}
-    for item in spectrum_items:
+    for item in ordered:
         groups.setdefault(_cell_key(item[0]), []).append(item)
     if not groups:
         return []
-    keys = list(groups) if len(groups) <= limit else random.sample(list(groups), limit)
+    keys = list(groups) if len(groups) <= limit else rng.sample(list(groups), limit)
     keys.sort(key=build_natural_key)
-    return [random.choice(groups[key]) for key in keys]
+    return [rng.choice(groups[key]) for key in keys]
 
 
 def resolve_input_dirs(
@@ -69,14 +75,11 @@ def list_spectrum_paths(input_dir: Path | str) -> list[Path]:
     return list_arc_data_paths(input_dir, key=lambda path: build_natural_key(path.name))
 
 
-# 旧入口保留为同一个预处理器，内部调用直接使用 InputPreprocessor。
-build_inference_preprocessor = InputPreprocessor
-
-
 def preprocess_spectrum_path(
     spectrum_path: Path | str,
     preprocessor: InputPreprocessor,
     bad_bands: tuple[tuple[float, float], ...],
+    preprocess_options: dict[str, object] | None = None,
 ) -> torch.Tensor:
     """读取单条光谱并转换为 `[1, C, L]` 模型输入。"""
     wavenumbers, intensities = read_arc_data(spectrum_path)
@@ -88,6 +91,7 @@ def preprocess_spectrum_path(
         preprocessor.input_spec.point_count,
         bad_bands,
         spectrum_path,
+        preprocess_options=preprocess_options,
     )
     return preprocessor.preprocess_intensity(values)
 
@@ -98,13 +102,29 @@ def _resolve_input_intensity(
     point_count: int,
     bad_bands: tuple[tuple[float, float], ...],
     source_path: Path | str,
+    *,
+    preprocess_options: dict[str, object] | None = None,
 ) -> np.ndarray:
-    """优先使用完整输入；必要时按坏段筛选到模型点数。"""
-    if int(intensities.size) == int(point_count):
-        return np.asarray(intensities, dtype=np.float32)
-    valid_mask = build_valid_mask(wavenumbers, bad_bands)
-    if valid_mask is not None and int(valid_mask.sum()) == int(point_count):
-        return np.asarray(intensities[valid_mask], dtype=np.float32)
+    """优先使用已预处理的等长输入；对 init_test 等原始谱执行离线预处理。"""
+    axis, values = wavenumbers, intensities
+    if values.size != point_count and bad_bands:
+        valid_mask = build_valid_mask(wavenumbers, bad_bands)
+        axis, values = wavenumbers[valid_mask], intensities[valid_mask]
+    if values.size == point_count:
+        if preprocess_options is None:
+            return np.asarray(values, dtype=np.float32)
+        reference = preprocess_options["reference_wavenumbers"]
+        reference = reference[build_valid_mask(reference, bad_bands)] if bad_bands else reference
+        if axis.shape == reference.shape and np.allclose(axis, reference, rtol=0, atol=1e-3):
+            return np.asarray(values, dtype=np.float32)
+    if preprocess_options is not None:
+        output_axis, spectrum = preprocess_single_spectrum(
+            wavenumbers,
+            intensities,
+            **preprocess_options,
+        )
+        if output_axis is not None and spectrum is not None and int(spectrum.size) == int(point_count):
+            return np.asarray(spectrum, dtype=np.float32)
     raise ValueError(
         f"输入长度不匹配：{source_path}，实际={intensities.size}，期望={point_count}"
     )

@@ -10,6 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.ndimage import grey_dilation, grey_erosion
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -76,30 +77,12 @@ def snip_baseline(spectrum, half_width):
 def rolling_ball_baseline(spectrum, radius, vertical_fraction):
     """滚动球：椭圆结构元灰度开运算（先腐蚀后膨胀），横向半径按点数、纵向按强度跨度比例。"""
     values = np.asarray(spectrum, dtype=np.float64)
-    length = values.size
     span = max(float(values.max()) - values.min(), 1e-12)
     vertical = float(vertical_fraction) * span
-    offsets = range(-int(radius), int(radius) + 1)
-    heights = [
-        vertical * np.sqrt(max(1.0 - (offset / float(radius)) ** 2, 0.0)) for offset in offsets
-    ]
-    eroded = np.full(length, np.inf)
-    for offset, height in zip(offsets, heights):
-        shifted = np.full(length, np.inf)
-        if offset >= 0:
-            shifted[: length - offset] = values[offset:] - height
-        else:
-            shifted[-offset:] = values[: length + offset] - height
-        eroded = np.minimum(eroded, shifted)
-    opened = np.full(length, -np.inf)
-    for offset, height in zip(offsets, heights):
-        shifted = np.full(length, -np.inf)
-        if offset >= 0:
-            shifted[: length - offset] = eroded[offset:] + height
-        else:
-            shifted[-offset:] = eroded[: length + offset] + height
-        opened = np.maximum(opened, shifted)
-    return opened
+    offsets = np.arange(-int(radius), int(radius) + 1, dtype=np.float64)
+    heights = vertical * np.sqrt(np.maximum(1.0 - (offsets / radius) ** 2, 0.0))
+    eroded = grey_erosion(values, structure=heights, mode="constant", cval=np.inf)
+    return grey_dilation(eroded, structure=heights, mode="constant", cval=-np.inf)
 
 
 def bridge_bad_bands(values, valid_mask):

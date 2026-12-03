@@ -184,7 +184,6 @@ def build_train(
         raise FileExistsError("随机生成的临时构建路径已存在，请重试")
     temp_output.mkdir(parents=True)
     merged = {}
-    skipped_sources = 0
     try:
         worker_count = _resolve_build_worker_count()
         print(f"- Preprocess workers: {worker_count}")
@@ -195,9 +194,6 @@ def build_train(
             _iter_init_groups(input_path),
             reference_wavenumbers,
         ):
-            if len(physical_samples) < config.min_samples_per_class:
-                skipped_sources += 1
-                continue
             target_relative = hierarchy.init_class_relative(relative_dir, leaf_name)
             renamed_samples = _prefix_spectra(leaf_name, physical_samples)
             merged.setdefault(target_relative.as_posix(), []).extend(renamed_samples)
@@ -219,7 +215,6 @@ def build_train(
     print("\nTraining dataset preprocessing finished:")
     print(f"- Final train spectra: {output_path}")
     print(f"- Groups built: {built_groups}")
-    print(f"- Skipped source groups: {skipped_sources}")
 
 
 def build_test(

@@ -143,9 +143,12 @@ def build_training_spec(
 
 def build_execution_spec(execution_config: ExecutionConfig) -> ExecutionSpec:
     """从用户配置构建设备与恢复相关的执行规格。"""
+    checkpoint_interval = int(execution_config.checkpoint_interval)
+    if checkpoint_interval < 1:
+        raise ValueError("checkpoint_interval 必须至少为 1")
     return ExecutionSpec(
         resume_enable=bool(execution_config.resume_training),
-        checkpoint_interval=int(execution_config.checkpoint_interval),
+        checkpoint_interval=checkpoint_interval,
         use_gpu_enable=bool(execution_config.use_gpu),
         amp_enable=bool(execution_config.use_amp),
         deterministic_enable=bool(execution_config.deterministic),

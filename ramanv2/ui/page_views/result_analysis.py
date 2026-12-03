@@ -59,7 +59,7 @@ class ResultSection:
     pending_message: str
     error_label: str
     success_message: str
-    render: Callable[[Path, Path], None]
+    render: Callable[[Path], None]
 
     @property
     def read_key(self) -> str:
@@ -115,15 +115,8 @@ def render_result_analysis_page(context) -> None:
 
 def _list_experiment_dirs(context) -> list[Path]:
     """汇总当前数据集所有命名空间的完整实验目录。"""
-    paths: list[str] = []
-    for root in context.experiment_roots():
-        paths.extend(
-            cached_experiment_dirs(
-                str(root.resolve()),
-                True,
-                ui_cache_version("analysis"),
-            )
-        )
+    root = context.experiment_root(context.profile())
+    paths = cached_experiment_dirs(str(root.resolve()), True, ui_cache_version("analysis"))
     return [Path(path) for path in sorted(set(paths), key=build_natural_key, reverse=True)]
 
 
@@ -174,7 +167,7 @@ def _render_level_summary(experiment_dir: Path, level_name: str) -> None:
     if not (result_dir / METRICS_FILE_NAME).is_file():
         st.info("尚未生成层级汇总")
         return
-    _render_confusion(Path(experiment_dir) / level_name, result_dir)
+    _render_confusion(result_dir)
 
 
 def _render_result_section(run_dir: Path, level_name: str, section: ResultSection) -> None:
@@ -198,10 +191,10 @@ def _render_result_section(run_dir: Path, level_name: str, section: ResultSectio
     if st.session_state.get(section.read_key) != str(run_dir):
         st.caption(section.pending_message)
         return
-    section.render(run_dir, result_path)
+    section.render(result_path)
 
 
-def _render_confusion(run_dir: Path, result_dir: Path) -> None:
+def _render_confusion(result_dir: Path) -> None:
     image_path = result_dir / CONFUSION_MATRIX_FILE_NAME
     if image_path.is_file():
         st.image(str(image_path), caption="Confusion matrix", width="stretch")
@@ -221,9 +214,9 @@ def _render_confusion(run_dir: Path, result_dir: Path) -> None:
         st.dataframe(payload.get("classes", []), width="stretch")
 
 
-def _render_baseline(run_dir: Path, result_dir: Path) -> None:
+def _render_baseline(result_dir: Path) -> None:
     """展示 PCA-SVM 基线的混淆矩阵、指标与 PCA 信息。"""
-    _render_confusion(run_dir, result_dir)
+    _render_confusion(result_dir)
     report_path = result_dir / "metrics.txt"
     if report_path.is_file():
         stat = report_path.stat()
@@ -234,7 +227,7 @@ def _render_baseline(run_dir: Path, result_dir: Path) -> None:
         st.image(str(scatter_path), caption="PCA scatter (train)", width="stretch")
 
 
-def _render_analysis(run_dir: Path, analysis_dir: Path) -> None:
+def _render_analysis(analysis_dir: Path) -> None:
     _render_figures(analysis_dir / "figures", "Analysis 图表")
     log_path = analysis_dir / "logs" / ANALYSIS_LOG_FILE_NAME
     if not log_path.is_file():
@@ -244,7 +237,7 @@ def _render_analysis(run_dir: Path, analysis_dir: Path) -> None:
         st.code(cached_text_file(str(log_path.resolve()), stat.st_mtime_ns, stat.st_size), language="text")
 
 
-def _render_umap(run_dir: Path, image_path: Path) -> None:
+def _render_umap(image_path: Path) -> None:
     st.image(str(image_path), caption="Train / Val UMAP", width="stretch")
 
 

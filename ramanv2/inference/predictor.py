@@ -8,11 +8,11 @@ from typing import Any, Mapping
 
 import torch
 
-from ramanv2.experiments.snapshot import RunSnapshot, load_run_snapshot
+from ramanv2.experiments.snapshot import load_run_snapshot
 from ramanv2.core.config import InputConfig
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME, MODEL_FILE_NAME
 from ramanv2.experiments.run_manifest import load_hierarchy_meta
-from ramanv2.data.labels import normalize_level_name, resolve_allowed_indices
+from ramanv2.data.labels import normalize_level_name
 from ramanv2.core.input_spec import InputSpec, build_input_spec
 from ramanv2.common.paths import find_ancestor_dir
 from ramanv2.modeling.factory import build_model, validate_model_input
@@ -44,7 +44,6 @@ class Predictor:
     predict_level: str
     level_order: tuple[str, ...]
     _models: dict[Path, torch.nn.Module] = field(default_factory=dict)
-    _snapshots: dict[Path, RunSnapshot] = field(default_factory=dict)
 
     @property
     def class_names_by_level(self) -> dict[str, list[str]]:
@@ -72,7 +71,6 @@ class Predictor:
         self,
         values: torch.Tensor,
         top_k: int = 3,
-        allowed_values: Mapping[str, list[int | str]] | None = None,
     ) -> list[Prediction]:
         """对单条输入张量执行层级级联或指定 run 预测。"""
         if self.run_dir is not None:
@@ -84,7 +82,6 @@ class Predictor:
                 entry,
                 parent_id,
                 top_k,
-                (allowed_values or {}).get(self.predict_level),
             )
 
         parent_id = None
@@ -106,7 +103,6 @@ class Predictor:
                     entry,
                     model_parent_id,
                     top_k if level_name == self.predict_level else 1,
-                    (allowed_values or {}).get(level_name),
                 )
             else:
                 class_names = self.class_names_by_level[level_name]
@@ -128,10 +124,7 @@ class Predictor:
         if model_path in self._models:
             return self._models[model_path]
         run_path = resolve_entry_path(self.experiment_dir, entry, "run_dir")
-        snapshot = self._snapshots.get(run_path)
-        if snapshot is None:
-            snapshot = load_run_snapshot(run_path, self.experiment_dir)
-            self._snapshots[run_path] = snapshot
+        snapshot = load_run_snapshot(run_path, self.experiment_dir)
         model_spec = build_model_spec(snapshot.config.model, self.input_spec)
         validate_model_input(model_spec, self.input_spec)
         class_count = len(resolve_slot_class_ids(self.meta, level_name, parent_id, entry))
@@ -149,7 +142,6 @@ class Predictor:
         entry: Mapping[str, Any],
         parent_id: int | None,
         top_k: int,
-        allowed_values: list[int | str] | None,
     ) -> list[Prediction]:
         """执行一个全局层模型或父类子模型，并转换为全局类别标识。"""
         model = self.load_model(level_name, entry, parent_id)
@@ -161,11 +153,6 @@ class Predictor:
             parent_id,
             entry,
         )
-        selected = resolve_allowed_indices(class_names, allowed_values)
-        if selected:
-            mask = torch.full_like(probabilities, float("-inf"))
-            mask[selected] = probabilities[selected].log()
-            probabilities = torch.softmax(mask, dim=0)
         count = min(max(int(top_k), 1), len(class_names))
         indices = torch.argsort(probabilities, descending=True)[:count].tolist()
         return [

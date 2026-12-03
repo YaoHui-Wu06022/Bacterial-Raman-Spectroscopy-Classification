@@ -146,7 +146,7 @@ class HierarchySpec:
             if value is None:
                 if level.directory and self.mappings and strict_directory:
                     raise ValueError(f"层级 {level.name} 未映射来源前缀：{group_name} ({prefix})")
-                value = raw_prefix
+                value = raw_prefix if level.directory else prefix
             values[level.name] = value
         return values
 

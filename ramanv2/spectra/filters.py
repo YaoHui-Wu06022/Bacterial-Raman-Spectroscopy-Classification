@@ -53,7 +53,7 @@ def sg_coeff(window_length, polyorder, deriv):
         window_length, polyorder, deriv
     )
     half = (window_length - 1) // 2
-    positions = np.arange(-half, half + 1, dtype=np.float32)
+    positions = np.arange(-half, half + 1, dtype=np.float64)
     design = np.vander(positions, N=polyorder + 1, increasing=True)
     coefficients = np.linalg.pinv(design)[deriv] * math.factorial(deriv)
     coefficients = coefficients.astype(np.float32)

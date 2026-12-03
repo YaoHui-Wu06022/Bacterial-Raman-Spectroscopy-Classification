@@ -133,21 +133,24 @@ class DatasetIndex:
         }
         for level in spec.levels:
             learned_mappings.setdefault(level.name, {})
+        ambiguous_prefixes: set[tuple[str, str]] = set()
         level_maps = [dict() for _ in level_names]
         label_records: list[tuple[Path, tuple[str, ...]]] = []
         resolved_records: list[tuple[Path, tuple[str, ...], tuple[str, ...]]] = []
         for path, parts in records:
             group_name = parts[-1]
             raw_prefix = parse_folder_prefix(group_name).upper()
+            configured_values = spec.resolve_values(group_name, strict_directory=False)
             values_list: list[str] = []
             for level_index, level in enumerate(spec.levels):
                 if level.directory and level_index < len(parts):
                     value = parts[level_index]
-                    learned_mappings[level.name][raw_prefix] = value
+                    mapping = learned_mappings[level.name]
+                    previous = mapping.setdefault(raw_prefix, value)
+                    if previous != value:
+                        ambiguous_prefixes.add((level.name, raw_prefix))
                 else:
-                    value = learned_mappings[level.name].get(raw_prefix)
-                    if value is None:
-                        value = parse_folder_prefix(group_name)
+                    value = configured_values[level.name]
                 values_list.append(value)
             values = tuple(values_list)
             for level_index in range(len(values)):
@@ -155,6 +158,9 @@ class DatasetIndex:
                 level_maps[level_index].setdefault(level_key, len(level_maps[level_index]))
             resolved_records.append((path, parts, values))
             label_records.append((path, values))
+        # 目录中的完整类别键仍能区分同名前缀；仅移除不能唯一推断父类的映射。
+        for level_name, prefix in ambiguous_prefixes:
+            learned_mappings[level_name].pop(prefix, None)
 
         self.label_maps_by_level = level_maps
         self.parent_to_children = _build_parent_to_children(

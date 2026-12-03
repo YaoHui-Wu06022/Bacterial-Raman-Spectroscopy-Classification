@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import random
 import shutil
 from collections import defaultdict
 from pathlib import Path
@@ -13,6 +12,8 @@ from uuid import uuid4
 import numpy as np
 import torch
 
+from ramanv2.core.config import DEFAULT_BUILD_CONFIG
+from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_directory
@@ -25,7 +26,8 @@ from ramanv2.experiments.run_context import (
     LEVEL_SUMMARY_DIR_NAME,
     TEST_RESULT_DIR_NAME,
 )
-from ramanv2.data.hierarchy_spec import HierarchySpec, resolve_hierarchy_from_meta
+from ramanv2.data.hierarchy_spec import resolve_hierarchy_from_meta
+from ramanv2.experiments.snapshot import load_run_snapshot
 from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.data.profiles import resolve_selection
 from ramanv2.inference.cascade_report import (
@@ -36,13 +38,13 @@ from ramanv2.inference.cascade_report import (
 )
 from ramanv2.inference.predictor import Predictor, load_predictor, predict_spectrum
 from ramanv2.experiments.run_manifest import entry_model_exists, has_model_path
-from ramanv2.spectra.axis import build_wn_ref
-from ramanv2.spectra.bad_bands import build_valid_mask
+from ramanv2.spectra.axis import build_wn_ref, expected_wavenumbers
 from ramanv2.inference.spectrum_input import (
     list_spectrum_paths,
     preprocess_spectrum_path,
     resolve_input_dirs,
     sample_folder_spectra,
+    INFERENCE_SAMPLES_PER_FOLDER,
 )
 from ramanv2.inference.folder_labels import (
     build_folder_summary,
@@ -65,7 +67,9 @@ def run_independent_inference(
     device: torch.device | str | None = None,
     evaluate_enable: bool = True,
     plot_train_mean_enable: bool = False,
-    folder_names: list[str] | tuple[str, ...] | set[str] | None = None,
+    sample_limit: int | None = INFERENCE_SAMPLES_PER_FOLDER,
+    seed: int | None = None,
+    output_dir: Path | None = None,
 ) -> Path:
     """运行层级级联样本推理并发布 `inference_result/` 产物目录。
 
@@ -81,7 +85,6 @@ def run_independent_inference(
     preprocessor = InputPreprocessor(predictor.input_spec, target_device)
     test_dir = _resolve_test_dir(predictor, input_dir)
     input_dirs = resolve_input_dirs(test_dir, one_dir)
-    expected_hierarchy = resolve_hierarchy_from_meta(predictor.meta)
     available_names = [path.name for path in input_dirs]
     selected_names, selection_rows = build_test_input_selection(
         available_names,
@@ -89,16 +92,22 @@ def run_independent_inference(
         predictor.predict_level,
         predictor.resolve_target_class_names(),
     )
-    if folder_names is not None:
-        selected_names = {str(name) for name in folder_names}
+    if not evaluate_enable:
+        selected_names = set(available_names)
         for row in selection_rows:
-            row["selected"] = row["folder"] in selected_names
+            if not row["selected"]:
+                row["selected"] = True
+                row["reason"] = "evaluation_disabled"
     input_dirs = [path for path in input_dirs if path.name in selected_names]
     if not selected_names:
         raise FileNotFoundError(f"没有属于当前模型标签空间的推理文件夹：{test_dir}")
-    if folder_names is not None and not input_dirs:
-        raise FileNotFoundError(f"没有找到选定的推理文件夹：{sorted(selected_names)}")
-    target_dir = _resolve_result_dir(predictor)
+    if seed is None:
+        seed = load_run_snapshot(predictor.experiment_dir).config.execution.seed
+    expected_by_folder = {
+        str(row["folder"]): (str(row["expected_label"]) if row.get("expected_label") else None)
+        for row in selection_rows
+    }
+    target_dir = output_dir if output_dir is not None else _resolve_result_dir(predictor)
     temp_dir = target_dir.parent / f".{target_dir.name}_building_{uuid4().hex[:8]}"
     temp_dir.mkdir(parents=True)
     try:
@@ -111,7 +120,9 @@ def run_independent_inference(
             top_k,
             evaluate_enable,
             plot_train_mean_enable,
-            expected_hierarchy,
+            expected_by_folder,
+            sample_limit,
+            seed,
         )
         summary = write_summary_report(temp_dir / SUMMARY_TEXT_NAME, rows, evaluate_enable)
         write_summary_json(temp_dir / SUMMARY_JSON_NAME, summary)
@@ -130,6 +141,8 @@ def run_experiment_inference(
     *,
     device: torch.device | str | None = None,
     seed: int | None = 42,
+    sample_limit: int | None = INFERENCE_SAMPLES_PER_FOLDER,
+    result_dirs: dict[str, Path] | None = None,
 ) -> dict[str, Path]:
     """按层级生成级联 inference_result；跳过未训练完整的层级。"""
     experiment_dir = find_ancestor_dir(source_dir, HIERARCHY_META_FILE_NAME)
@@ -146,7 +159,8 @@ def run_experiment_inference(
             print(f"[Inference] 跳过 {level_name}：实验未训练该层级")
             continue
         level_index = head_names.index(level_name)
-        prerequisites = head_names[:level_index]
+        global_entry = (meta.get("level_models") or {}).get(level_name)
+        prerequisites = () if has_model_path(global_entry) else head_names[:level_index]
         if any(
             not _level_models_ready(meta, experiment_dir, prerequisite)
             for prerequisite in prerequisites
@@ -159,13 +173,14 @@ def run_experiment_inference(
         if _is_direct_pass_level(meta, level_name):
             print(f"[Inference] 跳过 {level_name}：单类层级直通，无模型产物")
             continue
-        if seed is not None:
-            random.seed(seed)
         results[level_name] = run_independent_inference(
             experiment_dir,
             level_name,
             input_dir=test_dir,
             device=device,
+            sample_limit=sample_limit,
+            seed=seed,
+            output_dir=(result_dirs or {}).get(level_name),
         )
     return results
 
@@ -214,7 +229,9 @@ def _run_folder_predictions(
     top_k: int,
     evaluate_enable: bool,
     plot_train_mean_enable: bool,
-    expected_hierarchy: HierarchySpec,
+    expected_by_folder: dict[str, str | None],
+    sample_limit: int | None,
+    seed: int,
 ) -> list[dict[str, Any]]:
     """遍历所有输入文件夹，写入逐谱结果并返回有效汇总行。"""
     train_mean_bank = (
@@ -224,22 +241,26 @@ def _run_folder_predictions(
     )
     class_names = predictor.resolve_target_class_names()
     rows: list[dict[str, Any]] = []
-    folder_inputs = [
-        (folder_dir.name, [(path.name, path) for path in list_spectrum_paths(folder_dir)])
-        for folder_dir in input_dirs
-    ]
-    for folder_name, spectrum_items in folder_inputs:
+    options = build_preprocess_kwargs(
+        predictor.input_config, DEFAULT_BUILD_CONFIG, build_wn_ref(
+            predictor.input_config.cut_min, predictor.input_config.cut_max, predictor.input_config.target_points,
+        ),
+    )
+    for folder in input_dirs:
+        folder_name = folder.name
+        spectrum_items = [(path.name, path) for path in list_spectrum_paths(folder)]
         row = _run_single_folder(
             folder_name,
-            sample_folder_spectra(spectrum_items),
+            sample_folder_spectra(spectrum_items, sample_limit, seed=seed, folder_name=folder_name),
             output_dir,
             predictor,
             preprocessor,
             class_names,
-            expected_hierarchy if evaluate_enable else None,
+            expected_by_folder.get(folder_name) if evaluate_enable else None,
             evaluate_enable,
             top_k,
             train_mean_bank,
+            options,
         )
         if row is not None:
             rows.append(row)
@@ -270,38 +291,26 @@ def _run_single_folder(
     predictor: Predictor,
     preprocessor,
     class_names: list[str],
-    expected_hierarchy: HierarchySpec | None,
+    expected_label: str | None,
     evaluate_enable: bool,
     top_k: int,
     train_mean_bank: dict[str, np.ndarray],
+    preprocess_options: dict[str, object],
 ) -> dict[str, Any] | None:
     """预测一个文件夹的全部光谱，并保存文本和对照图。"""
     predictions: list[dict[str, Any]] = []
     signals: list[np.ndarray] = []
     for file_name, spectrum_path in spectrum_items:
-        if spectrum_path.suffix.lower() == ".pt":
-            payload = torch.load(spectrum_path, map_location="cpu")
-            if not isinstance(payload, dict) or not isinstance(payload.get("input"), torch.Tensor):
-                raise ValueError(f"测试缓存内容无效：{spectrum_path}")
-            inputs = payload["input"]
-        else:
-            inputs = preprocess_spectrum_path(
-                spectrum_path,
-                preprocessor,
-                predictor.input_config.bad_bands,
-            )
+        inputs = preprocess_spectrum_path(
+            spectrum_path, preprocessor, predictor.input_config.bad_bands,
+            preprocess_options=preprocess_options,
+        )
         prediction = predict_spectrum(predictor, inputs, file_name, top_k)
         prediction["top1_label"] = prediction["predictions"][0]["label"]
         predictions.append(prediction)
         signals.append(inputs[0, 0].detach().cpu().numpy().astype(np.float32, copy=False))
     if not predictions:
         return None
-    expected_label = None
-    if evaluate_enable and expected_hierarchy is not None:
-        try:
-            expected_label = expected_hierarchy.expected_label(folder_name, predictor.predict_level)
-        except ValueError:
-            expected_label = None
     row = build_folder_summary(folder_name, expected_label, class_names, predictions)
     row["file_predictions"] = predictions
     folder_output_dir = output_dir / folder_name
@@ -314,14 +323,7 @@ def _run_single_folder(
         evaluation_row,
     )
     values = np.stack(signals, axis=0)
-    wavenumbers = build_wn_ref(
-        predictor.input_config.cut_min,
-        predictor.input_config.cut_max,
-        predictor.input_config.target_points,
-    ).astype(np.float32)
-    valid_mask = build_valid_mask(wavenumbers, predictor.input_config.bad_bands)
-    if valid_mask is not None:
-        wavenumbers = wavenumbers[valid_mask]
+    wavenumbers = expected_wavenumbers(predictor.input_config)
     if wavenumbers.size != values.shape[1]:
         raise ValueError("推理绘图轴长度与模型输入不一致")
     plot_folder_spectra(
@@ -338,10 +340,12 @@ def _run_single_folder(
 
 
 def _resolve_test_dir(predictor: Predictor, input_dir: Path | str | None) -> Path:
-    """解析显式输入目录；缺省时使用实验所属数据集的 init_test。"""
+    """缺省优先用已预处理测试集，只有原始测试目录时现场预处理。"""
     if input_dir is not None:
         return Path(input_dir).resolve()
-    return resolve_selection(predictor.dataset_id, predictor.profile_id).test_root
+    selection = resolve_selection(predictor.dataset_id, predictor.profile_id)
+    test_dir = selection.dataset_dir / selection.profile.root_test
+    return test_dir if test_dir.is_dir() else selection.test_root
 
 
 def resolve_cascade_test_result_dir(

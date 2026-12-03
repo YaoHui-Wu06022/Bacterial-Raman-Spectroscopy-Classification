@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from ramanv2.common.device import resolve_device
+from ramanv2.common.file_ops import publish_directory
 from ramanv2.experiments.run_context import VAL_RESULT_DIR_NAME
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.data_context import (
@@ -56,6 +58,11 @@ def evaluate_model_slot(
         paths.append(str(dataset_index.samples[sample_index]))
         labels.append(local_by_global[global_label])
         predictions.append(local_by_global[prediction.class_id])
-    return write_model_report(run_entry.run_dir / VAL_RESULT_DIR_NAME, class_names, paths, labels, predictions)
+    target = run_entry.run_dir / VAL_RESULT_DIR_NAME
+    with TemporaryDirectory(dir=target.parent) as directory:
+        staged = Path(directory) / target.name
+        write_model_report(staged, class_names, paths, labels, predictions)
+        publish_directory(staged, target)
+    return target
 
 

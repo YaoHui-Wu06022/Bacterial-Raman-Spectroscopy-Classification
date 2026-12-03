@@ -32,3 +32,9 @@ def build_valid_mask(wavenumbers, bad_bands):
     return mask
 
 
+def contiguous_valid_slices(mask) -> tuple[slice, ...]:
+    """返回掩码内连续有效的波段，保留原始采样索引。"""
+    edges = np.flatnonzero(np.diff(np.asarray(mask, dtype=bool), prepend=False, append=False))
+    return tuple(slice(int(start), int(stop)) for start, stop in zip(edges[::2], edges[1::2]))
+
+

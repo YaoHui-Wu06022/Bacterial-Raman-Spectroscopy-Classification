@@ -26,6 +26,7 @@ from ramanv2.data.dataset_mapping import DatasetMapping, build_prefix_to_genus
 from ramanv2.pipeline.cleaning import discard_removed_date
 from ramanv2.pipeline.lineage import (
     lineage_path,
+    mark_folders_reviewed,
     record_purge,
     record_restore,
 )
@@ -468,9 +469,10 @@ def restore_deleted_folder(
         shutil.move(str(archive), str(target))
         remove_empty_parent_directories(archive.parent, root)
         record_restore(root, relative_paths)
+        mark_folders_reviewed(root, [source_id], reviewed=False)
         state = load_pipeline_state(state_path)
         state.cleaning.folder_catalog.setdefault(date_name, set()).add(folder_name)
-        # 整夹恢复后文件夹内容已变，必须重新清洗确认；审核结论保持原样（审核只做一次）。
+        # 整夹恢复后，清洗状态和走向记录都重新进入待审核。
         state.cleaning.completed_folder_keys.discard(f"{date_name}/{folder_name}")
         invalidate_downstream(state, [date_name])
         write_pipeline_state(state_path, state)

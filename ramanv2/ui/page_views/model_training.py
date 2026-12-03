@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from ramanv2.core.config import build_config
 from ramanv2.packaging.platform_bundle import DATA_ARCHIVE_NAME, build_platform_bundle
 from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.training.workflow import TrainRequest, run_training
-from ramanv2.ui.read_cache import cached_dataset_index, cached_file_bytes
+from ramanv2.ui.read_cache import cached_dataset_index
 from ramanv2.ui.page_state import (
     INVALIDATE_TRAINING,
     UI_ACTION_ERRORS,
@@ -318,10 +319,11 @@ def _build_train_request(values: dict[str, Any], scope: dict[str, object]) -> Tr
 def _render_platform_export(profile_id: str, display_name: str, bundle_root: Path) -> None:
     st.divider()
     st.subheader("远程平台数据包")
-    output_dir = bundle_root / profile_id
+    base_dir = bundle_root / profile_id
     report_key = f"platform_bundle_report_{profile_id}"
-    st.caption(f"当前数据集：{display_name}；输出目录：{output_dir}")
+    st.caption(f"当前数据集：{display_name}；输出目录：{base_dir}/<日期时间>")
     if st.button(f"生成 {DATA_ARCHIVE_NAME} 和 ramanv2.zip", width="stretch"):
+        output_dir = base_dir / datetime.now().strftime("%Y%m%d_%H%M%S")
         try:
             with st.spinner("正在生成数据包…"):
                 report = build_platform_bundle(profile_id, output_dir)
@@ -338,26 +340,3 @@ def _render_platform_export(profile_id: str, display_name: str, bundle_root: Pat
             st.write(f"分阶段样本数：{report.get('sample_counts', {})}")
             st.write(f"数据包路径：{data_report.get('output_path', '')}")
             st.write(f"源码包路径：{package_report.get('output_path', '')}")
-        _render_download_buttons(report)
-    else:
-        default_report = {
-            "data_archive": {"output_path": str(output_dir / DATA_ARCHIVE_NAME)},
-            "package_archive": {"output_path": str(output_dir / "ramanv2.zip")},
-        }
-        _render_download_buttons(default_report)
-
-
-def _render_download_buttons(report: dict[str, object]) -> None:
-    data_report = report.get("data_archive", {})
-    package_report = report.get("package_archive", {})
-    for label, item, key in (
-        (f"下载 {DATA_ARCHIVE_NAME}", data_report, "download_data_npz"),
-        ("下载 ramanv2.zip", package_report, "download_ramanv2_zip"),
-    ):
-        if not isinstance(item, dict):
-            continue
-        path = Path(str(item.get("output_path", "")))
-        if path.is_file():
-            stat = path.stat()
-            data = cached_file_bytes(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
-            st.download_button(label, data, file_name=path.name, key=key)

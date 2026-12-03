@@ -166,23 +166,9 @@ class Config:
     execution: ExecutionConfig = ExecutionConfig()
     analysis: AnalysisConfig = AnalysisConfig()
 
-    def to_shared_dict(self) -> dict[str, Any]:
-        """导出实验根共享的数据集、profile 与输入快照。"""
-        data = _yaml_ready(asdict(self.dataset) | asdict(self.input))
-        data["label_schema"] = self.dataset.label_schema
-        return data
-
-    def to_model_dict(self) -> dict[str, Any]:
-        """导出模型与训练参数快照。"""
-        return _yaml_ready(asdict(self.model) | asdict(self.training))
-
-    def to_execution_dict(self) -> dict[str, Any]:
-        """导出运行期执行参数快照。"""
-        return _yaml_ready(asdict(self.execution))
-
     def to_dict(self) -> dict[str, Any]:
         """导出完整扁平快照，供 YAML 与文本日志使用。"""
-        return self.to_shared_dict() | self.to_model_dict() | self.to_execution_dict() | _yaml_ready(asdict(self.analysis))
+        return _yaml_ready({key: value for group in asdict(self).values() for key, value in group.items()})
 
 
 def build_config(values: Mapping[str, Any] | None = None) -> Config:

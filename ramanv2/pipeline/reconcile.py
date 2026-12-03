@@ -16,6 +16,7 @@ from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import resolve_selection
 from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.pipeline.lineage import (
+    is_folder_reviewed,
     initialize_folder_lineage,
     lineage_path,
     write_folder_lineage,
@@ -47,12 +48,12 @@ def approved_affine_reports(shift_root: Path | str) -> dict[str, dict[str, objec
     return reports
 
 
-def _backfill_affine(
+def _sync_affine_reports(
     payload: dict[str, object],
     reports: dict[str, dict[str, object]],
     recorded_at: str,
 ) -> int:
-    """把已确认的日期级参数写回该日期所有文件夹的 affine 记录。"""
+    """按磁盘上的日期级审批更新仿射参数，失去审批的记录回到待校准。"""
     folders = payload.get("folders", {})
     if not isinstance(folders, dict):
         return 0
@@ -60,12 +61,14 @@ def _backfill_affine(
     for record in folders.values():
         if not isinstance(record, dict):
             continue
-        report = reports.get(str(record.get("date", "")))
-        if report is None:
-            continue
+        report = reports.get(str(record.get("date", "")), {})
         scale = report.get("scale")
         offset = report.get("offset")
         if scale is None or offset is None:
+            affine = record.get("affine")
+            if isinstance(affine, dict) and affine.get("status") == "approved":
+                record["affine"] = {"status": "pending", "version": None, "scale": None, "offset": None}
+                record["updated_at"] = recorded_at
             continue
         approved_at = str(report.get("approved_at") or recorded_at)
         record["affine"] = {
@@ -78,33 +81,6 @@ def _backfill_affine(
         record["updated_at"] = recorded_at
         filled += 1
     return filled
-
-
-def _reset_stale_affine(
-    payload: dict[str, object],
-    reports: dict[str, dict[str, object]],
-    recorded_at: str,
-) -> int:
-    """把磁盘上已无 ``manual_approved`` 报告的日期重置为待校准。
-
-    重建是「磁盘的函数」而非「在旧记录上叠加」：若某日期的 ``affine.json`` 已不存在或不是
-    ``manual_approved``，残留的 approved 必须清掉，否则下游会以为该日期有可用参数。
-    """
-    folders = payload.get("folders", {})
-    if not isinstance(folders, dict):
-        return 0
-    cleared = 0
-    for record in folders.values():
-        if not isinstance(record, dict):
-            continue
-        if str(record.get("date", "")) in reports:
-            continue
-        affine = record.get("affine")
-        if isinstance(affine, dict) and str(affine.get("status", "")) == "approved":
-            record["affine"] = {"status": "pending", "version": None, "scale": None, "offset": None}
-            record["updated_at"] = recorded_at
-            cleared += 1
-    return cleared
 
 
 def _manual_deleted_paths(data_root: Path) -> set[str]:
@@ -271,7 +247,7 @@ def _rebuild_full_init_report(
         "test_root": str(test_root) if test_root is not None else None,
         "test_exports": sorted(test_exports, key=lambda entry: build_natural_key(str(entry["source"]))),
     }
-    update_init_report_counts(report, init_files, source_files=source_files, include_empty_test_folders=True)
+    update_init_report_counts(report, init_files + direct_files, source_files=source_files, include_empty_test_folders=True)
     return report
 
 
@@ -302,8 +278,7 @@ def rebuild_pipeline_records(
 
     payload = initialize_folder_lineage(root, mapping)
     reports = approved_affine_reports(shift)
-    _reset_stale_affine(payload, reports, recorded_at)
-    affine_backfilled = _backfill_affine(payload, reports, recorded_at)
+    affine_backfilled = _sync_affine_reports(payload, reports, recorded_at)
     pruned = _prune_missing_outputs(payload)
     payload["updated_at"] = recorded_at
     write_folder_lineage(root, payload)
@@ -321,11 +296,13 @@ def rebuild_pipeline_records(
     sync_pipeline_state_from_lineage(root, state)
     state.cleaning.folder_catalog = catalog
     state.cleaning.committed_paths = committed
-    # 清洗进度无法从磁盘恢复；这里与 lineage 的派生结果保持一致，避免两套完成度互相覆盖。
+    folders = payload.get("folders", {})
+    # 只保留走向中有依据的已审核状态，缺失记录的文件夹重新排队。
     state.cleaning.completed_folder_keys = {
         f"{date_name}/{folder_name}"
         for date_name, folder_names in catalog.items()
         for folder_name in folder_names
+        if is_folder_reviewed(folders[f"{date_name}/{folder_name}"])
     }
     state.cleaning.marked_paths = set()
     state.cleaning.mark_reasons = {}
@@ -334,7 +311,6 @@ def rebuild_pipeline_records(
     state.cleaning.current_folder_key = None
     write_pipeline_state(target_state, state)
 
-    folders = payload.get("folders", {})
     folder_records = folders.values() if isinstance(folders, dict) else ()
     status_counts: dict[str, int] = {}
     for record in folder_records:

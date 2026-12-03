@@ -110,11 +110,11 @@ def restore_data_archive(
         raise ValueError(f"数据包无效：{source_path}") from error
     if not stage_roots or len(stage_roots) != len(stage_names):
         raise ValueError(f"数据包缺少阶段信息：{source_path}")
-    if offsets.size != len(paths) + 1 or sample_stages.size != len(paths):
+    if offsets.shape != (len(paths) + 1,) or sample_stages.shape != (len(paths),):
         raise ValueError(f"数据包索引长度不一致：{source_path}")
-    if int(offsets[0]) != 0 or int(offsets[-1]) != intensities.size:
+    if int(offsets[0]) != 0 or int(offsets[-1]) != intensities.size or np.any(offsets[1:] <= offsets[:-1]):
         raise ValueError(f"数据包偏移量无效：{source_path}")
-    if wavenumbers.size != intensities.size:
+    if intensities.ndim != 1 or wavenumbers.shape != intensities.shape:
         raise ValueError(f"数据包波数与强度长度不一致：{source_path}")
 
     if len(config_paths) != len(config_contents):
@@ -282,8 +282,9 @@ def _resolve_archive_path(root_dir: Path, relative_text: str) -> Path:
     """解析数据包内的相对路径，拒绝越出项目根目录的目标。"""
     if not str(relative_text).strip():
         raise ValueError("数据包包含空路径")
-    target = (root_dir / relative_text).resolve()
-    if target != root_dir and root_dir not in target.parents:
+    relative = Path(relative_text)
+    target = (root_dir / relative).resolve()
+    if relative.anchor or root_dir not in target.parents:
         raise ValueError(f"数据包路径越界：{relative_text}")
     return target
 

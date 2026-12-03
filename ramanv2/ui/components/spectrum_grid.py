@@ -17,7 +17,6 @@ _COMPONENT = components.declare_component(
 def render_spectrum_grid(
     cards: list[dict[str, object]],
     selected_paths: set[str],
-    marked_paths: set[str],
     key: str,
     on_change: Callable[[], None] | None = None,
 ) -> dict[str, object] | None:
@@ -25,7 +24,6 @@ def render_spectrum_grid(
     return _COMPONENT(
         cards=cards,
         selected_paths=sorted(selected_paths),
-        marked_paths=sorted(marked_paths),
         key=key,
         on_change=on_change,
         default={"event": "none", "event_id": "initial"},

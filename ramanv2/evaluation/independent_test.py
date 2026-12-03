@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -73,7 +72,6 @@ def evaluate_test_set(
     run_entry = resolve_run_entry(context)
     level_name = run_entry.level_name
     target_device = resolve_device(device)
-    random.seed(context.config.execution.seed)
     test_path = (
         resolve_preprocessed_test_dir(
             context.config.dataset.profile_id,
@@ -85,7 +83,7 @@ def evaluate_test_set(
     if not test_path.is_dir():
         raise FileNotFoundError(f"缺少独立测试集目录：{test_path}")
 
-    folder_names, sample_paths, sample_folders = _scan_test_set(test_path, sample_limit)
+    folder_names, sample_paths, sample_folders = _scan_test_set(test_path, sample_limit, seed=context.config.execution.seed)
     level_class_names = context.dataset_index.get_class_names(level_name)
     label_by_folder, _rows = build_test_folder_labels(
         folder_names,
@@ -152,7 +150,7 @@ def evaluate_test_set(
     summary = metrics["summary"]
     folder_metrics = metrics["folder"]
     if level_inference_enable:
-        _maybe_generate_level_inference(context, level_name, test_path, target_device)
+        _maybe_generate_level_inference(context, level_name, test_path, target_device, sample_limit)
     report = {
         "run_dir": str(run_entry.run_dir),
         "level_name": level_name,
@@ -213,11 +211,11 @@ def _maybe_generate_level_inference(
     level_name: str,
     test_path: Path,
     device: Any,
+    sample_limit: int | None,
 ) -> None:
     """test_result 生成后补齐已完备层级的级联推理；未补齐时由 helper 跳过。"""
     from ramanv2.inference.cascade import run_experiment_inference
 
-    random.seed(context.config.execution.seed)
     levels = tuple((context.meta or {}).get("head_names") or (level_name,))
     try:
         results = run_experiment_inference(
@@ -226,6 +224,7 @@ def _maybe_generate_level_inference(
             levels,
             device=device,
             seed=context.config.execution.seed,
+            sample_limit=sample_limit,
         )
     except FileNotFoundError as error:
         print(f"[Inference] 跳过级联推理：{error}")
@@ -238,6 +237,8 @@ def _maybe_generate_level_inference(
 def _scan_test_set(
     test_path: Path,
     sample_limit: int | None = INFERENCE_SAMPLES_PER_FOLDER,
+    *,
+    seed: int | None = None,
 ) -> tuple[list[str], list[Path], list[str]]:
     """按自然序扫描扁平测试集，返回文件夹名、抽样光谱路径与逐谱所属文件夹。
 
@@ -256,6 +257,8 @@ def _scan_test_set(
         sampled = sample_folder_spectra(
             [(path.name, path) for path in paths],
             sample_limit,
+            seed=seed,
+            folder_name=folder_dir.name,
         )
         folder_names.append(folder_dir.name)
         sample_paths.extend(path for _, path in sampled)

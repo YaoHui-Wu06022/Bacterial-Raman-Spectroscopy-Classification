@@ -15,16 +15,13 @@ from ramanv2.common.file_ops import create_temporary_path, publish_file
 
 @dataclass
 class TrainingState:
-    """训练循环持续维护的最佳指标和产物路径。"""
+    """训练循环持续维护的最佳指标、耐心计数和类别权重。"""
 
     best_score: float = -1e9
     best_epoch: int = -1
     patience_counter: int = 0
     ema_class_ce: torch.Tensor | None = None
     class_weights: torch.Tensor | None = None
-    model_path: Path | None = None
-    se_stats_path: Path | None = None
-    checkpoint_path: Path | None = None
 
 
 def write_training_checkpoint(

@@ -35,13 +35,11 @@ def save_task_reports(
         figure_dir / "channel_importance_IG.png",
         channel_names,
         channel,
-        aggregate_enable=True,
     )
     write_layer_attribution_plot(
         figure_dir / "layer_importance.png",
         tuple(layer_scores),
         tuple(layer_scores.values()),
-        aggregate_enable=False,
     )
     write_band_csv(
         figure_dir / "band_importance_per_class.csv",
@@ -70,94 +68,10 @@ def save_task_reports(
         )
 
 
-def write_aggregate_reports(
-    summaries,
-    figure_dir: Path,
-    channel_names: tuple[str, ...],
-    wavenumbers: np.ndarray,
-    bad_bands,
-    row_norm: str,
-    separate_class_plots_enable: bool,
-) -> None:
-    """按分析样本量聚合多个 parent 模型的归因结果。"""
-    if len(summaries) <= 1:
-        return
-    weights = np.asarray([item["weight"] for item in summaries], dtype=float)
-    channel = sum(item["channel"] * weight for item, weight in zip(summaries, weights)) / weights.sum()
-    write_channel_importance_plot(
-        figure_dir / "channel_importance_IG_aggregate.png",
-        channel_names,
-        channel,
-        aggregate_enable=True,
-    )
-    class_ids = sorted({class_id for item in summaries for class_id in item["class_ids"]})
-    id_to_row = {class_id: row for row, class_id in enumerate(class_ids)}
-    band = np.zeros((len(class_ids), summaries[0]["band"].shape[1]), dtype=float)
-    counts = np.zeros(len(class_ids), dtype=np.int64)
-    mean_spectra = np.zeros_like(band)
-    mean_counts = np.zeros(len(class_ids), dtype=np.int64)
-    name_by_id = {
-        class_id: name
-        for item in summaries
-        for class_id, name in zip(item["class_ids"], item["class_names"])
-    }
-    for item in summaries:
-        for local_row, class_id in enumerate(item["class_ids"]):
-            row = id_to_row[class_id]
-            count = item["counts"][local_row]
-            band[row] += item["band"][local_row] * count
-            counts[row] += count
-            mean_count = item["mean_counts"][local_row]
-            mean_spectra[row] += item["mean"][local_row] * mean_count
-            mean_counts[row] += mean_count
-    band /= np.maximum(counts[:, None], 1)
-    mean_spectra /= np.maximum(mean_counts[:, None], 1)
-    names = tuple(name_by_id[class_id] for class_id in class_ids)
-    write_band_csv(
-        figure_dir / "band_importance_per_class_aggregate.csv",
-        names,
-        band,
-        wavenumbers,
-        row_norm,
-    )
-    write_band_heatmap(
-        figure_dir / "band_importance_heatmap_aggregate.png",
-        names,
-        band,
-        wavenumbers,
-        row_norm,
-    )
-    layers: dict[str, float] = {}
-    for item, weight in zip(summaries, weights):
-        for name, value in item["layer"].items():
-            layers[name] = layers.get(name, 0.0) + value * weight
-    total = sum(layers.values())
-    if total:
-        layers = {name: value / total for name, value in layers.items()}
-    if separate_class_plots_enable:
-        save_class_band_heatmaps(
-            figure_dir,
-            "band_importance_heatmap_aggregate",
-            names,
-            band,
-            mean_spectra,
-            wavenumbers,
-            bad_bands,
-            row_norm,
-        )
-    write_layer_attribution_plot(
-        figure_dir / "layer_importance_aggregate.png",
-        tuple(layers),
-        tuple(layers.values()),
-        aggregate_enable=True,
-    )
-
-
 def write_channel_importance_plot(
     output_path: Path,
     channel_names: tuple[str, ...],
     values: np.ndarray,
-    aggregate_enable: bool,
 ) -> None:
     """保存输入通道相对归因柱状图。"""
     figure, axis = plt.subplots(figsize=(4.5, 4))
@@ -167,12 +81,7 @@ def write_channel_importance_plot(
     axis.bar(positions, values, color=colors, width=0.24)
     axis.set_xticks(positions, names)
     axis.set_xlim(positions[0] - 0.24, positions[-1] + 0.24)
-    title = (
-        "Input Channel Contribution (Aggregated)"
-        if aggregate_enable
-        else "Input Channel Contribution (IG)"
-    )
-    axis.set_title(title)
+    axis.set_title("Input Channel Contribution (IG)")
     axis.set_ylabel("Relative Importance")
     axis.grid(alpha=0.3)
     figure.tight_layout()
@@ -184,17 +93,11 @@ def write_layer_attribution_plot(
     output_path: Path,
     names: tuple[str, ...],
     values: tuple[float, ...],
-    aggregate_enable: bool,
 ) -> None:
     """保存 activation × gradient 的层归因柱状图。"""
     figure, axis = plt.subplots(figsize=(10, 5))
     axis.bar(names, values)
-    ylabel = (
-        "Layer Importance (Aggregated |A x G|)"
-        if aggregate_enable
-        else "Layer Importance (Normalized |A × G|)"
-    )
-    axis.set_ylabel(ylabel)
+    axis.set_ylabel("Layer Importance (Normalized |A × G|)")
     axis.tick_params(axis="x", rotation=60)
     figure.tight_layout()
     figure.savefig(output_path, dpi=300)

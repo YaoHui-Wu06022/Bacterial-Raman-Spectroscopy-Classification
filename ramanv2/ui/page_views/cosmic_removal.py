@@ -13,6 +13,7 @@ import pandas as pd
 import streamlit as st
 
 from ramanv2.common.plotting import configure_matplotlib_fonts
+from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.spectra.cosmic import build_folder_cosmic_reference
 from ramanv2.data.folder_cosmic import (
     build_folder_cosmic_options,
@@ -20,13 +21,7 @@ from ramanv2.data.folder_cosmic import (
     read_spectrum_folder,
 )
 from ramanv2.pipeline.folder_ingest import (
-    RAW_BATCH_BLOCKED_EMPTY,
-    RAW_BATCH_BLOCKED_NESTED,
-    RAW_BATCH_DISABLED,
-    RAW_BATCH_GENERATED,
-    RAW_BATCH_GENERATED_BEAD,
-    RAW_BATCH_PENDING,
-    RAW_BATCH_PENDING_BEAD,
+    RawBatch,
     WARNING_INVALID_DATE,
     WARNING_INVALID_PREFIX,
     build_folder_ingest_request,
@@ -48,19 +43,6 @@ from ramanv2.ui.page_state import (
 configure_matplotlib_fonts()
 
 
-def _batch_status_label(status: str) -> str:
-    """把领域状态码映射为页面中文文案。"""
-    return {
-        RAW_BATCH_GENERATED: "已生成（不覆盖）",
-        RAW_BATCH_GENERATED_BEAD: "已生成（只去文件头）",
-        RAW_BATCH_BLOCKED_NESTED: "阻止：含子目录光谱",
-        RAW_BATCH_BLOCKED_EMPTY: "阻止：无光谱",
-        RAW_BATCH_PENDING_BEAD: "待生成（只去文件头）",
-        RAW_BATCH_DISABLED: "未启用",
-        RAW_BATCH_PENDING: "待生成",
-    }.get(status, status)
-
-
 def _warning_label(code: str, name: str) -> str:
     """把扫描警告码映射为页面中文文案。"""
     if code == WARNING_INVALID_DATE:
@@ -70,37 +52,7 @@ def _warning_label(code: str, name: str) -> str:
     return name
 
 
-def _batch_rows(raw_root: Path, cosmic_root: Path, enabled: bool) -> tuple[list[dict], list[str]]:
-    """调用领域扫描并转换成页面渲染所需的批次行。"""
-    scan = scan_raw_batches(raw_root, cosmic_root, enabled)
-    batches = [
-        {
-            "key": batch.key,
-            "date": batch.date,
-            "prefix": batch.prefix,
-            "source_dir": str(batch.source_dir),
-            "file_count": batch.file_count,
-            "nested_count": batch.nested_count,
-            "target_exists": batch.target_exists,
-            "is_bead": batch.is_bead,
-            "status": _batch_status_label(batch.status),
-            "blocked": batch.blocked,
-            "pending": batch.pending,
-        }
-        for batch in scan.batches
-    ]
-    warnings = [_warning_label(code, name) for code, name in scan.warnings]
-    return batches, warnings
-
-
-def _selected_batch(batches: list[dict], key: str) -> dict | None:
-    for batch in batches:
-        if batch["key"] == key:
-            return batch
-    return None
-
-
-def _report_matches(report: dict, context: PageContext, batch: dict) -> bool:
+def _report_matches(report: dict, context: PageContext, batch: RawBatch) -> bool:
     """判断预览是否仍对应当前数据集、批次和配置。"""
     target_text = report.get("target_dir")
     try:
@@ -111,14 +63,16 @@ def _report_matches(report: dict, context: PageContext, batch: dict) -> bool:
         return False
     if report.get("dataset_id") != context.dataset_spec.dataset_id:
         return False
-    if report.get("folder_key") != batch["key"]:
+    if report.get("folder_key") != batch.key:
         return False
-    if bool(report.get("bead")) != bool(batch["is_bead"]):
+    if bool(report.get("bead")) != bool(batch.is_bead):
         return False
-    if batch["is_bead"]:
+    if batch.is_bead:
         return True
     current_options = build_folder_cosmic_payload(context.dataset_spec.cosmic_removal)
-    return report.get("options") == current_options
+    return report.get("options") == current_options and report.get("bad_bands") == [
+        list(band) for band in context.dataset_spec.bad_bands
+    ]
 
 
 def _render_preview(report: dict) -> None:
@@ -139,11 +93,12 @@ def _render_preview(report: dict) -> None:
     try:
         folder = read_spectrum_folder(report["source_dir"])
         options = build_folder_cosmic_options(report.get("options"))
-        reference = build_folder_cosmic_reference(folder.intensities, options)
+        x = folder.wavenumbers[0]
+        valid_mask = build_valid_mask(x, report.get("bad_bands"))
+        reference = build_folder_cosmic_reference(folder.intensities, options, valid_mask)
         if reference is not None:
             figure, axis = plt.subplots(figsize=(10, 3))
             try:
-                x = folder.wavenumbers[0]
                 axis.plot(x, reference.median, color="#4C72B0", lw=1.0, label="文件夹中值")
                 guard = reference.guard_mask
                 axis.scatter(
@@ -162,25 +117,25 @@ def _render_preview(report: dict) -> None:
         st.warning(f"预览图绘制失败：{error}")
 
 
-def _generate_batches(context: PageContext, batches: list[dict]) -> list[str]:
+def _generate_batches(context: PageContext, batches: list[RawBatch]) -> list[str]:
     """按顺序生成待生成批次；单个失败不中断其余批次，返回失败描述。"""
     failures: list[str] = []
     total = len(batches)
     with st.status("正在生成 cosmic_data…", expanded=True) as status:
         progress = st.progress(0.0, text=f"0/{total}")
         for index, batch in enumerate(batches, start=1):
-            status.write(f"[{index}/{total}] {batch['key']}")
+            status.write(f"[{index}/{total}] {batch.key}")
             try:
                 run_folder_ingest(build_folder_ingest_request(
                     context.dataset_spec,
-                    batch["source_dir"],
-                    batch["date"],
-                    batch["prefix"],
+                    batch.source_dir,
+                    batch.date,
+                    batch.prefix,
                     apply=True,
-                    bead=batch["is_bead"],
+                    bead=batch.is_bead,
                 ))
             except UI_ACTION_ERRORS as error:
-                failures.append(f"{batch['key']}：{error}")
+                failures.append(f"{batch.key}：{error}")
                 status.write(f"失败：{error}")
             progress.progress(progress_ratio(index, total), text=f"{index}/{total}")
         status.update(
@@ -206,7 +161,9 @@ def render_cosmic_removal_page(context: PageContext) -> None:
             "小球批次可直接生成"
         )
 
-    batches, warnings = _batch_rows(context.raw_root, context.data_root, enabled)
+    scan = scan_raw_batches(context.raw_root, context.data_root, enabled)
+    batches = scan.batches
+    warnings = [_warning_label(code, name) for code, name in scan.warnings]
     if warnings:
         with st.expander("raw_data 中的忽略项", expanded=False):
             for warning in warnings:
@@ -218,9 +175,9 @@ def render_cosmic_removal_page(context: PageContext) -> None:
         )
         return
 
-    pending_batches = [batch for batch in batches if batch["pending"]]
-    generated_count = sum(1 for batch in batches if batch["target_exists"])
-    blocked_count = sum(1 for batch in batches if batch["blocked"])
+    pending_batches = [batch for batch in batches if batch.pending]
+    generated_count = sum(1 for batch in batches if batch.target_exists)
+    blocked_count = sum(1 for batch in batches if batch.blocked)
     idle_count = len(batches) - len(pending_batches) - generated_count - blocked_count
     summary = [f"待生成 {len(pending_batches)}", f"已生成 {generated_count}"]
     if idle_count:
@@ -238,16 +195,16 @@ def render_cosmic_removal_page(context: PageContext) -> None:
         if not pending_batches:
             st.caption("没有待生成的批次")
         else:
-            date_counts = Counter(batch["date"] for batch in pending_batches)
+            date_counts = Counter(batch.date for batch in pending_batches)
             dates = sorted(date_counts)
             selected_date = st.selectbox(
                 "更新日期",
                 dates,
                 format_func=lambda value: f"{value}（{date_counts[value]} 个待生成）",
             )
-            date_batches = [batch for batch in pending_batches if batch["date"] == selected_date]
-            selected_key = st.selectbox("预览批次", [batch["key"] for batch in date_batches])
-            selected_batch = _selected_batch(date_batches, selected_key)
+            date_batches = [batch for batch in pending_batches if batch.date == selected_date]
+            selected_key = st.selectbox("预览批次", [batch.key for batch in date_batches])
+            selected_batch = next(batch for batch in date_batches if batch.key == selected_key)
             actions = st.columns(2)
             preview_clicked = actions[0].button(
                 "预览",
@@ -275,11 +232,11 @@ def render_cosmic_removal_page(context: PageContext) -> None:
             with st.spinner("正在读取并清洗 raw_data 批次…"):
                 report = run_folder_ingest(build_folder_ingest_request(
                     context.dataset_spec,
-                    selected_batch["source_dir"],
-                    selected_batch["date"],
-                    selected_batch["prefix"],
+                    selected_batch.source_dir,
+                    selected_batch.date,
+                    selected_batch.prefix,
                     apply=False,
-                    bead=selected_batch["is_bead"],
+                    bead=selected_batch.is_bead,
                 ))
         except UI_ACTION_ERRORS as error:
             render_action_error("预览", error)
@@ -287,9 +244,9 @@ def render_cosmic_removal_page(context: PageContext) -> None:
         else:
             st.session_state["cosmic_removal_report"] = report
 
-    targets: list[dict] = []
+    targets: list[RawBatch] = []
     if update_clicked:
-        targets = [batch for batch in pending_batches if batch["date"] == selected_date]
+        targets = [batch for batch in pending_batches if batch.date == selected_date]
     elif generate_all_clicked:
         targets = pending_batches
     if targets:
@@ -316,5 +273,5 @@ def render_cosmic_removal_page(context: PageContext) -> None:
         if isinstance(report, dict):
             st.session_state.pop("cosmic_removal_report", None)
         return
-    st.caption(f"上次预览：{selected_batch['key']}")
+    st.caption(f"上次预览：{selected_batch.key}")
     _render_preview(report)

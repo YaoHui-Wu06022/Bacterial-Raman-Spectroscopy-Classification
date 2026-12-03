@@ -45,7 +45,6 @@ class PageContext:
     state_file: Path
     output_root: Path
     bundle_root: Path
-    classification_workbook: Path | None
     dataset_mapping_file: Path
 
     @property
@@ -79,10 +78,6 @@ class PageContext:
         """返回当前数据集的实验输出目录。"""
         del profile
         return self.output_root / self.dataset_spec.directory.name
-
-    def experiment_roots(self) -> tuple[Path, ...]:
-        """返回当前数据集的实验输出目录。"""
-        return (self.experiment_root(self.profile()),)
 
     def dataset_mapping(self) -> DatasetMapping:
         """按 label_source 返回当前数据集的通用前缀映射。"""
@@ -123,6 +118,5 @@ def build_page_context(
         state_file=pipeline_state_path_for_spec(spec),
         output_root=root / "output",
         bundle_root=root / "output" / "bundle",
-        classification_workbook=spec.workbook_path,
         dataset_mapping_file=spec.metadata_dir / MAPPING_FILE_NAME,
     )

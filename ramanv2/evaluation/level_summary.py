@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pandas as pd
 
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
+from ramanv2.common.file_ops import publish_directory
 from ramanv2.experiments.run_manifest import load_hierarchy_meta
 from ramanv2.data.labels import normalize_level_name
 from ramanv2.common.paths import relpath
 from ramanv2.experiments.run_context import (
     CASCADE_MODE_DIR_NAME,
     HIERARCHY_META_FILE_NAME,
+    INFERENCE_RESULT_DIR_NAME,
     LEVEL_SUMMARY_DIR_NAME,
     METRICS_FILE_NAME,
     PARENT_KNOWN_MODE_DIR_NAME,
@@ -102,9 +105,27 @@ def summarize_level_results(
     if auto_evaluate_enable:
         _ensure_level_results(context, level_name, device)
     level_dir = context.experiment_dir / level_name
+    summary_root = level_dir / LEVEL_SUMMARY_DIR_NAME
+    with TemporaryDirectory(dir=level_dir) as directory:
+        staged = Path(directory) / summary_root.name
+        _write_level_summary(context, level_name, device, staged)
+        publish_directory(staged, summary_root)
+    return {
+        "level_name": level_name,
+        "level_summary_dir": str(summary_root),
+        "results": {
+            mode: str(summary_root / mode)
+            for mode in (PARENT_KNOWN_MODE_DIR_NAME, CASCADE_MODE_DIR_NAME)
+        },
+    }
+
+
+def _write_level_summary(
+    context: ExperimentDataContext, level_name: str, device: str | None, summary_root: Path,
+) -> None:
+    """在同一临时目录中生成两种口径，全部完成后由调用方发布。"""
     target_device = resolve_device(device)
     class_names = context.dataset_index.get_class_names(level_name)
-    summary_root = level_dir / LEVEL_SUMMARY_DIR_NAME
     parent_known_root = summary_root / PARENT_KNOWN_MODE_DIR_NAME
     for output_name, result_dir_name, sample_csv_name, folder_enable, covered_enable in _KIND_SPECS:
         frames, sources = _collect_level_frames(
@@ -145,16 +166,17 @@ def summarize_level_results(
         context.config.dataset.profile_id,
         dataset_id=context.config.dataset.dataset_id,
     )
+    cascade_root = summary_root / CASCADE_MODE_DIR_NAME
     cascade_results = run_experiment_inference(
         context.experiment_dir,
         test_dir,
         (level_name,),
         device=target_device,
         seed=context.config.execution.seed,
+        result_dirs={level_name: cascade_root / TEST_RESULT_DIR_NAME / INFERENCE_RESULT_DIR_NAME},
     )
     if level_name not in cascade_results:
         raise RuntimeError(f"{level_name} 的级联模型未补齐，无法生成 cascade 结果")
-    cascade_root = summary_root / CASCADE_MODE_DIR_NAME
     inference_dir = cascade_results[level_name]
     _write_cascade_test_report(
         context.meta,
@@ -182,14 +204,6 @@ def summarize_level_results(
                 build_result_summary(metrics, level_name, mode, title=title),
                 encoding="utf-8",
             )
-    return {
-        "level_name": level_name,
-        "level_summary_dir": str(summary_root),
-        "results": {
-            PARENT_KNOWN_MODE_DIR_NAME: str(parent_known_root),
-            CASCADE_MODE_DIR_NAME: str(cascade_root),
-        },
-    }
 
 
 def _write_cascade_test_report(
@@ -290,13 +304,14 @@ def _ensure_level_results(
     from ramanv2.evaluation.model_eval import evaluate_model_run
 
     level_dir = context.experiment_dir / level_name
+    parent_to_children = (context.meta.get("parent_to_children") or {}).get(level_name) or {}
+    parent_level = context.dataset_index.get_parent_level(level_name)
     global_entry = (context.meta.get("level_models") or {}).get(level_name)
     if has_model_path(global_entry):
         slots = [level_dir]
     else:
-        parent_to_children = (
-            (context.meta.get("parent_to_children") or {}).get(level_name) or {}
-        )
+        if parent_level is not None and any(len(children) == 1 for children in parent_to_children.values()):
+            _ensure_level_results(context, parent_level, device)
         slots = [
             level_dir / f"{level_name}_{int(parent_text)}"
             for parent_text, child_ids in sorted(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -90,7 +91,10 @@ def select_balanced_task_sample_indices(
         selected_positions.append(
             rng.choice(positions, size=min(quota, positions.size), replace=False)
         )
-    return np.asarray(source_indices[np.sort(np.concatenate(selected_positions))], dtype=np.int64)
+    return np.asarray(
+        source_indices[rng.permutation(np.concatenate(selected_positions))],
+        dtype=np.int64,
+    )
 
 
 def compute_integrated_gradients(
@@ -107,33 +111,37 @@ def compute_integrated_gradients(
         raise ValueError("归因输入和标签数量不一致")
     if ig_steps < 1:
         raise ValueError("ig_steps 必须至少为 1")
-    baseline = inputs[: min(batch_size, len(inputs))].mean(dim=0, keepdim=True)
-    channel_total = torch.zeros(inputs.size(1), device=inputs.device)
     if class_count < int(labels.max().item()) + 1:
         raise ValueError("归因类别数小于标签范围")
+    model.eval()
+    baseline = inputs.mean(dim=0, keepdim=True)
+    channel_total = torch.zeros(inputs.size(1), device=inputs.device)
     band_total = np.zeros((class_count, inputs.size(2)), dtype=np.float64)
     sample_counts = np.zeros(class_count, dtype=np.int64)
-    for start in range(0, len(inputs), batch_size):
-        values = inputs[start : start + batch_size]
-        targets = labels[start : start + batch_size]
-        gradients = torch.zeros_like(values)
-        for alpha in torch.linspace(0, 1, ig_steps, device=inputs.device):
-            point = (baseline + alpha * (values - baseline)).detach().requires_grad_(True)
-            logits = model(point)
-            score = logits.gather(1, targets[:, None]).sum()
-            model.zero_grad(set_to_none=True)
-            score.backward()
-            gradients += point.grad.detach()
-        attribution = (values - baseline) * gradients / float(ig_steps)
-        channel_total += attribution.abs().mean(dim=(0, 2))
-        bands = attribution.abs().mean(dim=1).detach().cpu().numpy()
-        for index, class_id in enumerate(targets.detach().cpu().tolist()):
-            if sample_counts[class_id] >= max_per_class:
-                continue
-            band_total[class_id] += bands[index]
-            sample_counts[class_id] += 1
-    batch_count = max(1, (len(inputs) + batch_size - 1) // batch_size)
-    channel = (channel_total / batch_count).detach().cpu().numpy()
+    alphas = (torch.arange(ig_steps, device=inputs.device, dtype=inputs.dtype) + 0.5) / float(ig_steps)
+    has_rnn = any(isinstance(module, torch.nn.RNNBase) for module in model.modules())
+    grad_context = torch.backends.cudnn.flags(enabled=False) if has_rnn else nullcontext()
+    with grad_context:
+        for start in range(0, len(inputs), batch_size):
+            values = inputs[start : start + batch_size]
+            targets = labels[start : start + batch_size]
+            gradients = torch.zeros_like(values)
+            for alpha in alphas:
+                point = (baseline + alpha * (values - baseline)).detach().requires_grad_(True)
+                logits = model(point)
+                score = logits.gather(1, targets[:, None]).sum()
+                model.zero_grad(set_to_none=True)
+                score.backward()
+                gradients += point.grad.detach()
+            attribution = (values - baseline) * gradients / float(ig_steps)
+            channel_total += attribution.abs().mean(dim=2).sum(dim=0)
+            bands = attribution.abs().mean(dim=1).detach().cpu().numpy()
+            for index, class_id in enumerate(targets.detach().cpu().tolist()):
+                if sample_counts[class_id] >= max_per_class:
+                    continue
+                band_total[class_id] += bands[index]
+                sample_counts[class_id] += 1
+    channel = (channel_total / max(len(inputs), 1)).detach().cpu().numpy()
     channel /= channel.sum() + 1e-8
     band = band_total / np.maximum(sample_counts[:, None], 1)
     mean_spectra, mean_counts = _compute_mean_spectra(inputs, labels, class_count, max_per_class)

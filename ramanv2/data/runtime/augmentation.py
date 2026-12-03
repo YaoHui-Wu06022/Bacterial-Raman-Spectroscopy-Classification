@@ -131,6 +131,7 @@ def augment_weak_baseline(values: np.ndarray) -> np.ndarray:
     amplitude = _robust_amplitude(values)
     positions = np.linspace(-0.5, 0.5, len(values), dtype=np.float32)
     linear = np.random.uniform(BASELINE_LIN_MIN, BASELINE_LIN_MAX) * amplitude
+    linear *= np.random.choice((-1, 1))
     sinusoid = np.random.uniform(BASELINE_SIN_MIN, BASELINE_SIN_MAX) * amplitude
     frequency = np.random.uniform(BASELINE_FREQ_MIN, BASELINE_FREQ_MAX)
     phase = np.random.uniform(0, 2 * np.pi)
@@ -165,6 +166,8 @@ def augment_axis_warp(
     """轻微扭曲采样位置，模拟坐标标定偏差；示意图可传入更大的 alpha/beta。"""
     values = np.asarray(values, dtype=np.float32)
     length = len(values)
+    if length < 2:
+        return values.copy()
     positions = np.arange(length, dtype=np.float32)
     centered = positions - (length - 1) / 2.0
     linear = np.random.uniform(-alpha, alpha) * centered
@@ -172,4 +175,4 @@ def augment_axis_warp(
         2 * np.pi * positions / length + np.random.uniform(0, 2 * np.pi)
     )
     warped = np.clip(positions + linear + nonlinear, 0, length - 1)
-    return np.interp(positions, warped, values).astype(np.float32)
+    return np.interp(warped, positions, values).astype(np.float32)

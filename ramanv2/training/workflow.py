@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ from ramanv2.experiments.run_manifest import (
     write_hierarchy_meta,
 )
 from ramanv2.core.input_spec import build_input_spec
+from ramanv2.common.device import resolve_device
 from ramanv2.common.paths import PROJECT_ROOT, relpath, resolve_path
 from ramanv2.experiments.run_context import (
     CHECKPOINT_FILE_NAME,
@@ -71,7 +72,6 @@ class TrainRequest:
     train_dir: Path | str | None = None
     resume_run_dir: Path | str | None = None
     initialize_model: Callable[[torch.nn.Module, TrainTask], None] | None = None
-    apply_training_mode: Callable[[torch.nn.Module], None] | None = None
     # 非注册表数据集（如 BID）可直接传入数据集选择，跳过注册表解析。
     selection: DatasetSelection | None = None
     # BID 等大数据集可跳过 train_data.npz 快照，评估只依赖切分文件。
@@ -94,8 +94,6 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
     )
     experiment_dir = _resolve_experiment_dir(request, selection)
     existing_meta = load_hierarchy_meta(experiment_dir / HIERARCHY_META_FILE_NAME)
-    if request.resume_run_dir is not None:
-        load_run_snapshot(request.resume_run_dir)
     dataset_index = DatasetIndex(
         _resolve_train_dir(request, selection),
         hierarchy=selection.hierarchy,
@@ -108,6 +106,7 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
         request.parent_name,
         request.global_head_enable,
     )
+    run_dir = resolve_run_dir(experiment_dir, level_name, parent_id, request.resume_run_dir)
     level_models: dict[str, dict[str, Any]] = {}
     parent_models: dict[str, dict[str, dict[str, Any]]] = {}
     current_meta = build_hierarchy_meta(
@@ -144,18 +143,17 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
         augmentation_enable=True,
     )
     validation_dataset = RamanDataset(dataset_index, input_spec, cache_input_enable=True)
-    run_context = _open_task_run_context(
-        experiment_context,
-        train_task,
-        request,
-        runtime_spec.resume_enable,
+    resume_enable = request.resume_run_dir is not None or (
+        runtime_spec.resume_enable and (run_dir / CHECKPOINT_FILE_NAME).is_file()
     )
+    runtime_spec = replace(runtime_spec, resume_enable=resume_enable)
+    _validate_task_samples(train_task)
+    run_context = open_run_context(experiment_context, run_dir, resume_enable=resume_enable)
     try:
         run_context.write_log(
             f"[{train_task.model_tag}] train={len(train_task.train_indices)} "
             f"validation={len(train_task.val_indices)}"
         )
-        _validate_task_samples(train_task)
         result = _run_train_task(
             train_task,
             train_dataset,
@@ -192,6 +190,14 @@ def build_train_artifacts(run_context: RunContext) -> TrainArtifacts:
 
 def _resolve_experiment_dir(request: TrainRequest, selection: DatasetSelection) -> Path:
     """解析当前训练使用的实验根目录，不写回配置。"""
+    if request.resume_run_dir is not None:
+        snapshot = load_run_snapshot(request.resume_run_dir)
+        checkpoint = snapshot.run_dir / CHECKPOINT_FILE_NAME
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"恢复训练缺少 checkpoint：{checkpoint}")
+        if request.experiment_dir is not None and resolve_path(request.experiment_dir) != snapshot.experiment_dir:
+            raise ValueError("指定的实验目录与恢复槽位不一致")
+        return snapshot.experiment_dir
     if request.experiment_dir is not None:
         return resolve_path(request.experiment_dir)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -220,12 +226,8 @@ def _set_random_seed(seed: int, deterministic_enable: bool) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    if deterministic_enable:
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-    else:
-        # 关闭确定性时允许 cuDNN 自动挑选卷积算法，输入形状固定可稳定复用结果。
-        torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.deterministic = deterministic_enable
+    torch.backends.cudnn.benchmark = not deterministic_enable
 
 
 def _build_train_task(
@@ -257,29 +259,6 @@ def _build_train_task(
     return train_task
 
 
-def _open_task_run_context(
-    experiment_context: ExperimentContext,
-    train_task: TrainTask,
-    request: TrainRequest,
-    resume_training_enable: bool,
-) -> RunContext:
-    """为一个训练任务计算槽位目录并打开对应 run 上下文。"""
-    run_dir = resolve_run_dir(
-        experiment_context,
-        train_task.level_name,
-        train_task.parent_id,
-        request.resume_run_dir,
-    )
-    resume_enable = request.resume_run_dir is not None or (
-        resume_training_enable and (run_dir / CHECKPOINT_FILE_NAME).is_file()
-    )
-    return open_run_context(
-        experiment_context,
-        run_dir,
-        resume_enable=resume_enable,
-    )
-
-
 def _validate_task_samples(train_task: TrainTask) -> None:
     """确保每个实际训练任务同时拥有训练和验证样本。"""
     if len(train_task.train_indices) == 0:
@@ -299,7 +278,7 @@ def _run_train_task(
     request: TrainRequest,
 ) -> TrainResult:
     """构建一个模型及其数据 loader，并执行单任务训练循环。"""
-    device = _resolve_loader_device(runtime_spec)
+    device = resolve_device(use_gpu_enable=runtime_spec.use_gpu_enable)
     train_indices = train_task.train_indices.tolist()
     batch_sampler = None
     if train_spec.train_loader.source_balanced_sampling_enable:
@@ -334,14 +313,7 @@ def _run_train_task(
         runtime_spec,
         build_train_artifacts(run_context),
         run_context.write_log,
-        request.apply_training_mode,
     )
-
-
-def _resolve_loader_device(runtime_spec: ExecutionSpec) -> torch.device:
-    """按运行规格选择 DataLoader 的设备相关参数。"""
-    use_cuda_enable = runtime_spec.use_gpu_enable and torch.cuda.is_available()
-    return torch.device("cuda" if use_cuda_enable else "cpu")
 
 
 def _build_run_entry(

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from ramanv2.common.file_ops import create_temporary_path, publish_file, read_json, write_json
+from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
 
 
@@ -248,22 +248,15 @@ def ensure_dataset_mapping(
             return cached
         raise FileNotFoundError(f"缺少映射来源，且没有可用缓存：{target}")
 
-    source_mtime = (
-        workbook.stat().st_mtime_ns
-        if workbook is not None
-        else max(
-            [source_root.stat().st_mtime_ns]
-            + [
-                path.stat().st_mtime_ns
-                for path in source_root.iterdir()
-                if path.is_dir()
-            ]
-        )
-    )
-    if kind == "workbook" and target.is_file() and target.stat().st_mtime_ns >= source_mtime:
-        cached = _load_cached_mapping(target, label_source)
-        if cached is not None:
-            return cached
+    label_root = dataset_root / "init"
+    if workbook is not None:
+        source_stamp = {str(workbook): workbook.stat().st_mtime_ns}
+    else:
+        tracked_dirs = [source_root, label_root, *source_root.iterdir()]
+        source_stamp = {str(path): path.stat().st_mtime_ns for path in tracked_dirs if path.is_dir()}
+    cached = _load_cached_mapping(target, label_source, source_stamp)
+    if cached is not None:
+        return cached
 
     levels = label_source.get("levels")
     if not isinstance(levels, Mapping):
@@ -281,17 +274,12 @@ def ensure_dataset_mapping(
         mapping = from_folder_prefix(
             source_root,
             prefix_level,
-            label_root=dataset_root / "init",
+            label_root=label_root,
         )
-    temporary = create_temporary_path(target)
-    try:
-        payload = mapping.to_payload()
-        payload["config"] = _mapping_config_payload(label_source)
-        write_json(temporary, payload)
-        publish_file(temporary, target)
-    finally:
-        if temporary.exists():
-            temporary.unlink(missing_ok=True)
+    payload = mapping.to_payload()
+    payload["config"] = _mapping_config_payload(label_source)
+    payload["source_stamp"] = source_stamp
+    write_json(target, payload)
     return mapping
 
 
@@ -305,13 +293,16 @@ def _mapping_config_payload(
 def _load_cached_mapping(
     target: Path,
     label_source: Mapping[str, object],
+    source_stamp: dict[str, int] | None = None,
 ) -> DatasetMapping | None:
     """读取与当前配置一致的映射缓存；缺失或不兼容时返回 None。"""
     if not target.is_file():
         return None
     try:
         cached_payload = read_json(target)
-        if cached_payload.get("config") == _mapping_config_payload(label_source):
+        if cached_payload.get("config") == _mapping_config_payload(label_source) and (
+            source_stamp is None or cached_payload.get("source_stamp") == source_stamp
+        ):
             return DatasetMapping.from_payload(cached_payload)
     except (OSError, ValueError, json.JSONDecodeError):
         return None

@@ -26,17 +26,14 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         target_parser.add_argument("--profile", required=True, help="常规数据集 profile 标识")
         target_parser.set_defaults(run_command=run_command)
 
-    for name, description in (("plot", "从 train 生成训练集均值图"),):
-        command = commands.add_parser(name, help=description)
-        command.add_argument("--dataset", default=None, help="数据集标识；默认按 profile 归属解析")
-        command.add_argument("--profile", required=True, help="常规数据集 profile 标识")
-        command.set_defaults(run_command=run_command)
+    plot = commands.add_parser("plot", help="从 train 生成训练集均值图")
 
     count = commands.add_parser("count", help="统计一个数据阶段的光谱文件数")
-    count.add_argument("--dataset", default=None, help="数据集标识；默认按 profile 归属解析")
-    count.add_argument("--profile", required=True, help="常规数据集 profile 标识")
+    for target_parser in (plot, count):
+        target_parser.add_argument("--dataset", default=None, help="数据集标识；默认按 profile 归属解析")
+        target_parser.add_argument("--profile", required=True, help="常规数据集 profile 标识")
+        target_parser.set_defaults(run_command=run_command)
     count.add_argument("--stage", choices=DATA_STAGES, default="train", help="数据阶段，默认 train")
-    count.set_defaults(run_command=run_command)
 
     split = commands.add_parser("split", help="为同一 profile 的多个实验生成共享切分")
     split.add_argument("--profile", required=True, help="profile 标识，例如 PB 或 FBB")
@@ -88,20 +85,8 @@ def run_command(args: argparse.Namespace) -> int:
     if args.command == "build":
         from ramanv2.data.builders.train_test import build_test, build_train
 
-        if args.build_target == "train":
-            build_train(
-                profile,
-                dataset_dir,
-                input_config=InputConfig(bad_bands=spec.bad_bands),
-                hierarchy=selection.hierarchy,
-            )
-        else:
-            build_test(
-                profile,
-                dataset_dir,
-                input_config=InputConfig(bad_bands=spec.bad_bands),
-                hierarchy=selection.hierarchy,
-            )
+        build_dataset = build_train if args.build_target == "train" else build_test
+        build_dataset(profile, dataset_dir, input_config=InputConfig(bad_bands=spec.bad_bands), hierarchy=selection.hierarchy)
         return 0
     if args.command == "count":
         from ramanv2.data.count import count_dataset, print_count_results
@@ -111,7 +96,6 @@ def run_command(args: argparse.Namespace) -> int:
         print_count_results(tree, total_files)
         return 0
     if args.command == "plot":
-        from ramanv2.core.config import InputConfig
         from ramanv2.data.plots.train import plot_train
 
         plot_train(profile, dataset_dir, InputConfig(bad_bands=spec.bad_bands))
