@@ -7,9 +7,8 @@ from __future__ import annotations
 from functools import lru_cache
 
 import numpy as np
-from scipy import sparse
+from scipy.linalg import solveh_banded
 from scipy.signal import savgol_filter
-from scipy.sparse.linalg import spsolve
 
 from .bad_bands import build_valid_mask, contiguous_valid_slices, normalize_bad_bands
 
@@ -21,36 +20,70 @@ BASELINE_POLY_DEGREE = 5
 
 
 @lru_cache(maxsize=32)
-def _build_baseline_penalty(length: int, lam: float):
-    """缓存相同谱长和惩罚系数对应的二阶差分稀疏矩阵。"""
-    difference = sparse.diags(
-        [1.0, -2.0, 1.0],
-        [0, 1, 2],
-        shape=(length - 2, length),
-        dtype=np.float64,
+def _build_baseline_penalty_band(length: int, lam: float) -> np.ndarray:
+    """缓存二阶差分惩罚矩阵 lam * (D^T D) 的上带状存储（供 solveh_banded 使用）。"""
+    if length < 3:
+        raise ValueError(f"基线拟合谱长至少需要 3 个点，当前为 {length}")
+    band = np.zeros((3, length), dtype=np.float64)
+    band[0, 2:] = 1.0
+    if length == 3:
+        band[1, 1] = -2.0
+        band[1, 2] = -2.0
+        band[2, 0] = 1.0
+        band[2, 1] = 4.0
+        band[2, 2] = 1.0
+    else:
+        band[1, 1] = -2.0
+        band[1, 2 : length - 1] = -4.0
+        band[1, length - 1] = -2.0
+        band[2, 0] = 1.0
+        band[2, 1] = 5.0
+        band[2, 2 : length - 2] = 6.0
+        band[2, length - 2] = 5.0
+        band[2, length - 1] = 1.0
+    band *= float(lam)
+    band.setflags(write=False)
+    return band
+
+
+def _solve_whittaker_system(
+    penalty_band: np.ndarray,
+    weights: np.ndarray,
+    values: np.ndarray,
+) -> np.ndarray:
+    """用对称正定五对角求解器解 (diag(w) + lam * D^T D) z = w * y。"""
+    upper_band = penalty_band.copy()
+    upper_band[2, :] += weights
+    return solveh_banded(
+        upper_band,
+        weights * values,
+        lower=False,
+        overwrite_ab=True,
+        overwrite_b=True,
+        check_finite=False,
     )
-    return (float(lam) * (difference.T @ difference)).tocsc()
 
 
-def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.01, niter: int = 10, valid_mask=None):
+def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15, valid_mask=None):
     """使用 AsLS 估计基线；坏波段可通过掩码完全排除。"""
-    length = len(spectrum)
-    penalty = _build_baseline_penalty(length, float(lam))
-    weights = np.ones(length)
+    values = np.asarray(spectrum, dtype=np.float64)
+    length = len(values)
+    penalty_band = _build_baseline_penalty_band(length, float(lam))
+    weights = np.ones(length, dtype=np.float64)
     if valid_mask is not None:
         valid_mask = np.asarray(valid_mask, dtype=bool)
         weights[~valid_mask] = 0.0
-        spectrum = np.where(valid_mask, spectrum, 0.0)
+        values = np.where(valid_mask, values, 0.0)
 
-    for _ in range(niter):
-        weight_matrix = sparse.diags(weights, 0)
-        baseline = spsolve((weight_matrix + penalty).tocsc(), weights * spectrum)
+    baseline = np.zeros(length, dtype=np.float64)
+    for _ in range(int(niter)):
+        baseline = _solve_whittaker_system(penalty_band, weights, values)
         if valid_mask is None:
-            weights = np.where(spectrum > baseline, p, 1 - p)
+            weights = np.where(values > baseline, p, 1 - p)
         else:
-            next_weights = np.zeros(length)
+            next_weights = np.zeros(length, dtype=np.float64)
             next_weights[valid_mask] = np.where(
-                spectrum[valid_mask] > baseline[valid_mask], p, 1 - p
+                values[valid_mask] > baseline[valid_mask], p, 1 - p
             )
             weights = next_weights
     return baseline
@@ -60,7 +93,7 @@ def airpls_baseline(spectrum, lam: float = 1e5, niter: int = 15, valid_mask=None
     """使用 airPLS 估计基线，迭代提高负残差位置的拟合权重。"""
     values = np.asarray(spectrum, dtype=np.float64)
     length = len(values)
-    penalty = _build_baseline_penalty(length, float(lam))
+    penalty_band = _build_baseline_penalty_band(length, float(lam))
     weights = np.ones(length, dtype=np.float64)
     if valid_mask is not None:
         valid_mask = np.asarray(valid_mask, dtype=bool)
@@ -71,8 +104,9 @@ def airpls_baseline(spectrum, lam: float = 1e5, niter: int = 15, valid_mask=None
         stop_scale = float(np.sum(np.abs(values)))
     stop_scale = max(stop_scale, 1e-12)
 
+    baseline = np.zeros(length, dtype=np.float64)
     for iteration in range(1, int(niter) + 1):
-        baseline = spsolve((sparse.diags(weights, 0) + penalty).tocsc(), weights * values)
+        baseline = _solve_whittaker_system(penalty_band, weights, values)
         residual = values - baseline
         negative_mask = residual < 0
         if valid_mask is not None:
@@ -103,7 +137,7 @@ def estimate_baseline(
     spectrum,
     method: str = "asls",
     lam: float = 1e5,
-    p: float = 0.01,
+    p: float = 0.005,
     niter: int = 15,
     valid_mask=None,
 ):

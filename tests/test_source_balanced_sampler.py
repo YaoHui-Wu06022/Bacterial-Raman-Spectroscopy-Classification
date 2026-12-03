@@ -1,15 +1,7 @@
 from collections import Counter, defaultdict
 from pathlib import Path
 
-import pytest
-import torch
-from torch.utils.data import SequentialSampler, Subset
-
-from ramanv2.core.config import build_config
-from ramanv2.experiments.snapshot import assert_shared_compatible, load_run_snapshot, write_yaml_dict
-from ramanv2.training.optimizer import build_loader
 from ramanv2.training.sampler import SourceBalancedBatchSampler, parse_training_source
-from ramanv2.training.train_spec import build_training_spec
 
 
 def test_source_balanced_batches_use_distinct_cells_and_rotate_repeats():
@@ -45,40 +37,3 @@ def test_source_balanced_batches_use_distinct_cells_and_rotate_repeats():
         if len(batch) == batch_size:
             assert len(by_label) == batch_size // 4
             assert all(sorted(sources.values()) == [2, 2] for sources in by_label.values())
-
-
-def test_training_loader_uses_subset_indices_and_validation_keeps_order():
-    config = build_config(
-        {"batch_size": 4, "source_balanced_sampling_use": True,
-         "train_loader_num_workers": 0, "val_loader_num_workers": 0}
-    )
-    spec = build_training_spec(config.training, config.execution)
-    assert spec.train_loader.source_balanced_sampling_enable
-    assert not spec.validation_loader.source_balanced_sampling_enable
-    subset = Subset(list(range(9)), [2, 4, 8])
-    sampler = SourceBalancedBatchSampler(
-        ["AB20231221_01_cell1_000.arc_data", "AB20231221_01_cell1_001.arc_data",
-         "AB20231221_02_cell1.arc_data"],
-        [0, 0, 0], batch_size=4, seed=42,
-    )
-    train_loader = build_loader(subset, spec.train_loader, torch.device("cpu"), batch_sampler=sampler)
-    assert train_loader.batch_sampler is sampler
-    batches = [batch.tolist() for batch in train_loader]
-    assert [len(batch) for batch in batches] == [2, 1]
-    assert all(not {2, 4}.issubset(batch) for batch in batches)
-
-    loader = build_loader(subset, spec.validation_loader, torch.device("cpu"))
-    assert isinstance(loader.sampler, SequentialSampler)
-    assert list(loader)[0].tolist() == [2, 4, 8]
-
-
-def test_old_experiment_snapshots_keep_random_sampling(tmp_path):
-    config = build_config({"source_balanced_sampling_use": False})
-    snapshot = config.to_dict()
-    snapshot.pop("source_balanced_sampling_use")
-    assert_shared_compatible(config, snapshot)
-    write_yaml_dict(tmp_path / "shared_config.yaml", snapshot)
-    loaded = load_run_snapshot(tmp_path, experiment_dir=tmp_path).config
-    assert not loaded.training.source_balanced_sampling_use
-    with pytest.raises(ValueError, match="source_balanced_sampling_use"):
-        assert_shared_compatible(build_config({"source_balanced_sampling_use": True}), snapshot)

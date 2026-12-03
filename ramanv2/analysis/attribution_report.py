@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.collections import PolyCollection
 
+from ramanv2.analysis.mean_band_importance import compute_mean_band_importance, write_mean_band_importance_plot
 from ramanv2.common.plotting import add_bad_band_spans, configure_matplotlib_fonts, shorten_class_names
 from ramanv2.spectra.normalize import normalize_spectrum
 from ramanv2.spectra.axis import estimate_gap_indices
@@ -23,6 +24,7 @@ def save_task_reports(
     class_names: tuple[str, ...],
     channel: np.ndarray,
     band: np.ndarray,
+    sample_counts: np.ndarray,
     mean_spectra: np.ndarray,
     layer_scores: dict[str, float],
     channel_names: tuple[str, ...],
@@ -32,6 +34,12 @@ def save_task_reports(
     separate_class_plots_enable: bool,
 ) -> None:
     """写入一个模型任务的通道、层和类别波段产物。"""
+    band = normalize_band_importance(band, row_norm)
+    x_label = "Wavenumber (cm$^{-1}$)"
+    if len(wavenumbers) != band.shape[1]:
+        wavenumbers = np.arange(band.shape[1])
+        bad_bands = ()
+        x_label = "Band index"
     write_channel_importance_plot(
         figure_dir / "channel_importance_IG.png",
         channel_names,
@@ -47,14 +55,19 @@ def save_task_reports(
         class_names,
         band,
         wavenumbers,
-        row_norm,
     )
     write_band_heatmap(
         figure_dir / "band_importance_heatmap.png",
         class_names,
         band,
         wavenumbers,
-        row_norm,
+    )
+    summary = compute_mean_band_importance(wavenumbers, band[sample_counts > 0])
+    write_mean_band_importance_plot(
+        figure_dir / "mean_band_importance.png",
+        wavenumbers,
+        summary,
+        x_label=x_label,
     )
     if separate_class_plots_enable:
         save_class_band_heatmaps(
@@ -65,7 +78,6 @@ def save_task_reports(
             mean_spectra,
             wavenumbers,
             bad_bands,
-            row_norm,
         )
 
 
@@ -110,16 +122,12 @@ def write_band_csv(
     class_names,
     values: np.ndarray,
     wavenumbers: np.ndarray,
-    row_norm: str,
 ) -> None:
-    """以类别、波段索引、波数和归因值保存逐点 IG 结果。"""
-    normalized = normalize_band_importance(values, row_norm)
-    if len(wavenumbers) != normalized.shape[1]:
-        wavenumbers = np.arange(normalized.shape[1])
+    """以类别、波段索引、波数和归因值保存已归一化的逐点 IG 结果。"""
     with output_path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(["class", "band_index", "wavenumber", "importance"])
-        for name, row in zip(class_names, normalized):
+        for name, row in zip(class_names, values):
             writer.writerows(
                 (name, index, float(wavenumbers[index]), float(value))
                 for index, value in enumerate(row)
@@ -141,14 +149,10 @@ def normalize_band_importance(values: np.ndarray, row_norm: str) -> np.ndarray:
 def write_band_heatmap(
     output_path: Path,
     class_names,
-    importance: np.ndarray,
+    values: np.ndarray,
     wavenumbers: np.ndarray,
-    row_norm: str,
 ) -> None:
     """以类别为行、波数为列的归因热图，便于横向比较各类关注的波段。"""
-    values = normalize_band_importance(importance, row_norm)
-    if len(wavenumbers) != values.shape[1]:
-        wavenumbers = np.arange(values.shape[1])
     figure, axis = plt.subplots(figsize=(12, max(2.4, len(class_names) * 0.6)))
     image = axis.imshow(
         values,
@@ -178,17 +182,12 @@ def save_class_band_heatmaps(
     figure_dir: Path,
     file_prefix: str,
     class_names,
-    importance: np.ndarray,
+    values: np.ndarray,
     mean_spectra: np.ndarray,
     wavenumbers: np.ndarray,
     bad_bands,
-    row_norm: str,
 ) -> None:
     """按类别保存带波数轴、坏区和颜色归因填充的单谱图。"""
-    values = normalize_band_importance(importance, row_norm)
-    if len(wavenumbers) != values.shape[1]:
-        wavenumbers = np.arange(values.shape[1])
-        bad_bands = ()
     for class_name, row, spectrum in zip(class_names, values, mean_spectra):
         output_path = figure_dir / f"{file_prefix}__{_build_class_plot_name(class_name)}.png"
         write_class_band_heatmap(

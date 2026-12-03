@@ -223,9 +223,9 @@ def _yaml_ready(value: Any) -> Any:
 class DataBuildConfig:
     """描述常规数据集从 init 到 train/test 的固定清洗参数。"""
 
-    baseline_method: str = "airPLS"
+    baseline_method: str = "AsLS"
     baseline_lam: float = 1e5
-    baseline_asls_p: float = 0.01
+    baseline_asls_p: float = 0.005
     baseline_max_iter: int = 15
     baseline_fit_min: float = 200.0
     baseline_fit_max: float = 2000.0

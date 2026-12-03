@@ -93,12 +93,16 @@ def build_plot_axis(config: PrefixPlotConfig) -> np.ndarray:
     ).astype(np.float32)
 
 
-def _resolve_plot_cache_dir(init_dir: Path, config: PrefixPlotConfig) -> Path:
-    """返回中位谱缓存目录；按绘图参数分桶，并与图片输出目录解耦。"""
-    digest = hashlib.sha256(
+def _build_plot_config_digest(config: PrefixPlotConfig) -> str:
+    """按渲染版本、输入轴和基线清洗参数生成稳定的配置摘要。"""
+    return hashlib.sha256(
         repr((PLOT_RENDER_VERSION, config.input, config.cleaning)).encode("utf-8")
     ).hexdigest()[:12]
-    return Path(init_dir).resolve().parent / PLOT_CACHE_DIR_NAME / digest
+
+
+def _resolve_plot_cache_dir(init_dir: Path, config: PrefixPlotConfig) -> Path:
+    """返回中位谱缓存目录；按绘图参数分桶，并与图片输出目录解耦。"""
+    return Path(init_dir).resolve().parent / PLOT_CACHE_DIR_NAME / _build_plot_config_digest(config)
 
 
 def _load_folder_median_cache(
@@ -281,8 +285,11 @@ def build_folder_median_curves(
     return curves
 
 
-def read_plot_state(path: Path) -> dict[tuple[str, str], object]:
-    """读取前缀图的上次文件夹和内容摘要状态。"""
+def read_plot_state(
+    path: Path,
+    render_version: str = PLOT_RENDER_VERSION,
+) -> dict[tuple[str, str], object]:
+    """读取前缀图的上次文件夹和内容摘要状态，仅保留匹配渲染版本的记录。"""
     if not path.is_file():
         return {}
     with path.open("r", encoding="utf-8-sig", newline="") as file:
@@ -296,7 +303,7 @@ def read_plot_state(path: Path) -> dict[tuple[str, str], object]:
             if row.get("genus")
             and row.get("folder")
             and row.get("prefix")
-            and row.get("render_version") == PLOT_RENDER_VERSION
+            and row.get("render_version") == render_version
         }
 
 
@@ -309,7 +316,11 @@ def write_plot_state(path: Path, rows: list[dict[str, str]]) -> None:
         writer.writerows(sorted(rows, key=lambda row: (row["genus"], row["folder"])))
 
 
-def build_plot_state(folders: list[Path], root_dir: Path | None = None) -> list[dict[str, str]]:
+def build_plot_state(
+    folders: list[Path],
+    root_dir: Path | None = None,
+    render_version: str = PLOT_RENDER_VERSION,
+) -> list[dict[str, str]]:
     """整理文件夹前缀和文件摘要，用于增量更新总览图。"""
     rows = []
     for folder in folders:
@@ -326,7 +337,7 @@ def build_plot_state(folders: list[Path], root_dir: Path | None = None) -> list[
                 "prefix": parse_folder_prefix(folder.name),
                 "file_count": str(file_count),
                 "file_signature": file_signature,
-                "render_version": PLOT_RENDER_VERSION,
+                "render_version": render_version,
             }
         )
     return rows
@@ -447,11 +458,12 @@ def build_prefix_plots(
     figure_dir = Path(output_dir).resolve()
     depth = hierarchy.directory_depth if hierarchy is not None else 1
     folders = iter_init_folders(input_dir, depth)
-    state = build_plot_state(folders, input_dir)
+    render_version = f"{PLOT_RENDER_VERSION}:{_build_plot_config_digest(plot_config)}"
+    state = build_plot_state(folders, input_dir, render_version=render_version)
     signatures = {(row["genus"], row["folder"]): row["file_signature"] for row in state}
     cache_root = _resolve_plot_cache_dir(input_dir, plot_config)
     _prune_plot_cache_buckets(cache_root)
-    prior = read_plot_state(figure_dir / "prefix_plot_state.csv")
+    prior = read_plot_state(figure_dir / "prefix_plot_state.csv", render_version=render_version)
     changed = build_changed_plot_groups(state, prior)
     axis = build_plot_axis(plot_config)
     grouped = {}

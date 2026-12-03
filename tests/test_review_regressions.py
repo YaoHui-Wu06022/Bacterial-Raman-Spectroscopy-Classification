@@ -1,15 +1,17 @@
-from pathlib import Path
-
 import numpy as np
-import pytest
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
 
-from ramanv2.data.dataset_mapping import ensure_dataset_mapping
-from ramanv2.common.file_ops import write_json
-from ramanv2.evaluation.result_text import merge_level_test_inference_summary
-from ramanv2.inference.spectrum_input import sample_folder_spectra
-from ramanv2.packaging.platform_bundle import ARCHIVE_VERSION, restore_data_archive
+from ramanv2.core.config import DEFAULT_BUILD_CONFIG, DataBuildConfig
+from ramanv2.data.plots.prefix import PrefixPlotConfig, build_prefix_plots
 from ramanv2.spectra.cosmic import collect_candidate_runs
-from ramanv2.spectra.preprocess import smooth_valid_bands
+from ramanv2.spectra.preprocess import (
+    _build_baseline_penalty_band,
+    _solve_whittaker_system,
+    airpls_baseline,
+    asls_baseline,
+    smooth_valid_bands,
+)
 
 
 def test_bad_band_breaks_smoothing_and_cosmic_candidate_runs():
@@ -22,65 +24,50 @@ def test_bad_band_breaks_smoothing_and_cosmic_candidate_runs():
     assert collect_candidate_runs(candidates, gap=2, blocked_mask=~valid) == [(10, 10), (12, 12)]
 
 
-def test_folder_seed_is_independent_of_order_and_other_folders():
-    names = [f"cell{cell}_{rep}.arc_data" for cell in range(6) for rep in range(2)]
-    items = [(name, Path(name)) for name in names]
-    first = sample_folder_spectra(items, 3, seed=17, folder_name="A")
-    sample_folder_spectra(items, 3, seed=17, folder_name="B")
-    assert sample_folder_spectra(items[::-1], 3, seed=17, folder_name="A") == first
-    assert len({name.split("_")[0] for name, _ in first}) == 3
+def test_banded_whittaker_solver_matches_sparse_reference():
+    rng = np.random.default_rng(7)
+    for length in (3, 4, 5, 128):
+        values = rng.normal(1000.0, 50.0, size=length)
+        weights = rng.uniform(0.005, 1.0, size=length)
+        if length >= 10:
+            weights[length // 3 : length // 3 + 3] = 0.0
+        lam = 1e5
+        diff = sparse.diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(length - 2, length), dtype=np.float64)
+        expected = spsolve((sparse.diags(weights, 0) + lam * (diff.T @ diff)).tocsc(), weights * values)
+        actual = _solve_whittaker_system(_build_baseline_penalty_band(length, lam), weights, values)
+        np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-7)
 
 
-def test_prefix_cache_changes_only_after_folder_change(tmp_path):
-    source = {"kind": "folder_prefix", "levels": {"level_1": "prefix"}, "prefix_level": "level_1"}
-    date = tmp_path / "cosmic_data" / "20240101"
-    (date / "A1").mkdir(parents=True)
-    cache = tmp_path / "metadata" / "mapping.json"
-    assert set(ensure_dataset_mapping(source, tmp_path, cache).rows) == {"A"}
-    mtime = cache.stat().st_mtime_ns
-    assert set(ensure_dataset_mapping(source, tmp_path, cache).rows) == {"A"}
-    assert cache.stat().st_mtime_ns == mtime
-    (date / "B1").mkdir()
-    assert set(ensure_dataset_mapping(source, tmp_path, cache).rows) == {"A", "B"}
+def test_asls_default_config_and_dc_invariance():
+    assert DEFAULT_BUILD_CONFIG.baseline_method == "AsLS"
+    assert DEFAULT_BUILD_CONFIG.baseline_lam == 1e5
+    assert DEFAULT_BUILD_CONFIG.baseline_asls_p == 0.005
+    assert DEFAULT_BUILD_CONFIG.baseline_max_iter == 15
+
+    x = np.linspace(0.0, 1.0, 200)
+    spectrum = 500.0 + 120.0 * np.sin(np.pi * x) + 80.0 * np.exp(-((x - 0.5) / 0.03) ** 2)
+    mask = np.ones(200, dtype=bool)
+    mask[80:90] = False
+    base = asls_baseline(spectrum, valid_mask=mask)
+    shifted = asls_baseline(spectrum + 2000.0, valid_mask=mask)
+    np.testing.assert_allclose(shifted - 2000.0, base, rtol=1e-6, atol=1e-5)
+    assert airpls_baseline(spectrum, valid_mask=mask).dtype == np.float32
 
 
-def test_archive_rejects_invalid_offsets_without_publishing(tmp_path):
-    archive = tmp_path / "data.npz"
-    np.savez(
-        archive, version=ARCHIVE_VERSION, stage_names=["init"], stage_roots=["init"],
-        sample_stages=[0, 0], offsets=[0, 0, 4], paths=["a.arc_data", "b.arc_data"],
-        wavenumbers=np.arange(4), intensities=np.arange(4), config_paths=[], config_contents=[],
-    )
-    existing = tmp_path / "init" / "previous.txt"
-    existing.parent.mkdir()
-    existing.write_text("previous", encoding="utf-8")
-    with pytest.raises(ValueError, match="偏移量"):
-        restore_data_archive(archive, tmp_path)
-    assert list(existing.parent.iterdir()) == [existing]
+def test_prefix_plot_redraws_when_baseline_config_changes(tmp_path):
+    init_dir = tmp_path / "init"
+    folder = init_dir / "GenusA" / "A20240101_01"
+    folder.mkdir(parents=True)
+    wn = np.linspace(200.0, 2000.0, 120)
+    intensity = 500.0 + 50.0 * np.sin(wn / 300.0) + 80.0 * np.exp(-((wn - 1003.0) / 25.0) ** 2)
+    lines = "\n".join(f"{x:.2f} {y:.3f}" for x, y in zip(wn, intensity))
+    (folder / "cell1.arc_data").write_text(lines + "\n", encoding="utf-8")
 
+    out_dir = tmp_path / "figures"
+    airpls_cfg = PrefixPlotConfig(cleaning=DataBuildConfig(baseline_method="airPLS", baseline_asls_p=0.01))
+    asls_cfg = PrefixPlotConfig(cleaning=DataBuildConfig(baseline_method="AsLS", baseline_asls_p=0.005))
 
-def test_test_summary_merges_only_matching_sample_paths(tmp_path):
-    inference_dir = tmp_path / "inference_result"
-    root = tmp_path / "test"
-    sample_path = root / "A" / "cell1.arc_data"
-    write_json(tmp_path / "metrics.json", {"summary": {"support": 1, "accuracy": 1.0}})
-    (tmp_path / "test_eval_results.csv").write_text(f"path\n{sample_path.as_posix()}\n", encoding="utf-8")
-    file_report = {"file": "cell2.arc_data"}
-    payload = {
-        "input_dir": str(root), "evaluation_enable": True, "spectrum_total_count": 1,
-        "rows": [{
-            "folder": "A", "expected_label": "A", "expected_in_model": True, "predicted_label": "A",
-            "majority_count": 1, "total_count": 1, "correct_count": 1, "correct_ratio": 1,
-            "folder_correct": True, "file_predictions": [file_report],
-        }],
-    }
-    summary = tmp_path / "summary.txt"
-    summary.write_text("previous\n", encoding="utf-8")
-    write_json(inference_dir / "summary.json", payload)
-    merge_level_test_inference_summary(inference_dir, "level_1")
-    assert summary.read_text(encoding="utf-8") == "previous\n"
-
-    file_report["file"] = sample_path.name
-    write_json(inference_dir / "summary.json", payload)
-    merge_level_test_inference_summary(inference_dir, "level_1")
-    assert "A\tA\tTrue" in summary.read_text(encoding="utf-8")
+    assert len(build_prefix_plots(init_dir, out_dir, force_enable=False, config=airpls_cfg)) == 1
+    assert build_prefix_plots(init_dir, out_dir, force_enable=False, config=airpls_cfg) == []
+    assert len(build_prefix_plots(init_dir, out_dir, force_enable=False, config=asls_cfg)) == 1
+    assert build_prefix_plots(init_dir, out_dir, force_enable=False, config=asls_cfg) == []

@@ -239,6 +239,7 @@ def _analyze_task(
         task.class_names,
         result.channel_importance,
         result.band_importance,
+        result.sample_counts,
         result.mean_spectra,
         layer_scores,
         _resolve_channel_names(context.input_spec),

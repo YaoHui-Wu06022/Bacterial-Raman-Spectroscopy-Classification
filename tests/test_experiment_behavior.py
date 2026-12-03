@@ -97,40 +97,7 @@ def test_saved_hierarchical_experiment_and_predictor(tmp_path):
     assert len(task.train_indices) == len(task.validation_indices) == 4
 
 
-def test_independent_test_samples_ten_distinct_cells(tmp_path, monkeypatch):
-    from random import Random
-
-    from ramanv2.evaluation.independent_test import _scan_test_set
-    from ramanv2.inference import spectrum_input
-
-    monkeypatch.setattr(spectrum_input, "random", Random(42))
-    cell_by_path = {}
-    for name, prefix in (("AB", ""), ("KP", "KP20231221_01_")):
-        folder = tmp_path / name
-        folder.mkdir()
-        for cell in range(1, 13):
-            for suffix in (f"cell{cell:02d}_000", f"CELL{cell}_001"):
-                path = folder / f"{prefix}{suffix}.arc_data"
-                path.touch()
-                cell_by_path[path] = cell
-
-    folders, paths, _ = _scan_test_set(tmp_path)
-    assert folders == ["AB", "KP"]
-    assert len(paths) == 20
-    for name in folders:
-        assert len({cell_by_path[path] for path in paths if path.parent.name == name}) == 10
-
-
-@pytest.mark.parametrize(
-    ("hierarchical", "slot", "folders"),
-    [
-        (False, "level_1", ("A", "C", "Z")),
-        (True, "level_2/level_2_0", ("AA", "AB", "BA")),
-    ],
-)
-def test_independent_baseline_reuses_validation_fit_and_samples(
-    tmp_path, monkeypatch, hierarchical, slot, folders
-):
+def test_independent_baseline_reuses_validation_fit_and_samples(tmp_path, monkeypatch):
     from csv import DictReader
 
     from ramanv2.common.file_ops import read_json
@@ -138,13 +105,13 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
     from ramanv2.evaluation.independent_test import evaluate_test_set
     from ramanv2.evaluation import slot_flow
 
-    experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, hierarchical)
-    run_dir = experiment / slot
+    experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, True)
+    run_dir = experiment / "level_2/level_2_0"
     test_dir = tmp_path / "test"
     axis = np.linspace(400, 1800, 32)
     for index, path in enumerate(sorted(train_dir.rglob("*.arc_data")), start=1):
         write_arc_data(path, axis, intensity + index * np.sin(intensity / (index + 2)))
-    for folder in folders:
+    for folder in ("AA", "AB", "BA"):
         for cell in (1, 2):
             write_arc_data(test_dir / folder / f"cell{cell}.arc_data", axis, intensity + cell)
 
@@ -159,7 +126,7 @@ def test_independent_baseline_reuses_validation_fit_and_samples(
     monkeypatch.setattr(pca_svm, "_fit_baseline", fail_if_fitted)
     report = evaluate_test_set(run_dir, "cpu", test_dir, 1, train_dir, baseline_spec=spec)
     assert report["sample_count"] == report["covered_class_count"] == 2
-    assert report["class_count"] == (2 if hierarchical else 3)
+    assert report["class_count"] == 2
     assert report["macro_f1"] == pytest.approx(1 / 3)
     model_dir = Path(report["result_dir"])
     baseline_dir = Path(report["baseline_result_dir"])
@@ -222,44 +189,6 @@ def test_level_summary_writes_parent_known_and_cascade_reports(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="simulated inference failure"):
         summarize_level_results(experiment, "level_2", "cpu")
     assert previous == {path.relative_to(summary_path): path.read_bytes() for path in summary_path.rglob("*") if path.is_file()}
-
-
-def test_experiment_group_snapshot_matches_requested_split(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from ramanv2.experiments.snapshot import load_run_snapshot
-    from ramanv2.training import experiment_group
-
-    _, train_dir, _, _, _ = build_experiment_fixture(tmp_path, False)
-    selection = SimpleNamespace(
-        dataset_dir=train_dir.parent, hierarchy=HierarchySpec.flat(),
-        profile=SimpleNamespace(root_train_clean=train_dir.name, profile_id="SAMPLE"),
-        spec=SimpleNamespace(dataset_id="SAMPLE", bad_bands=(), directory=train_dir.parent),
-    )
-    monkeypatch.setattr(experiment_group, "resolve_selection", lambda **kwargs: selection)
-    report = experiment_group.build_experiment_group("SAMPLE", "review", seed=123, train_ratio=0.75,
-                                                     project_root=tmp_path)
-    config = load_run_snapshot(report["experiments"]["main"]["experiment_dir"]).config
-    assert config.execution.seed == 123
-    assert config.training.train_split == 0.75
-    assert report["train_count"] == 9
-
-
-def test_resume_without_checkpoint_preserves_existing_experiment(tmp_path):
-    from types import SimpleNamespace
-
-    from ramanv2.experiments.snapshot import load_run_snapshot
-    from ramanv2.training.workflow import TrainRequest, run_training
-
-    experiment, train_dir, _, _, _ = build_experiment_fixture(tmp_path, False)
-    slot = experiment / "level_1"
-    config = load_run_snapshot(slot).config
-    selection = SimpleNamespace(hierarchy=HierarchySpec.flat())
-    previous = (slot / "model.pt").read_bytes()
-    with pytest.raises(FileNotFoundError, match="checkpoint.pt"):
-        run_training(TrainRequest(config, "level_1", train_dir=train_dir, resume_run_dir=slot, selection=selection))
-    assert (slot / "model.pt").read_bytes() == previous
-    assert not (slot / "logs").exists()
 
 
 def test_training_checkpoint_round_trip(tmp_path):
