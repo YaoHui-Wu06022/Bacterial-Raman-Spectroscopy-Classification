@@ -56,8 +56,9 @@ def select_balanced_task_sample_indices(
     split_name: str,
     total_limit: int,
     max_per_class: int,
+    seed: int,
 ) -> np.ndarray:
-    """在预处理前按类别均衡抽取样本索引，避免处理未参与 IG 的全部光谱。"""
+    """在预处理前按类别均衡随机抽取样本索引；固定 seed 保证可复现。"""
     if total_limit < 1:
         raise ValueError("归因样本总数上限必须至少为 1")
     if max_per_class < 1:
@@ -82,13 +83,14 @@ def select_balanced_task_sample_indices(
     if class_ids.size > total_limit:
         raise ValueError("归因样本总数上限小于实际类别数")
     quota = min(max_per_class, total_limit // class_ids.size)
-    selected_positions = np.sort(np.concatenate(
-        [
-            valid_positions[np.flatnonzero(valid_labels == class_id)[:quota]]
-            for class_id in class_ids
-        ]
-    ))
-    return np.asarray(source_indices[selected_positions], dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    selected_positions = []
+    for class_id in class_ids:
+        positions = valid_positions[np.flatnonzero(valid_labels == class_id)]
+        selected_positions.append(
+            rng.choice(positions, size=min(quota, positions.size), replace=False)
+        )
+    return np.asarray(source_indices[np.sort(np.concatenate(selected_positions))], dtype=np.int64)
 
 
 def compute_integrated_gradients(

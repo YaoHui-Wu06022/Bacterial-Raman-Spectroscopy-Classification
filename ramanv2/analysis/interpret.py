@@ -229,6 +229,7 @@ def _analyze_task(
         config.attribution_split,
         limit,
         config.max_per_class,
+        context.config.execution.seed,
     )
     inputs, labels = collect_task_inputs(
         context,
