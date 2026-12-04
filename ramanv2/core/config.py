@@ -110,7 +110,7 @@ class TrainingConfig:
     decay_start_ratio: float = 0.6
     # Focal 损失、类别难度 EMA 与早停评分。
     gamma: float = 1.2
-    parent_loss_weight: float = 0.2
+    parent_loss_weight: float = 0.1
     use_ema: bool = True
     ema_alpha: float = 0.9
     ema_start_epoch: int = 1
