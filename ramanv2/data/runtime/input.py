@@ -64,12 +64,14 @@ def build_model_input(
 ) -> torch.Tensor:
     """将单条原始强度谱转换为 ``[C, L]`` 模型输入张量。"""
     values = np.asarray(raw_intensity, dtype=np.float32)
+    segment_bounds = input_spec.segment_bounds or ((0, values.size),)
     if augmentation_enable:
         if augmentation_spec is None:
             raise ValueError("启用增强时必须提供 AugmentationSpec")
-        values = augment_raw_spectrum(values, augmentation_spec)
+        values = augment_raw_spectrum(
+            values, augmentation_spec, step_cm=input_spec.step_cm, segment_bounds=segment_bounds,
+        )
     values = values.copy()
-    segment_bounds = input_spec.segment_bounds or ((0, values.size),)
 
     normalized = normalize_spectrum(values, input_spec.norm_method)
     channels = [torch.as_tensor(normalized, dtype=torch.float32, device=device)]

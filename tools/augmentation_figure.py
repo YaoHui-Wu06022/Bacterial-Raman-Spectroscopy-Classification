@@ -22,25 +22,30 @@ from ramanv2.common.plotting import (  # noqa: E402
     apply_canvas,
     plot_with_bad_band_breaks,
 )
-from ramanv2.core.config import TrainingConfig  # noqa: E402
+from ramanv2.core.config import DEFAULT_BUILD_CONFIG, InputConfig, TrainingConfig  # noqa: E402
+from ramanv2.core.input_spec import build_input_spec, build_preprocess_kwargs  # noqa: E402
 from ramanv2.data.runtime.augmentation import (  # noqa: E402
-    PIECEWISE_GAIN_STD,
-    build_random_segments,
-    augment_axis_warp,
-    augment_piecewise_gain,
+    augment_axis_shift,
+    augment_smooth_gain,
     augment_strong_baseline,
     augment_weak_baseline,
 )
+from ramanv2.data.runtime.input import InputPreprocessor  # noqa: E402
+from ramanv2.spectra.axis import build_wn_ref  # noqa: E402
 from ramanv2.spectra.preprocess import preprocess_single_spectrum  # noqa: E402
 
 DEFAULT_DATASET_DIR = REPO_ROOT / "dataset" / "病原菌"
-DEFAULT_SAMPLE = "Acinetobacter/AB20231212_01/cell16_Area01_000.arc_data"
+DEFAULT_SAMPLE = "Acinetobacter/AB20240426_01/cell10_Area01_000.arc_data"
 DEFAULT_OUT_ROOT = REPO_ROOT / "output" / "augmentation_study"
 
-CUT_MIN = 400.0
-CUT_MAX = 1800.0
-TARGET_POINTS = 1024
 BAD_BAND = (900.0, 940.0)
+INPUT_CONFIG = InputConfig(bad_bands=(BAD_BAND,))
+INPUT_SPEC = build_input_spec(INPUT_CONFIG)
+PREPROCESS_OPTIONS = build_preprocess_kwargs(
+    INPUT_CONFIG,
+    DEFAULT_BUILD_CONFIG,
+    build_wn_ref(INPUT_CONFIG.cut_min, INPUT_CONFIG.cut_max, INPUT_CONFIG.target_points),
+)
 DRAW_COUNT = 12
 
 FIGURE_DPI = 120
@@ -60,23 +65,9 @@ MIXUP_COUNT = 6
 
 
 def _preprocess_spectrum(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """按训练口径把一条原始谱处理到 1024 点强度域，供审图叠加使用。"""
+    """按当前病原菌训练口径预处理光谱，供审图叠加使用。"""
     wavenumbers, raw = read_arc_data(path)
-    axis, values = preprocess_single_spectrum(
-        wavenumbers,
-        raw,
-        CUT_MIN,
-        CUT_MAX,
-        np.linspace(CUT_MIN, CUT_MAX, TARGET_POINTS),
-        (),
-        1e5,
-        0.01,
-        15,
-        baseline_fit_min=200.0,
-        baseline_fit_max=2000.0,
-        baseline_method="airPLS",
-    )
-    return axis, values
+    return preprocess_single_spectrum(wavenumbers, raw, **PREPROCESS_OPTIONS)
 
 
 def _load_corrected_spectrum(dataset_dir: Path, sample_id: str) -> tuple[np.ndarray, np.ndarray]:
@@ -98,13 +89,12 @@ def _load_class_partners(dataset_dir: Path, sample_id: str) -> list[np.ndarray]:
 
 
 def _build_perturbations() -> list[tuple[str, object]]:
-    def draw_gain(items: np.ndarray) -> np.ndarray:
-        segments = build_random_segments(items.size, 60, 180)
-        return augment_piecewise_gain(items, segments, PIECEWISE_GAIN_STD)
+    def draw_shift(items: np.ndarray) -> np.ndarray:
+        return augment_axis_shift(items, INPUT_SPEC.step_cm, INPUT_SPEC.segment_bounds)
 
     return [
-        ("A  Piecewise gain", draw_gain),
-        ("B  Axis warp", augment_axis_warp),
+        ("A  Smooth gain", augment_smooth_gain),
+        ("B  Raman shift", draw_shift),
         ("C  Weak baseline", augment_weak_baseline),
         ("D  Strong baseline", augment_strong_baseline),
     ]
@@ -157,9 +147,14 @@ def build_perturbation_figure(
 
 
 def build_mixup_figure(dataset_dir: Path, sample_id: str, out_dir: Path) -> Path:
-    """同标签 mixup 单独一张：多条与同类谱按 Beta 权重混合的结果叠加。"""
+    """在模型输入的主通道上，展示归一化后按 Beta 权重混合的结果。"""
     axis, values = _load_corrected_spectrum(dataset_dir, sample_id)
-    partners = _load_class_partners(dataset_dir, sample_id)
+    preprocessor = InputPreprocessor(INPUT_SPEC, "cpu")
+    values = preprocessor.preprocess_intensity(values)[0, 0].numpy()
+    partners = [
+        preprocessor.preprocess_intensity(items)[0, 0].numpy()
+        for items in _load_class_partners(dataset_dir, sample_id)
+    ]
     alpha = float(TrainingConfig().mixup_alpha)
     figure, panel = plt.subplots(figsize=MIXUP_SIZE)
     _prepare_panel(panel)
@@ -176,10 +171,10 @@ def build_mixup_figure(dataset_dir: Path, sample_id: str, out_dir: Path) -> Path
             linewidth=1.2,
             alpha=0.75,
         )
-    panel.set_title("Same-class mixup (batch)", loc="left", fontsize=12)
+    panel.set_title("Same-class mixup (base channel)", loc="left", fontsize=12)
     panel.set_xlim(float(axis.min()), float(axis.max()))
     panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=10)
-    panel.set_ylabel("intensity", fontsize=10)
+    panel.set_ylabel("SNV intensity", fontsize=10)
     figure.tight_layout()
     out_dir.mkdir(parents=True, exist_ok=True)
     output_path = out_dir / "augmentation_mixup.png"

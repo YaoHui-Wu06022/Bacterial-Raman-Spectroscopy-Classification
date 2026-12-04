@@ -1,6 +1,7 @@
 import ast
 import importlib
 import json
+import os
 from graphlib import TopologicalSorter
 from pathlib import Path
 from zipfile import ZipFile
@@ -9,8 +10,10 @@ import numpy as np
 import pytest
 
 from ramanv2.cli.main import main
+from ramanv2.common.file_ops import write_json
 from ramanv2.data.arc_data import read_arc_data, write_arc_data
 from ramanv2.data.datasets import write_dataset_config
+from ramanv2.data.profiles import resolve_selection
 from ramanv2.packaging.platform_bundle import build_platform_bundle, restore_data_archive
 from ramanv2.spectra.affine import evaluate_pseudo_voigt
 from ramanv2.spectra.cosmic import FolderCosmicOptions, remove_folder_cosmic_rays
@@ -72,7 +75,9 @@ def test_spectrum_kernels_match_reference():
     np.testing.assert_allclose(peaks, [1.29419394, 11., 1.29419394])
 
 
-def test_archive_round_trip_with_unicode_data_root(tmp_path):
+def test_archive_round_trip_with_unicode_data_root(tmp_path, monkeypatch):
+    from ramanv2.packaging import platform_bundle
+
     bundle_root = tmp_path / "bundle_source"
     source_package = bundle_root / "ramanv2"
     source_package.mkdir(parents=True)
@@ -83,7 +88,8 @@ def test_archive_round_trip_with_unicode_data_root(tmp_path):
     for stage in ("init", "init_test"):
         write_arc_data(dataset / stage / "A" / "cell1.arc_data", axis, axis + 1)
 
-    bundle = build_platform_bundle("PB", tmp_path / "archives", bundle_root)
+    bundle_base = tmp_path / "archives"
+    bundle = build_platform_bundle("PB", bundle_base / "20261204_01", bundle_root)
     with ZipFile(bundle["package_archive"]["output_path"]) as archive:
         assert archive.namelist() == ["ramanv2/__init__.py"]
     restore_root = tmp_path / "restored"
@@ -94,6 +100,119 @@ def test_archive_round_trip_with_unicode_data_root(tmp_path):
     for stage in ("init", "init_test"):
         data = read_arc_data(restored / stage / "A" / "cell1.arc_data")
         np.testing.assert_array_equal(data, np.stack([axis, axis + 1]))
+
+    # Unchanged rebuild should reuse previous data.npz without reading any .arc_data file
+    read_calls: list[Path] = []
+    real_read = platform_bundle.read_arc_data
+
+    def tracked_read(path):
+        read_calls.append(Path(path))
+        return real_read(path)
+
+    monkeypatch.setattr(platform_bundle, "read_arc_data", tracked_read)
+    build_platform_bundle("PB", bundle_base / "20261204_02", bundle_root)
+    assert read_calls == []
+
+    # Modifying one file should only re-read that single file and still restore accurately
+    write_arc_data(dataset / "init" / "A" / "cell2.arc_data", axis, axis + 5)
+    updated = build_platform_bundle("PB", bundle_base / "20261204_03", bundle_root)
+    assert [path.name for path in read_calls] == ["cell2.arc_data"]
+    restore_updated = tmp_path / "restored_updated"
+    restore_data_archive(updated["data_archive"]["output_path"], restore_updated)
+    restored2 = restore_updated / dataset.relative_to(bundle_root)
+    np.testing.assert_array_equal(read_arc_data(restored2 / "init" / "A" / "cell2.arc_data"), np.stack([axis, axis + 5]))
+
+
+def test_taxonomy_archive_loads_without_mapping_cache(tmp_path):
+    root = tmp_path / "project"
+    package = root / "ramanv2"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    dataset = root / "dataset" / "fixture"
+    write_dataset_config(
+        dataset, "Fixture", [], dataset_id="PB",
+        label_source={"kind": "json", "file": "taxonomy.json"},
+        hierarchy={"levels": ["genus", "species"], "directories": ["genus"]},
+    )
+    taxonomy = write_json(dataset / "taxonomy.json", {
+        "version": 3,
+        "levels": ["genus", "species"],
+        "prefix_level": "species",
+        "grouping_key": "genus",
+        "rows": {"ABC": {"genus": "Example", "species": "ABC"}},
+    })
+    axis = np.arange(4, dtype=np.float32)
+    write_arc_data(dataset / "init" / "Example" / "ABC20261204_01" / "cell1.arc_data", axis, axis + 1)
+    stale = write_json(dataset / ".raman_pipeline" / "dataset_mapping.json", {"rows": {}})
+
+    bundle = build_platform_bundle("PB", tmp_path / "bundle", root)
+    restore_root = tmp_path / "restored"
+    restore_data_archive(bundle["data_archive"]["output_path"], restore_root)
+
+    restored = restore_root / dataset.relative_to(root)
+    assert (restored / "taxonomy.json").read_bytes() == taxonomy.read_bytes()
+    assert not (restored / stale.relative_to(dataset)).exists()
+    before = resolve_selection("PB", project_root=root).hierarchy
+    after = resolve_selection("PB", project_root=restore_root).hierarchy
+    assert before.signature() == after.signature()
+    assert after.init_relative_dir("ABC20261204_01") == Path("Example")
+    (restored / "taxonomy.json").unlink()
+    with pytest.raises(FileNotFoundError, match="taxonomy.json"):
+        resolve_selection("PB", project_root=restore_root)
+
+
+def test_archive_reuse_is_scoped_to_source_root(tmp_path):
+    axis = np.arange(4, dtype=np.float32)
+    bundle_base = tmp_path / "archives"
+    for index in (1, 2):
+        root = tmp_path / f"project{index}"
+        package = root / "ramanv2"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        dataset = root / "dataset" / "sample"
+        write_dataset_config(dataset, "Fixture", [], dataset_id="PB", is_default=True)
+        spectrum = dataset / "init" / "A" / "cell1.arc_data"
+        write_arc_data(spectrum, axis, axis + index)
+        os.utime(spectrum, ns=(1_700_000_000_000_000_000,) * 2)
+        stats = spectrum.stat()
+        if index == 1:
+            first_stamp = (stats.st_size, stats.st_mtime_ns)
+        else:
+            assert (stats.st_size, stats.st_mtime_ns) == first_stamp
+        bundle = build_platform_bundle("PB", bundle_base / str(index), root)
+        with np.load(bundle["data_archive"]["output_path"], allow_pickle=False) as archive:
+            np.testing.assert_array_equal(archive["intensities"], axis + index)
+
+
+@pytest.mark.parametrize("add_spectrum", [False, True])
+def test_archive_rebuilds_if_cached_payload_is_invalid(tmp_path, add_spectrum):
+    root = tmp_path / "project"
+    package = root / "ramanv2"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    dataset = root / "dataset" / "sample"
+    write_dataset_config(dataset, "Fixture", [], dataset_id="PB", is_default=True)
+    axis = np.arange(4, dtype=np.float32)
+    write_arc_data(dataset / "init" / "A" / "cell1.arc_data", axis, axis + 1)
+
+    bundle_base = tmp_path / "archives"
+    previous = build_platform_bundle("PB", bundle_base / "01", root)
+    damaged_path = previous["data_archive"]["output_path"]
+    with np.load(damaged_path, allow_pickle=False) as archive:
+        arrays = dict(archive)
+    arrays["intensities"] = arrays["intensities"][:-1]
+    np.savez(damaged_path, **arrays)
+
+    if add_spectrum:
+        write_arc_data(dataset / "init" / "A" / "cell2.arc_data", axis, axis + 2)
+    bundle = build_platform_bundle("PB", bundle_base / "02", root)
+    restore_root = tmp_path / "restored"
+    report = restore_data_archive(bundle["data_archive"]["output_path"], restore_root)
+    assert report["sample_counts"] == {"init": 1 + add_spectrum}
+    restored = restore_root / dataset.relative_to(root) / "init" / "A"
+    np.testing.assert_array_equal(read_arc_data(restored / "cell1.arc_data"), np.stack([axis, axis + 1]))
+    if add_spectrum:
+        np.testing.assert_array_equal(read_arc_data(restored / "cell2.arc_data"), np.stack([axis, axis + 2]))
 
 
 def test_cli_resolves_unicode_dataset_by_id(tmp_path, monkeypatch, capsys):

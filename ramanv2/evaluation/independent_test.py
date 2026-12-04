@@ -113,20 +113,20 @@ def evaluate_test_set(
     test_paths = [sample_paths[int(index)] for index in indices]
 
     result_dir = run_entry.run_dir / TEST_RESULT_DIR_NAME
-    outputs = [(result_dir, "model", predicted)]
+    outputs = [(result_dir, "model", predicted, {})]
     if baseline_spec is not None:
         baseline_dir = run_entry.run_dir / BASELINE_TEST_RESULT_DIR_NAME
-        baseline_predictions = predict_baseline_test(
+        baseline_predictions, baseline_metadata = predict_baseline_test(
             context, run_entry.run_dir, level_name, class_ids, test_paths, baseline_spec
         )
-        outputs.append((baseline_dir, "pca_svm", baseline_predictions.tolist()))
+        outputs.append((baseline_dir, "pca_svm", baseline_predictions.tolist(), {"baseline": baseline_metadata}))
 
     # 两份报告写完后再一起发布，保留 test_result 里已有的级联推理产物。
     with TemporaryDirectory(dir=run_entry.run_dir) as temporary:
         report_files: dict[Path, Path] = {}
         paths = [str(path) for path in test_paths]
         metric_class_ids = sorted(set(truth))
-        for target_dir, mode, local_predictions in outputs:
+        for target_dir, mode, local_predictions, metadata in outputs:
             staged_dir = Path(temporary) / target_dir.name
             folder_metrics = compute_folder_metrics(folders, truth, local_predictions, class_names)
             write_model_report(
@@ -136,7 +136,7 @@ def evaluate_test_set(
                 truth,
                 local_predictions,
                 sample_name=TEST_SAMPLE_CSV_NAME,
-                extra_summary={"folder": folder_metrics},
+                extra_summary={"folder": folder_metrics, **metadata},
                 metric_class_ids=metric_class_ids,
             )
             metrics = read_json(staged_dir / METRICS_FILE_NAME)

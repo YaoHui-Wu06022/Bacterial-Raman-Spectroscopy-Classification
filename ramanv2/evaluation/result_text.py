@@ -47,6 +47,9 @@ def build_result_summary(
             f"Folder Accuracy   = {float(folder.get('folder_accuracy', 0.0)) * 100:.4f}%  "
             f"({int(folder.get('folder_correct', 0))}/{int(folder.get('folder_count', 0))})"
         )
+    baseline = metrics.get("baseline")
+    if isinstance(baseline, Mapping):
+        lines.append(f"PCA components    = {baseline['pca_components']}  fit = {baseline['fit_key'][:12]}")
     lines.extend(
         [
             f"Class Coverage    = {covered}/{len(classes)}",

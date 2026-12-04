@@ -10,8 +10,8 @@ from scipy.interpolate import PchipInterpolator
 from ramanv2.core.config import TrainingConfig
 
 
-# 分段增益：每段乘性系数以 1 为中心的标准差。
-PIECEWISE_GAIN_STD = 0.12
+# 平滑增益：节点乘性系数以 1 为中心的标准差。
+SMOOTH_GAIN_STD = 0.12
 
 # 高斯噪声：基础噪声相对谱振幅的范围，以及随局部强度增长的斜率范围。
 NOISE_BASE_REL_MIN = 0.005
@@ -19,9 +19,8 @@ NOISE_BASE_REL_MAX = 0.02
 NOISE_SLOPE_REL_MIN = 0.0
 NOISE_SLOPE_REL_MAX = 0.015
 
-# 轴扰动：线性扭曲系数范围与正弦扭曲最大点位偏移。
-AXIS_WARP_ALPHA = 0.002
-AXIS_WARP_BETA = 1.0
+# 全谱平移的最大幅度，单位为 cm⁻¹。
+AXIS_SHIFT_MAX_CM = 2.0
 
 # 弱基线：线性项、正弦项相对振幅范围及正弦频率范围。
 # 原 0–2% / 0–1% 在 SNV 后接近空操作，抬到 2–5% / 0.5–2% 才形成真实的中等扰动。
@@ -41,7 +40,7 @@ BASELINE_STRONG_KNOTS_MAX = 9
 
 @dataclass(frozen=True)
 class AugmentationSpec:
-    """控制训练样本随机增强的概率与每段最大叠加次数。"""
+    """控制训练样本随机增强的概率与每条谱最大叠加次数。"""
 
     p_piecewise_gain: float
     p_noise: float
@@ -63,38 +62,35 @@ def build_augmentation_spec(training_config: TrainingConfig) -> AugmentationSpec
     )
 
 
-def augment_raw_spectrum(values: np.ndarray, augmentation_spec: AugmentationSpec) -> np.ndarray:
-    """在归一化前随机组合强度、噪声、轴与基线扰动。"""
+def augment_raw_spectrum(
+    values: np.ndarray,
+    augmentation_spec: AugmentationSpec,
+    *,
+    step_cm: float,
+    segment_bounds: tuple[tuple[int, int], ...],
+) -> np.ndarray:
+    """随机选取增强，依次施加平移、增益、背景和噪声。"""
     augmented = np.asarray(values, dtype=np.float32)
     operations = []
-    if np.random.rand() < augmentation_spec.p_piecewise_gain:
-        segments = build_random_segments(len(augmented), 60, 180)
-        operations.append(lambda items: augment_piecewise_gain(items, segments, PIECEWISE_GAIN_STD))
-    if np.random.rand() < augmentation_spec.p_noise:
-        operations.append(augment_gaussian_noise)
     if np.random.rand() < augmentation_spec.p_axis:
-        operations.append(augment_axis_warp)
+        operations.append(lambda items: augment_axis_shift(items, step_cm, segment_bounds))
+    if np.random.rand() < augmentation_spec.p_piecewise_gain:
+        operations.append(augment_smooth_gain)
     baseline_random = np.random.rand()
     if baseline_random < augmentation_spec.p_baseline_weak:
         operations.append(augment_weak_baseline)
     elif baseline_random < augmentation_spec.p_baseline_weak + augmentation_spec.p_baseline_strong:
         operations.append(augment_strong_baseline)
+    if np.random.rand() < augmentation_spec.p_noise:
+        operations.append(augment_gaussian_noise)
 
-    np.random.shuffle(operations)
-    for operation in operations[: augmentation_spec.max_pre_augs]:
+    max_operations = max(augmentation_spec.max_pre_augs, 0)
+    if len(operations) > max_operations:
+        selected = np.random.choice(len(operations), size=max_operations, replace=False)
+        operations = [operations[index] for index in sorted(selected)]
+    for operation in operations:
         augmented = operation(augmented)
     return augmented.astype(np.float32, copy=False)
-
-
-def build_random_segments(length: int, minimum: int, maximum: int) -> list[tuple[int, int]]:
-    """按随机长度覆盖整条谱，生成不重叠增益片段。"""
-    segments = []
-    left = 0
-    while left < length:
-        right = min(length, left + np.random.randint(minimum, maximum + 1))
-        segments.append((left, right))
-        left = right
-    return segments
 
 
 def _robust_amplitude(values: np.ndarray) -> float:
@@ -103,16 +99,16 @@ def _robust_amplitude(values: np.ndarray) -> float:
     return max(float(upper - lower), 1e-6)
 
 
-def augment_piecewise_gain(
-    values: np.ndarray,
-    segments: list[tuple[int, int]],
-    gain_std: float,
-) -> np.ndarray:
-    """为每个连续片段施加独立随机增益。"""
-    augmented = np.asarray(values, dtype=np.float32).copy()
-    for left, right in segments:
-        augmented[left:right] *= np.random.normal(1.0, gain_std)
-    return augmented
+def augment_smooth_gain(values: np.ndarray, gain_std: float = SMOOTH_GAIN_STD) -> np.ndarray:
+    """用 5–8 个随机节点构造连续乘性增益，调节各波段的相对峰强。"""
+    values = np.asarray(values, dtype=np.float32)
+    if values.size < 2:
+        return values.copy()
+    count = np.random.randint(5, 9)
+    knots = np.linspace(0, values.size - 1, count)
+    gains = np.random.normal(1.0, gain_std, size=count)
+    envelope = PchipInterpolator(knots, gains)(np.arange(values.size))
+    return (values * envelope).astype(np.float32)
 
 
 def augment_gaussian_noise(values: np.ndarray) -> np.ndarray:
@@ -158,21 +154,20 @@ def augment_strong_baseline(values: np.ndarray) -> np.ndarray:
     return values + baseline
 
 
-def augment_axis_warp(
+def augment_axis_shift(
     values: np.ndarray,
-    alpha: float = AXIS_WARP_ALPHA,
-    beta: float = AXIS_WARP_BETA,
+    step_cm: float,
+    segment_bounds: tuple[tuple[int, int], ...],
+    *,
+    max_shift_cm: float = AXIS_SHIFT_MAX_CM,
 ) -> np.ndarray:
-    """轻微扭曲采样位置，模拟坐标标定偏差；示意图可传入更大的 alpha/beta。"""
+    """各有效段共享同一波数位移，段内插值并沿用本段端点值。"""
     values = np.asarray(values, dtype=np.float32)
-    length = len(values)
-    if length < 2:
+    if values.size < 2:
         return values.copy()
-    positions = np.arange(length, dtype=np.float32)
-    centered = positions - (length - 1) / 2.0
-    linear = np.random.uniform(-alpha, alpha) * centered
-    nonlinear = np.random.uniform(-beta, beta) * np.sin(
-        2 * np.pi * positions / length + np.random.uniform(0, 2 * np.pi)
-    )
-    warped = np.clip(positions + linear + nonlinear, 0, length - 1)
-    return np.interp(warped, positions, values).astype(np.float32)
+    shift_points = np.random.uniform(-max_shift_cm, max_shift_cm) / step_cm
+    shifted = np.empty_like(values)
+    for start, stop in segment_bounds:
+        points = np.arange(stop - start)
+        shifted[start:stop] = np.interp(points - shift_points, points, values[start:stop])
+    return shifted

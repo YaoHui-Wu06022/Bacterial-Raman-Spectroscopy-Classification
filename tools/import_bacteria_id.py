@@ -5,7 +5,7 @@
 - 源文件读自 ``dataset/bacteriaID/_sources``；
 - ``X_reference.npy`` -> ``train_ref``，``X_finetune.npy`` -> ``train_finetune``，
   ``X_test.npy`` -> ``test``；
-- 谱轴从降序反转为升序，数值保持原样（数据已做过 AsLS 与单位最大值归一化）；
+- 波数轴和对应强度使用同一顺序升序排列，保留已预处理的强度值；
 - 类别目录使用论文 Fig.2 的显示名，每条谱写成 ``<阶段>/<类别>/sXXXXX.arc_data``。
 """
 from __future__ import annotations
@@ -69,10 +69,22 @@ STRAIN_NAMES = {
 }
 
 
-def load_pair(npy_name: str) -> tuple[np.ndarray, np.ndarray]:
+def load_axis_and_order(source_dir: Path) -> tuple[np.ndarray, np.ndarray]:
+    """返回升序波数轴及对应原始强度列的索引。"""
+    axis = np.load(source_dir / "wavenumbers.npy")
+    if axis.shape != (1000,) or not np.isfinite(axis).all():
+        raise ValueError(f"BID 波数轴无效：{source_dir / 'wavenumbers.npy'}")
+    order = np.argsort(axis)
+    axis = axis[order]
+    if not np.all(np.diff(axis) > 0):
+        raise ValueError(f"BID 波数轴包含重复波数：{source_dir / 'wavenumbers.npy'}")
+    return axis, order
+
+
+def load_pair(npy_name: str, source_dir: Path) -> tuple[np.ndarray, np.ndarray]:
     """读取一个 npy 的 X 与同名 y；y 统一转成整数标签码。"""
-    x = np.load(SOURCE_DIR / npy_name)
-    y = np.load(SOURCE_DIR / ("y" + npy_name[1:]))
+    x = np.load(source_dir / npy_name, mmap_mode="r")
+    y = np.load(source_dir / ("y" + npy_name[1:]))
     if x.ndim != 2 or x.shape[1] != 1000:
         raise ValueError(f"{npy_name} 形状异常：{x.shape}")
     if len(y) != len(x):
@@ -92,9 +104,11 @@ def write_spectrum(path: Path, axis_col: np.ndarray, intensity: np.ndarray) -> N
     path.write_text("\n".join(body.tolist()) + "\n", encoding="utf-8")
 
 
-def write_stage(npy_name: str, stage_root: Path, axis_col: np.ndarray) -> dict[str, int]:
+def write_stage(
+    npy_name: str, stage_root: Path, axis_col: np.ndarray, axis_order: np.ndarray,
+) -> dict[str, int]:
     """把一个 npy 按 ``<类别>/sXXXXX.arc_data`` 写到阶段目录，返回每类数量。"""
-    x, y = load_pair(npy_name)
+    x, y = load_pair(npy_name, SOURCE_DIR)
     unknown = sorted(set(y.tolist()) - set(STRAIN_NAMES))
     if unknown:
         raise ValueError(f"{npy_name} 出现未知标签：{unknown}")
@@ -108,7 +122,7 @@ def write_stage(npy_name: str, stage_root: Path, axis_col: np.ndarray) -> dict[s
         write_spectrum(
             stage_root / class_name / f"s{offset:05d}.arc_data",
             axis_col,
-            x[index],
+            x[index, axis_order],
         )
         counts[class_name] = counts.get(class_name, 0) + 1
     return counts
@@ -143,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not (SOURCE_DIR / "wavenumbers.npy").is_file():
         raise FileNotFoundError(f"缺少 wavenumbers.npy：{SOURCE_DIR}")
-    axis = np.asarray(np.load(SOURCE_DIR / "wavenumbers.npy")[::-1], dtype=np.float64)
+    axis, axis_order = load_axis_and_order(SOURCE_DIR)
     axis_col = axis_column(axis)
 
     for stage_name, npy_name in STAGE_SOURCES.items():
@@ -153,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(temp_dir)
         temp_dir.mkdir(parents=True)
         try:
-            counts = write_stage(npy_name, temp_dir, axis_col)
+            counts = write_stage(npy_name, temp_dir, axis_col, axis_order)
             publish_stage_directory(temp_dir, target_dir, args.overwrite)
         except Exception:
             shutil.rmtree(temp_dir, ignore_errors=True)

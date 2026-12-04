@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import numpy as np
 
 
 ARC_DATA_SUFFIX = ".arc_data"
+_UNSUPPORTED_ASCII_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def is_arc_data_name(name: str) -> bool:
@@ -28,8 +31,48 @@ def read_raw_arc_data(path: Path | str) -> tuple[np.ndarray, np.ndarray, int]:
     return parse_raw_arc_data(Path(path).read_text(encoding="utf-8", errors="ignore"))
 
 
+def _try_parse_clean_arc_data(text: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """对规整的两列 ASCII 数值文本走 C 层批量解析；遇到异常格式返回 None 回退逐行解析。"""
+    if not text.isascii():
+        return None
+    normalized = text.replace("\r\n", "\n")
+    if _UNSUPPORTED_ASCII_CONTROL.search(normalized):
+        return None
+    stripped = normalized.strip()
+    if not stripped:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    if "x" in stripped or "X" in stripped:
+        return None
+    raw = stripped.encode("ascii")
+    buf = np.frombuffer(raw, dtype=np.uint8)
+    is_token = buf > 32
+    token_start = np.empty(buf.size, dtype=bool)
+    token_start[0] = is_token[0]
+    token_start[1:] = is_token[1:] & ~is_token[:-1]
+    is_newline = buf == 10
+    events = token_start[token_start | is_newline]
+    if (events.size + 1) % 3 != 0:
+        return None
+    if not (events[0::3].all() and events[1::3].all() and not events[2::3].any()):
+        return None
+    line_count = (events.size + 1) // 3
+    try:
+        float(stripped.rsplit(None, 1)[-1])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            values = np.fromstring(stripped, dtype=np.float64, sep=" ")
+    except (DeprecationWarning, ValueError):
+        return None
+    if values.size != line_count * 2:
+        return None
+    return values[0::2].copy(), values[1::2].copy()
+
+
 def parse_raw_arc_data(text: str) -> tuple[np.ndarray, np.ndarray, int]:
     """解析两列文本光谱内容并统计无法解析的非空行。"""
+    parsed = _try_parse_clean_arc_data(text)
+    if parsed is not None:
+        return parsed[0], parsed[1], 0
     wavenumbers, intensities = [], []
     malformed_lines = 0
     for line in text.splitlines():
@@ -40,10 +83,13 @@ def parse_raw_arc_data(text: str) -> tuple[np.ndarray, np.ndarray, int]:
             malformed_lines += 1
             continue
         try:
-            wavenumbers.append(float(fields[0]))
-            intensities.append(float(fields[1]))
+            wn_value = float(fields[0])
+            intensity_value = float(fields[1])
         except ValueError:
             malformed_lines += 1
+            continue
+        wavenumbers.append(wn_value)
+        intensities.append(intensity_value)
     return (
         np.asarray(wavenumbers, dtype=np.float64),
         np.asarray(intensities, dtype=np.float64),

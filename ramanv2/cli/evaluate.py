@@ -43,7 +43,7 @@ def run_command(args: argparse.Namespace) -> int:
 
         spec = BaselineSpec(
             all_channels_enable=args.all_channels_enable,
-            pca_components=args.pca_components,
+            pca_components=getattr(args, "pca_components", BaselineSpec.pca_components),
             svm_c=args.svm_c,
             svm_kernel=args.svm_kernel,
             svm_gamma=args.svm_gamma,
@@ -71,7 +71,7 @@ def _configure_baseline_parser(parser: argparse.ArgumentParser) -> None:
     """注册 PCA-SVM baseline 参数。"""
     _add_common_options(parser)
     parser.add_argument("--all-channels", action="store_true", dest="all_channels_enable")
-    parser.add_argument("--pca-components", type=int, default=20)
+    parser.add_argument("--pca-components", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--svm-c", type=float, default=1.0)
     parser.add_argument("--svm-kernel", default="rbf")
     parser.add_argument("--svm-gamma", default="scale")

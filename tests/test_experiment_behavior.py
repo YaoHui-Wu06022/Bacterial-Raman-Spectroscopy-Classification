@@ -118,7 +118,10 @@ def test_independent_baseline_reuses_validation_fit_and_samples(tmp_path, monkey
     spec = pca_svm.BaselineSpec()
     bundle = slot_flow.evaluate_slot_bundle(run_dir, device="cpu", baseline_spec=spec, train_dir=train_dir)
     assert bundle.model_metrics["summary"]["support"] == bundle.baseline_metrics["summary"]["support"]
-    assert (run_dir / "pca_svm.joblib").is_file()
+    baseline_model = run_dir / "pca_svm.joblib"
+    baseline_metadata = bundle.baseline_metrics["baseline"]
+    assert baseline_metadata["spec"]["pca_components"] == 10
+    assert baseline_metadata["pca_components"] == 4
 
     def fail_if_fitted(*args, **kwargs):
         pytest.fail("Independent test should reuse the validation baseline")
@@ -140,6 +143,14 @@ def test_independent_baseline_reuses_validation_fit_and_samples(tmp_path, monkey
         assert (result_dir / "confusion_matrix.png").is_file()
     assert sample_lists[0] == sample_lists[1]
     assert "PCA-SVM" in slot_flow.format_test_report(report, baseline_enable=True)
+    assert metrics["baseline"] == baseline_metadata
+    assert baseline_metadata["fit_key"][:12] in (baseline_dir / "summary.txt").read_text(encoding="utf-8")
+
+    published_files = [baseline_model, baseline_dir / "metrics.json"]
+    previous_bytes = [path.read_bytes() for path in published_files]
+    with pytest.raises(ValueError, match="PCA-SVM"):
+        evaluate_test_set(run_dir, "cpu", test_dir, 1, train_dir, baseline_spec=pca_svm.BaselineSpec(pca_components=20))
+    assert [path.read_bytes() for path in published_files] == previous_bytes
 
 
 def test_level_summary_writes_parent_known_and_cascade_reports(tmp_path, monkeypatch):

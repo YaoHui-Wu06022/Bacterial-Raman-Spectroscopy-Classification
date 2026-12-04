@@ -63,6 +63,8 @@ def write_baseline_report(
     class_names: Sequence[str],
     labels: Sequence[int],
     predictions: Sequence[int],
+    *,
+    extra_summary: Mapping[str, Any] | None = None,
 ) -> Path:
     """写入 PCA-SVM 的指标文本和混淆矩阵。"""
     target_dir = Path(result_dir)
@@ -75,6 +77,7 @@ def write_baseline_report(
         predictions,
         report_name="metrics.txt",
         sample_name=None,
+        extra_summary=extra_summary,
     )
     return target_dir
 

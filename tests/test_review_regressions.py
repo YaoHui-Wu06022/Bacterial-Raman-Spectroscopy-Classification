@@ -3,6 +3,7 @@ from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
 from ramanv2.core.config import DEFAULT_BUILD_CONFIG, DataBuildConfig
+from ramanv2.data.arc_data import parse_raw_arc_data
 from ramanv2.data.plots.prefix import PrefixPlotConfig, build_prefix_plots
 from ramanv2.spectra.cosmic import collect_candidate_runs
 from ramanv2.spectra.preprocess import (
@@ -71,3 +72,32 @@ def test_prefix_plot_redraws_when_baseline_config_changes(tmp_path):
     assert build_prefix_plots(init_dir, out_dir, force_enable=False, config=airpls_cfg) == []
     assert len(build_prefix_plots(init_dir, out_dir, force_enable=False, config=asls_cfg)) == 1
     assert build_prefix_plots(init_dir, out_dir, force_enable=False, config=asls_cfg) == []
+
+
+def test_parse_raw_arc_data_fast_path_and_malformed_fallback():
+    wn, y, bad = parse_raw_arc_data("  400.5\t  10.0 \t\r\n 401.5   20.5\r\n")
+    assert bad == 0
+    np.testing.assert_allclose(wn, [400.5, 401.5])
+    np.testing.assert_allclose(y, [10.0, 20.5])
+
+    # Malformed cases that must never slip past fast path
+    for text, exp_bad, exp_len in (
+        ("1 2 3\n4\n", 2, 0),
+        ("1 2\n3 4abc\n", 1, 1),
+        ("0x10 2\n3 4\n", 1, 1),
+        ("1 2\n\nbad line\n3 4\n", 1, 2),
+    ):
+        wn_m, y_m, bad_m = parse_raw_arc_data(text)
+        assert bad_m == exp_bad
+        assert wn_m.size == y_m.size == exp_len
+
+    for separator in ("\v", "\f", "\x1c", "\r"):
+        wn_m, y_m, bad_m = parse_raw_arc_data(f"1{separator}2\n3 4\n")
+        assert bad_m == 2
+        np.testing.assert_array_equal(wn_m, [3])
+        np.testing.assert_array_equal(y_m, [4])
+
+    wn, y, bad = parse_raw_arc_data("1 2_3\n")
+    assert bad == 0
+    np.testing.assert_array_equal(wn, [1])
+    np.testing.assert_array_equal(y, [23])

@@ -42,7 +42,6 @@ class DatasetSpec:
     bad_bands: tuple[tuple[float, float], ...]
     hierarchy: HierarchySpec
     is_default: bool = False
-    classification_workbook: str | None = None
     supplement_dir: str | None = None
     label_source: Mapping[str, Any] = field(default_factory=dict)
     taxonomy_labels: Mapping[str, str] = field(default_factory=dict)
@@ -93,10 +92,6 @@ class DatasetSpec:
     @property
     def hierarchy_path(self) -> Path:
         return self.dataset_dir / HIERARCHY_FILE_NAME
-
-    @property
-    def workbook_path(self) -> Path | None:
-        return self.resolve_subdir(self.classification_workbook)
 
     @property
     def supplement_path(self) -> Path | None:
@@ -311,19 +306,6 @@ def _build_spec(
         if mapping is not None and hierarchy_config
         else HierarchySpec.load(directory / HIERARCHY_FILE_NAME)
     )
-    workbook_name = (
-        str(label_source.get("file", "")).strip()
-        if str(label_source.get("kind", "")).strip().lower() == "workbook"
-        else ""
-    )
-    classification_workbook = (
-        workbook_name
-        if workbook_name and (directory / workbook_name).is_file()
-        else _find_classification_workbook(
-            directory,
-            tuple(str(column) for column in dict(label_source.get("levels") or {}).values()),
-        )
-    )
     cosmic_removal = build_folder_cosmic_options(config.get("cosmic_removal"))
     default_test_folders = config.get("default_test_folders")
     if "default_test_folders" in config and (
@@ -339,7 +321,6 @@ def _build_spec(
         bad_bands=bad_bands,
         hierarchy=hierarchy,
         is_default=bool(config.get("default", False)),
-        classification_workbook=classification_workbook,
         supplement_dir="extra_data" if (directory / "extra_data").is_dir() else None,
         label_source=label_source,
         taxonomy_labels=taxonomy_labels,
@@ -365,31 +346,6 @@ def _validate_bad_bands(bands: list[list[float]]) -> None:
     for start, end in bands:
         if not start < end:
             raise ValueError(f"坏区起点必须小于终点：{start}-{end}")
-
-
-def _find_classification_workbook(
-    directory: Path,
-    required_columns: tuple[str, ...],
-) -> str | None:
-    """扫描数据集内 xlsx，返回含配置列名的相对文件名。"""
-    if not required_columns:
-        return None
-    from openpyxl import load_workbook
-
-    for path in sorted(directory.glob("*.xlsx")):
-        try:
-            workbook = load_workbook(path, read_only=True, data_only=True)
-        except (OSError, ValueError):
-            continue
-        try:
-            sheet = workbook.active
-            header = next(sheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
-            names = {str(value).strip() for value in header if value is not None}
-        finally:
-            workbook.close()
-        if all(column in names for column in required_columns):
-            return path.name
-    return None
 
 
 def _resolve_dataset_root(dataset_root: Path | str | None) -> Path:

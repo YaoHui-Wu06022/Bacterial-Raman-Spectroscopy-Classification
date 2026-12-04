@@ -1,4 +1,4 @@
-"""数据集标签映射：从分类表或目录前缀构建通用层级表。"""
+"""从显式分类 JSON 或目录前缀读取数据集标签映射。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-
-from openpyxl import load_workbook
 
 from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
@@ -83,76 +81,40 @@ class DatasetMapping:
             raise ValueError("dataset_mapping 必须是 JSON 对象")
         if payload.get("version") != MAPPING_VERSION:
             raise ValueError(f"不支持的映射版本：{payload.get('version')}")
-        levels = tuple(str(name) for name in payload.get("levels", ()))
+        levels = payload.get("levels")
+        if not isinstance(levels, list) or any(not isinstance(name, str) or not name.strip() for name in levels):
+            raise ValueError("映射 levels 必须是非空层级名的列表")
         rows_payload = payload.get("rows")
         if not isinstance(rows_payload, dict):
             raise ValueError("dataset_mapping 必须包含 rows")
-        rows = {
-            str(prefix).strip().upper(): {
-                str(name): str(value).strip()
-                for name, value in dict(values).items()
-            }
-            for prefix, values in rows_payload.items()
-        }
+        rows = {}
+        for prefix, values in rows_payload.items():
+            normalized = str(prefix).strip().upper()
+            if normalized in rows:
+                raise ValueError(f"规范前缀重复：{normalized}")
+            if not isinstance(values, dict) or any(not isinstance(value, str) for value in values.values()):
+                raise ValueError(f"前缀 {prefix} 的层级取值必须是字符串对象")
+            rows[normalized] = {name: value.strip() for name, value in values.items()}
         return cls(
-            levels=levels,
+            levels=tuple(name.strip() for name in levels),
             prefix_level=str(payload.get("prefix_level", "")),
             grouping_key=str(payload.get("grouping_key", "")),
             rows=rows,
         )
 
-def from_workbook(
-    workbook_path: Path | str,
-    levels: Mapping[str, str],
-    prefix_level: str,
-    grouping_key: str,
-) -> DatasetMapping:
-    """按层级别名和列名读取分类表，构建通用前缀表。"""
-    path = Path(workbook_path).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"分类表不存在：{path}")
-    level_names = tuple(levels)
-    if prefix_level not in levels:
-        raise ValueError(f"前缀层级不在层级列表中：{prefix_level}")
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    try:
-        rows = workbook.active.iter_rows(values_only=True)
-        headers = next(rows, None)
-        if headers is None:
-            raise ValueError("分类表为空")
-        positions = {
-            str(value).strip(): index
-            for index, value in enumerate(headers)
-            if value is not None
-        }
-        missing = [column for column in levels.values() if column not in positions]
-        if missing:
-            raise ValueError(f"分类表缺少列：{missing}")
-        rows_by_prefix: dict[str, dict[str, str]] = {}
-        for row in rows:
-            values = {
-                name: str(row[positions[column]] or "").strip()
-                for name, column in levels.items()
-            }
-            prefix = values[prefix_level].upper()
-            if not any(values.values()):
-                continue
-            missing_values = [name for name in level_names if not values[name]]
-            if missing_values:
-                raise ValueError(f"分类表存在空层级取值：{missing_values}，行：{row}")
-            if prefix in rows_by_prefix:
-                raise ValueError(f"规范前缀重复：{prefix}")
-            rows_by_prefix[prefix] = values
-    finally:
-        workbook.close()
-    if not rows_by_prefix:
-        raise ValueError("分类表没有有效数据行")
-    return DatasetMapping(
-        levels=level_names,
-        prefix_level=prefix_level,
-        grouping_key=grouping_key,
-        rows=rows_by_prefix,
-    )
+def resolve_taxonomy_path(
+    label_source: Mapping[str, object], dataset_dir: Path | str,
+) -> Path | None:
+    """解析数据集内的显式分类 JSON，供映射加载与打包共用。"""
+    if str(label_source.get("kind", "")).strip().lower() != "json":
+        return None
+    file_name = str(label_source.get("file", "")).strip()
+    relative_path = Path(file_name)
+    root = Path(dataset_dir).resolve()
+    path = (root / relative_path).resolve()
+    if relative_path.is_absolute() or relative_path.suffix.lower() != ".json" or root not in path.parents:
+        raise ValueError(f"label_source.file 必须是数据集目录内的相对 JSON 路径：{file_name!r}")
+    return path
 
 
 def from_folder_prefix(
@@ -215,40 +177,31 @@ def ensure_dataset_mapping(
     *,
     raw_dir_name: str | None = None,
 ) -> DatasetMapping:
-    """按 label_source 生成或复用本地映射缓存。"""
+    """读取显式分类映射，或生成目录前缀映射及缓存。"""
     dataset_root = Path(dataset_dir).resolve()
-    target = Path(target_path).resolve()
+    taxonomy = resolve_taxonomy_path(label_source, dataset_root)
+    if taxonomy is not None:
+        return DatasetMapping.from_payload(read_json(taxonomy))
+
     kind = str(label_source.get("kind", "")).strip().lower()
-    source_root: Path | None = None
-    workbook: Path | None = None
-    source_missing = False
-    if kind == "workbook":
-        workbook = dataset_root / str(label_source.get("file", "")).strip()
-        if not workbook.is_file():
-            source_missing = True
-    elif kind == "folder_prefix":
-        source_root = dataset_root / str(label_source.get("root", "cosmic_data")).strip()
-        if not source_root.is_dir() and raw_dir_name:
-            source_root = dataset_root / raw_dir_name
-        if not source_root.is_dir():
-            source_root = dataset_root / "init"
-        if not source_root.is_dir():
-            source_missing = True
-    else:
+    if kind != "folder_prefix":
         raise ValueError(f"未知 label_source.kind：{kind!r}")
 
-    if source_missing:
+    target = Path(target_path).resolve()
+    label_root = dataset_root / "init"
+    source_root = dataset_root / str(label_source.get("root", "cosmic_data")).strip()
+    if not source_root.is_dir() and raw_dir_name:
+        source_root = dataset_root / raw_dir_name
+    if not source_root.is_dir():
+        source_root = label_root
+    if not source_root.is_dir():
         cached = _load_cached_mapping(target, label_source)
         if cached is not None:
             return cached
         raise FileNotFoundError(f"缺少映射来源，且没有可用缓存：{target}")
 
-    label_root = dataset_root / "init"
-    if workbook is not None:
-        source_stamp = {str(workbook): workbook.stat().st_mtime_ns}
-    else:
-        tracked_dirs = [source_root, label_root, *source_root.iterdir()]
-        source_stamp = {str(path): path.stat().st_mtime_ns for path in tracked_dirs if path.is_dir()}
+    tracked_dirs = [source_root, label_root, *source_root.iterdir()]
+    source_stamp = {str(path): path.stat().st_mtime_ns for path in tracked_dirs if path.is_dir()}
     cached = _load_cached_mapping(target, label_source, source_stamp)
     if cached is not None:
         return cached
@@ -257,20 +210,7 @@ def ensure_dataset_mapping(
     if not isinstance(levels, Mapping):
         raise ValueError("label_source.levels 必须是对象")
     prefix_level = str(label_source.get("prefix_level", "")).strip()
-    grouping_key = str(label_source.get("grouping_key", "")).strip()
-    if kind == "workbook":
-        mapping = from_workbook(
-            workbook,
-            {str(name): str(column) for name, column in levels.items()},
-            prefix_level,
-            grouping_key,
-        )
-    else:
-        mapping = from_folder_prefix(
-            source_root,
-            prefix_level,
-            label_root=label_root,
-        )
+    mapping = from_folder_prefix(source_root, prefix_level, label_root=label_root)
     payload = mapping.to_payload()
     payload["config"] = _mapping_config_payload(label_source)
     payload["source_stamp"] = source_stamp
@@ -310,5 +250,5 @@ __all__ = [
     "MAPPING_VERSION",
     "ensure_dataset_mapping",
     "from_folder_prefix",
-    "from_workbook",
+    "resolve_taxonomy_path",
 ]
