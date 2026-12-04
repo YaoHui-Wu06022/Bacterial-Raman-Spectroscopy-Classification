@@ -15,12 +15,15 @@ from ramanv2.common.paths import build_natural_key
 from ramanv2.data.arc_data import load_arc_intensity
 from ramanv2.data.profiles import resolve_selection
 from ramanv2.data.runtime.input import InputPreprocessor
-from ramanv2.evaluation.metrics_report import write_model_report
+from ramanv2.evaluation.metrics_report import (
+    MAPPED_PARENT_DIR_NAME,
+    write_mapped_parent_report,
+    write_model_report,
+)
 from ramanv2.evaluation.pca_svm import BaselineSpec, predict_baseline_test
-from ramanv2.evaluation.result_text import build_result_summary, merge_level_test_inference_summary
+from ramanv2.evaluation.result_text import build_result_summary
 from ramanv2.experiments.data_context import (
     load_experiment_data_context,
-    resolve_run_class_ids,
     resolve_run_entry,
 )
 from ramanv2.experiments.run_context import (
@@ -34,7 +37,7 @@ from ramanv2.inference.spectrum_input import (
     list_spectrum_paths,
     sample_folder_spectra,
 )
-from ramanv2.inference.folder_labels import build_folder_summary, build_test_folder_labels
+from ramanv2.inference.folder_labels import build_test_folder_labels, compute_folder_metrics
 from ramanv2.inference.predictor import Predictor, load_predictor
 
 
@@ -57,7 +60,6 @@ def evaluate_test_set(
     test_dir: Path | str | None = None,
     sample_limit: int | None = INFERENCE_SAMPLES_PER_FOLDER,
     train_dir: Path | str | None = None,
-    level_inference_enable: bool = False,
     *,
     baseline_spec: BaselineSpec | None = None,
 ) -> dict[str, Any]:
@@ -65,7 +67,6 @@ def evaluate_test_set(
 
     ``sample_limit`` 控制每个测试文件夹抽查的光谱数；``None`` 表示使用全部光谱。
     ``train_dir`` 用于非注册表数据集显式指定训练根。
-    ``level_inference_enable`` 为 True 时才额外生成级联推理产物，默认关闭。
     传入 ``baseline_spec`` 时，PCA-SVM 在相同测试谱上评估并返回其结果目录。
     """
     context = load_experiment_data_context(source_dir, train_dir)
@@ -95,33 +96,29 @@ def evaluate_test_set(
         [label_by_folder.get(name, -1) for name in sample_folders],
         dtype=np.int64,
     )
-    class_ids = resolve_run_class_ids(context, run_entry)
-    local_by_global = {
-        int(class_id): local_id for local_id, class_id in enumerate(class_ids)
-    }
-    indices = np.flatnonzero(np.isin(labels, list(local_by_global)))
+    indices = np.flatnonzero(labels >= 0)
     if indices.size == 0:
         raise RuntimeError(f"测试集没有属于 {run_entry.run_dir} 类别范围的样本")
 
     predictor = load_predictor(run_entry.run_dir, target_device, level_name)
     preprocessor = InputPreprocessor(context.input_spec, predictor.device)
-    predictions = _predict_indices(predictor, preprocessor, sample_paths, indices)
-    truth = [local_by_global[int(labels[int(index)])] for index in indices]
-    predicted = [local_by_global[int(item)] for item in predictions]
-    class_names = predictor.resolve_target_class_names()
+    predicted = _predict_indices(predictor, preprocessor, sample_paths, indices)
+    truth = labels[indices].tolist()
+    class_names = level_class_names
     folders = [sample_folders[int(index)] for index in indices]
     test_paths = [sample_paths[int(index)] for index in indices]
 
     result_dir = run_entry.run_dir / TEST_RESULT_DIR_NAME
+    parent = predictor.parent_labels
     outputs = [(result_dir, "model", predicted, {})]
     if baseline_spec is not None:
         baseline_dir = run_entry.run_dir / BASELINE_TEST_RESULT_DIR_NAME
         baseline_predictions, baseline_metadata = predict_baseline_test(
-            context, run_entry.run_dir, level_name, class_ids, test_paths, baseline_spec
+            context, run_entry.run_dir, level_name, test_paths, baseline_spec
         )
         outputs.append((baseline_dir, "pca_svm", baseline_predictions.tolist(), {"baseline": baseline_metadata}))
 
-    # 两份报告写完后再一起发布，保留 test_result 里已有的级联推理产物。
+    # 生成全部评估产物后一起发布。
     with TemporaryDirectory(dir=run_entry.run_dir) as temporary:
         report_files: dict[Path, Path] = {}
         paths = [str(path) for path in test_paths]
@@ -143,18 +140,31 @@ def evaluate_test_set(
             (staged_dir / "summary.txt").write_text(
                 build_result_summary(metrics, level_name, mode), encoding="utf-8"
             )
-            report_files.update({target_dir / path.name: path for path in staged_dir.iterdir()})
+            if parent is not None:
+                parent_dir = write_mapped_parent_report(
+                    staged_dir, parent, paths, truth, local_predictions,
+                    folders=folders, sample_name=TEST_SAMPLE_CSV_NAME, extra_summary=metadata,
+                )
+                parent_metrics = read_json(parent_dir / METRICS_FILE_NAME)
+                (parent_dir / "summary.txt").write_text(
+                    build_result_summary(
+                        parent_metrics, parent.level_name, "mapped_parent",
+                        title="PCA-SVM 属级独立测试" if mode == "pca_svm" else "上层映射独立测试",
+                    ),
+                    encoding="utf-8",
+                )
+            report_files.update({
+                target_dir / path.relative_to(staged_dir): path
+                for path in staged_dir.rglob("*") if path.is_file()
+            })
         publish_files(report_files)
 
     metrics = read_json(result_dir / METRICS_FILE_NAME)
     summary = metrics["summary"]
     folder_metrics = metrics["folder"]
-    if level_inference_enable:
-        _maybe_generate_level_inference(context, level_name, test_path, target_device, sample_limit)
     report = {
         "run_dir": str(run_entry.run_dir),
         "level_name": level_name,
-        "parent_id": run_entry.parent_id,
         "test_dir": str(test_path),
         "result_dir": str(result_dir),
         "sample_count": int(indices.size),
@@ -172,66 +182,9 @@ def evaluate_test_set(
     }
     if baseline_spec is not None:
         report["baseline_result_dir"] = str(baseline_dir)
+    if parent is not None:
+        report["mapped_parent_result_dir"] = str(result_dir / MAPPED_PARENT_DIR_NAME)
     return report
-
-
-def compute_folder_metrics(
-    folders: list[str],
-    truth: list[int],
-    predictions: list[int],
-    class_names: list[str],
-) -> dict[str, Any]:
-    """按文件夹多数预测计算文件夹级准确率，复用独立推理的文件夹汇总口径。"""
-    predictions_by_folder: dict[str, list[dict[str, str]]] = {}
-    truth_by_folder: dict[str, int] = {}
-    for folder, expected, predicted in zip(folders, truth, predictions):
-        predictions_by_folder.setdefault(folder, []).append(
-            {"top1_label": class_names[int(predicted)]}
-        )
-        truth_by_folder.setdefault(folder, int(expected))
-    correct = 0
-    for folder, folder_predictions in predictions_by_folder.items():
-        row = build_folder_summary(
-            folder,
-            class_names[truth_by_folder[folder]],
-            class_names,
-            folder_predictions,
-        )
-        correct += int(bool(row["folder_correct"]))
-    total = len(predictions_by_folder)
-    return {
-        "folder_count": total,
-        "folder_correct": correct,
-        "folder_accuracy": correct / total if total else 0.0,
-    }
-
-
-def _maybe_generate_level_inference(
-    context: Any,
-    level_name: str,
-    test_path: Path,
-    device: Any,
-    sample_limit: int | None,
-) -> None:
-    """test_result 生成后补齐已完备层级的级联推理；未补齐时由 helper 跳过。"""
-    from ramanv2.inference.cascade import run_experiment_inference
-
-    levels = tuple((context.meta or {}).get("head_names") or (level_name,))
-    try:
-        results = run_experiment_inference(
-            context.experiment_dir,
-            test_path,
-            levels,
-            device=device,
-            seed=context.config.execution.seed,
-            sample_limit=sample_limit,
-        )
-    except FileNotFoundError as error:
-        print(f"[Inference] 跳过级联推理：{error}")
-        return
-    for name, result_dir in results.items():
-        merge_level_test_inference_summary(result_dir, name)
-        print(f"[Inference] {name} -> {result_dir}")
 
 
 def _scan_test_set(

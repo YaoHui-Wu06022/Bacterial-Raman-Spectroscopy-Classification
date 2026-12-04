@@ -15,7 +15,6 @@ from ramanv2.ui.page_context import PageContext, build_page_context
 
 PageRenderer = Callable[[PageContext], None]
 
-PAGE_ALIASES = {"层级训练": "训练配置"}
 PAGE_TARGETS = {
     "数据集配置": ("ramanv2.ui.page_views.dataset_config", "render_dataset_config_page"),
     "宇宙射线去除": ("ramanv2.ui.page_views.cosmic_removal", "render_cosmic_removal_page"),
@@ -77,7 +76,6 @@ def main() -> None:
     current = st.session_state.get("active_page")
     if current is None:
         current = load_pipeline_state(context.state_file).active_page
-    current = PAGE_ALIASES.get(current, current)
     if current not in PAGE_NAMES:
         current = PAGE_NAMES[0]
     page_name = st.segmented_control(

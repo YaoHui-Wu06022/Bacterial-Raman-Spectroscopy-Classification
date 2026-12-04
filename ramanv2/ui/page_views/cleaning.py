@@ -831,9 +831,7 @@ def _render_auxiliary_sections(context: PageContext, state: PipelineState, *, in
     _render_folder_restore_section(context)
     _render_folder_removal_section(context, state)
     _render_restore_section(context)
-    if include_analysis and (
-        not context.hierarchy.is_flat or context.dataset_spec.label_source
-    ):
+    if include_analysis:
         _render_analysis_removal_section(context, state)
 
 

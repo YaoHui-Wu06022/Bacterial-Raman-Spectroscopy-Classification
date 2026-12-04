@@ -15,6 +15,7 @@ from tqdm.auto import tqdm
 
 from ramanv2.common.file_ops import append_json_line, publish_files, write_json, write_text_atomic
 from ramanv2.data.labels import select_level_targets
+from ramanv2.experiments.run_manifest import ParentLabels
 from ramanv2.training.train_spec import ExecutionSpec, MixupSpec, TrainingSpec
 from ramanv2.common.device import resolve_device
 from ramanv2.training.checkpoint import (
@@ -30,11 +31,12 @@ from ramanv2.training.losses import (
     compute_align_loss,
     compute_difficulty_weights,
     compute_linear_weight,
+    compute_parent_logits,
 )
 from ramanv2.training.optimizer import build_optimizer, build_scheduler
 from ramanv2.training.sampler import SourceBalancedBatchSampler
 from ramanv2.training.split import TrainTask
-from ramanv2.training.validation import evaluate_validation_loader, map_local_targets
+from ramanv2.training.validation import evaluate_validation_loader
 
 
 @dataclass(frozen=True)
@@ -68,14 +70,25 @@ def run_train_loop(
     runtime_spec: ExecutionSpec,
     train_artifacts: TrainArtifacts,
     log_message: Callable[[str], None],
+    *,
+    parent_labels: ParentLabels | None = None,
 ) -> TrainResult:
-    """执行单个层级或父类子模型的完整 epoch 训练与验证。"""
+    """执行末层模型的完整 epoch 训练与验证。"""
     device = resolve_device(use_gpu_enable=runtime_spec.use_gpu_enable)
-    label_map_tensor = _build_label_map_tensor(train_task, device)
     model = model.to(device)
     optimizer = build_optimizer(model, train_spec.optimizer)
     scheduler = build_scheduler(optimizer, train_spec.optimizer)
     criterion, train_state = _build_training_loss(train_task, train_spec, device)
+    parent_loss_weight = train_spec.loss.parent_loss_weight if parent_labels is not None else 0.0
+    parent_loss = None
+    if parent_labels is not None and parent_loss_weight > 0:
+        parent_ids = torch.arange(len(parent_labels.class_names), device=device)
+        child_to_parent = torch.tensor(parent_labels.child_to_parent, device=device)
+        parent_loss = (parent_ids[:, None] == child_to_parent, FocalLoss(train_spec.loss.focal_gamma))
+    if parent_labels is None and train_spec.loss.parent_loss_weight > 0:
+        log_message("[ParentLoss] 单层数据集缺少上层标签，parent_loss_weight 生效值为 0")
+    elif parent_labels is not None:
+        log_message(f"[ParentLoss] parent_loss_weight={parent_loss_weight:g}")
     amp_enable = runtime_spec.amp_enable and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=True) if amp_enable else None
     start_epoch = _restore_train_state(
@@ -119,10 +132,11 @@ def run_train_loop(
             train_spec,
             runtime_spec,
             device,
-            label_map_tensor,
             epoch,
             align_weight,
             supcon_weight,
+            parent_loss,
+            parent_loss_weight,
             train_artifacts.diagnostic_path,
             diagnostic_written_enable,
         )
@@ -132,7 +146,6 @@ def run_train_loop(
             val_loader,
             device,
             train_task.level_index,
-            label_map_tensor=label_map_tensor,
             amp_enable=amp_enable,
         )
         learning_rate = max(group["lr"] for group in optimizer.param_groups)
@@ -183,7 +196,7 @@ def run_train_loop(
         if val_accuracy >= 1.0:
             log_message("EarlyStopping Triggered by 100% validation accuracy!")
             break
-        log_message(f"[{train_task.model_tag}] ------------------------------------------------")
+        log_message(f"[{train_task.level_name}] ------------------------------------------------")
         if train_state.patience_counter >= train_spec.patience:
             log_message("EarlyStopping Triggered by weighted score!")
             break
@@ -358,10 +371,11 @@ def _run_train_epoch(
     train_spec: TrainingSpec,
     runtime_spec: ExecutionSpec,
     device: torch.device,
-    label_map_tensor: torch.Tensor | None,
     epoch: int,
     align_weight: float,
     supcon_weight: float,
+    parent_loss: tuple[torch.Tensor, FocalLoss] | None,
+    parent_loss_weight: float,
     diagnostic_path: Path,
     diagnostic_written_enable: bool,
 ) -> tuple[dict[str, float], bool]:
@@ -369,6 +383,7 @@ def _run_train_epoch(
     running_classification = torch.zeros((), device=device)
     running_align = torch.zeros((), device=device)
     running_supcon = torch.zeros((), device=device)
+    running_parent = torch.zeros((), device=device)
     correct_count = torch.zeros((), dtype=torch.long, device=device)
     sample_count = torch.zeros((), dtype=torch.long, device=device)
     skipped_batches = 0
@@ -390,9 +405,10 @@ def _run_train_epoch(
             criterion,
             supcon_criterion,
             train_task,
-            label_map_tensor,
             align_weight,
             supcon_weight,
+            parent_loss,
+            parent_loss_weight,
         )
         # 输入、前向和损失不再逐 batch 做 isfinite 同步；非有限梯度由
         # ``clip_grad_norm_(error_if_nonfinite=True)`` 拦截并写入诊断。
@@ -421,6 +437,7 @@ def _run_train_epoch(
         running_classification += loss_values["classification"].detach()
         running_align += loss_values["align"].detach()
         running_supcon += loss_values["supcon"].detach()
+        running_parent += loss_values["parent"].detach()
         valid_mask = loss_values["valid_mask"]
         correct_count += (loss_values["logits"].argmax(1) == loss_values["targets"]).sum()
         sample_count += valid_mask.sum()
@@ -432,10 +449,14 @@ def _run_train_epoch(
             )
 
     effective_batches = max(processed_batches, 1)
+    mean_parent_loss = float(running_parent) / effective_batches
     return {
         "classification_loss": float(running_classification) / effective_batches,
         "align_loss": align_weight * float(running_align) / effective_batches,
         "supcon_loss": supcon_weight * float(running_supcon) / effective_batches,
+        "parent_loss": mean_parent_loss,
+        "weighted_parent_loss": parent_loss_weight * mean_parent_loss,
+        "parent_loss_weight": parent_loss_weight,
         "accuracy": float(correct_count) / max(float(sample_count), 1.0),
         "skipped_batches": float(skipped_batches),
     }, diagnostic_written_enable
@@ -448,21 +469,21 @@ def _compute_batch_losses(
     criterion: FocalLoss,
     supcon_criterion: SupConLoss,
     train_task: TrainTask,
-    label_map_tensor: torch.Tensor | None,
     align_weight: float,
     supcon_weight: float,
+    parent_loss: tuple[torch.Tensor, FocalLoss] | None,
+    parent_loss_weight: float,
 ) -> dict[str, torch.Tensor]:
-    """计算主分类损失及启用时参与的 Align、SupCon 损失。"""
+    """计算末层分类损失和启用的辅助项。"""
     level_targets = select_level_targets(labels, train_task.level_index)
-    local_targets = map_local_targets(level_targets, label_map_tensor)
-    valid_mask = local_targets >= 0
+    valid_mask = level_targets >= 0
     if valid_mask.any():
         valid_logits = logits[valid_mask]
-        valid_targets = local_targets[valid_mask]
+        valid_targets = level_targets[valid_mask]
         classification_loss = criterion(valid_logits, valid_targets).mean()
     else:
         valid_logits = logits[:0]
-        valid_targets = local_targets[:0]
+        valid_targets = level_targets[:0]
         classification_loss = _zero_loss(embeddings)
     align_loss = (
         compute_align_loss(embeddings, level_targets)
@@ -477,10 +498,18 @@ def _compute_batch_losses(
         else _zero_loss(embeddings)
     )
     total_loss = classification_loss + align_weight * align_loss + supcon_weight * supcon_loss
+    parent_classification_loss = _zero_loss(logits)
+    if parent_loss is not None and valid_targets.numel():
+        parent_child_mask, parent_criterion = parent_loss
+        parent_targets = select_level_targets(labels, train_task.level_index - 1)[valid_mask]
+        parent_logits = compute_parent_logits(valid_logits, parent_child_mask)
+        parent_classification_loss = parent_criterion(parent_logits, parent_targets).mean()
+        total_loss = total_loss + parent_loss_weight * parent_classification_loss
     return {
         "classification": classification_loss,
         "align": align_loss,
         "supcon": supcon_loss,
+        "parent": parent_classification_loss,
         "total": total_loss,
         "valid_mask": valid_mask,
         "logits": valid_logits,
@@ -627,6 +656,8 @@ def _log_epoch_result(
         f"TrainLoss(cls)={epoch_result['classification_loss']:.4f}, "
         f"AlignLossW={epoch_result['align_loss']:.4f}, "
         f"SupConLossW={epoch_result['supcon_loss']:.4f}, "
+        f"ParentLoss={epoch_result['parent_loss']:.4f}, "
+        f"ParentLossW={epoch_result['weighted_parent_loss']:.4f}, "
         f"ValLoss={val_loss:.4f}\n"
         f"TrainAcc={epoch_result['accuracy'] * 100:.2f}%, "
         f"ValAcc={val_accuracy * 100:.2f}%, "
@@ -658,6 +689,9 @@ def write_training_metrics(
         "train_classification_loss": epoch_result["classification_loss"],
         "train_alignment_loss": epoch_result["align_loss"],
         "train_supcon_loss": epoch_result["supcon_loss"],
+        "train_parent_loss": epoch_result["parent_loss"],
+        "train_weighted_parent_loss": epoch_result["weighted_parent_loss"],
+        "parent_loss_weight": epoch_result["parent_loss_weight"],
         "train_accuracy": epoch_result["accuracy"],
         "validation_loss": val_loss,
         "validation_accuracy": val_accuracy,
@@ -683,16 +717,6 @@ def _raise_if_model_parameters_are_nonfinite(model: torch.nn.Module, epoch: int)
 def _zero_loss(values: torch.Tensor) -> torch.Tensor:
     """创建与当前计算图设备一致的零损失张量。"""
     return torch.zeros((), device=values.device, dtype=values.dtype)
-
-
-def _build_label_map_tensor(
-    train_task: TrainTask,
-    device: torch.device,
-) -> torch.Tensor | None:
-    """将父类子模型的局部标签映射移动到训练设备。"""
-    if train_task.label_map is None:
-        return None
-    return torch.tensor(train_task.label_map, dtype=torch.long, device=device)
 
 
 def write_nonfinite_diagnostic(

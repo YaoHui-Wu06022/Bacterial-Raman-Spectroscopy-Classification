@@ -22,10 +22,9 @@ def evaluate_validation_loader(
     loader: Any,
     device: torch.device,
     level_index: int,
-    label_map_tensor: torch.Tensor | None = None,
     amp_enable: bool = False,
 ) -> tuple[float, float, dict[str, float], dict[str, dict[str, int | torch.Tensor]]]:
-    """验证单层模型，统一处理局部标签、指标与 SE 统计。"""
+    """验证末层模型，汇总分类指标与 SE 统计。"""
     model.eval()
     criterion = torch.nn.CrossEntropyLoss()
     total_loss = 0.0
@@ -46,7 +45,6 @@ def evaluate_validation_loader(
                 with torch.autocast(device_type=device.type, enabled=amp_enable):
                     logits = model(inputs)
                 level_targets = select_level_targets(labels, level_index)
-                level_targets = map_local_targets(level_targets, label_map_tensor)
                 valid_mask = level_targets >= 0
                 accumulate_se_stats(se_accumulators, batch_scales, valid_mask)
                 if not valid_mask.any():
@@ -76,16 +74,3 @@ def evaluate_validation_loader(
         range(num_classes),
     )
     return total_loss / max(total_samples, 1), metrics["accuracy"], metrics, se_stats
-
-
-def map_local_targets(
-    targets: torch.Tensor,
-    label_map_tensor: torch.Tensor | None,
-) -> torch.Tensor:
-    """将全局标签映射为父类子模型使用的局部标签，并保留无效标签。"""
-    if label_map_tensor is None:
-        return targets
-    invalid_mask = targets < 0
-    local_targets = label_map_tensor[targets.clamp_min(0)]
-    local_targets[invalid_mask] = -1
-    return local_targets

@@ -1,8 +1,8 @@
 """数据集发现与 dataset.json 配置。
 
 数据集是 ``dataset/<id>/`` 下含 ``cosmic_data`` 或 ``raw_data`` 的目录；
-远程训练包也可以只靠 ``dataset.json`` 识别。层级由 ``dataset.json`` 的
-``label_source`` 与层级投影配置派生。
+远程训练包也可以只靠 ``dataset.json`` 识别。配置了 ``taxonomy`` 时从分类文件派生层级，
+否则按目录前缀组织单层类别。
 """
 
 from __future__ import annotations
@@ -15,21 +15,16 @@ from ramanv2.core.config import DEFAULT_BAD_BANDS
 from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.data.naming import PIPELINE_DIR_NAME, is_date_name
 from ramanv2.common.paths import DATASET_ROOT
-from ramanv2.data.dataset_mapping import MAPPING_FILE_NAME, ensure_dataset_mapping
+from ramanv2.data.dataset_mapping import DatasetMapping, from_folder_prefix, resolve_taxonomy_path
 from ramanv2.spectra.cosmic import FolderCosmicOptions
 from ramanv2.data.folder_cosmic import (
     build_folder_cosmic_options,
     build_folder_cosmic_payload,
 )
-from ramanv2.data.hierarchy_spec import (
-    HIERARCHY_FILE_NAME,
-    HierarchySpec,
-    build_projected_hierarchy,
-)
+from ramanv2.data.hierarchy_spec import HierarchySpec, build_projected_hierarchy
 
 
 DATASET_CONFIG_FILE_NAME = "dataset.json"
-DATASET_CONFIG_VERSION = 1
 DATASET_RAW_DIR_NAME = "raw_data"
 @dataclass(frozen=True)
 class DatasetSpec:
@@ -43,9 +38,8 @@ class DatasetSpec:
     hierarchy: HierarchySpec
     is_default: bool = False
     supplement_dir: str | None = None
-    label_source: Mapping[str, Any] = field(default_factory=dict)
-    taxonomy_labels: Mapping[str, str] = field(default_factory=dict)
-    hierarchy_config: Mapping[str, Any] = field(default_factory=dict)
+    taxonomy_path: Path | None = None
+    taxonomy_mapping: DatasetMapping | None = None
     cosmic_removal: FolderCosmicOptions = field(default_factory=FolderCosmicOptions)
     default_test_folders: tuple[str, ...] | None = None
 
@@ -90,10 +84,6 @@ class DatasetSpec:
         return self.dataset_dir / DATASET_CONFIG_FILE_NAME
 
     @property
-    def hierarchy_path(self) -> Path:
-        return self.dataset_dir / HIERARCHY_FILE_NAME
-
-    @property
     def supplement_path(self) -> Path | None:
         return self.resolve_subdir(self.supplement_dir)
 
@@ -107,6 +97,14 @@ class DatasetSpec:
 
     def hierarchy_signature(self) -> str:
         return self.hierarchy.signature()
+
+    def load_mapping(self) -> DatasetMapping:
+        """复用注册时读取的分类表，单层数据集按现有来源目录读取前缀。"""
+        if self.taxonomy_mapping is not None:
+            return self.taxonomy_mapping
+        roots = (self.cosmic_dir, self.raw_dir, self.init_dir)
+        source = next((path for path in roots if path.is_dir()), self.init_dir)
+        return from_folder_prefix(source, "class", label_root=self.init_dir)
 
 
 def _has_raw_batches(directory: Path) -> bool:
@@ -195,7 +193,6 @@ def load_dataset_config(dataset_dir: Path | str) -> dict[str, Any]:
     path = directory / DATASET_CONFIG_FILE_NAME
     if not path.is_file():
         return {
-            "version": DATASET_CONFIG_VERSION,
             "display_name": directory.name,
             "bad_bands": [list(item) for item in DEFAULT_BAD_BANDS],
         }
@@ -211,33 +208,30 @@ def write_dataset_config(
     bad_bands: tuple[tuple[float, float], ...] | list[list[float]],
     *,
     dataset_id: str | None = None,
-    label_source: Mapping[str, Any] | None = None,
-    taxonomy_labels: Mapping[str, str] | None = None,
-    hierarchy: Mapping[str, Any] | None = None,
+    taxonomy: str | None = None,
     cosmic_removal: Mapping[str, Any] | None = None,
     is_default: bool = False,
 ) -> Path:
     directory = Path(dataset_dir).resolve()
-    payload = {
-        "version": DATASET_CONFIG_VERSION,
+    payload = load_dataset_config(directory)
+    payload.update({
         "dataset_id": str(dataset_id).strip() if dataset_id else directory.name,
         "display_name": str(display_name).strip() or directory.name,
         "bad_bands": [[float(start), float(end)] for start, end in bad_bands],
-        "default": bool(is_default),
-    }
-    if label_source is not None:
-        payload["label_source"] = dict(label_source)
-    if taxonomy_labels is not None:
-        payload["taxonomy_labels"] = dict(taxonomy_labels)
-    if hierarchy is not None:
-        payload["hierarchy"] = dict(hierarchy)
+    })
+    if is_default:
+        payload["default"] = True
+    else:
+        payload.pop("default", None)
+    if taxonomy is not None:
+        resolve_taxonomy_path(taxonomy, directory)
+        payload["taxonomy"] = taxonomy
     if cosmic_removal is not None:
-        payload["cosmic_removal"] = build_folder_cosmic_payload(
-            build_folder_cosmic_options(cosmic_removal)
-        )
-    current_config = load_dataset_config(directory)
-    if "default_test_folders" in current_config:
-        payload["default_test_folders"] = current_config["default_test_folders"]
+        options = build_folder_cosmic_options(cosmic_removal)
+        if options == FolderCosmicOptions():
+            payload.pop("cosmic_removal", None)
+        else:
+            payload["cosmic_removal"] = build_folder_cosmic_payload(options)
     _validate_bad_bands(payload["bad_bands"])
     path = directory / DATASET_CONFIG_FILE_NAME
     write_json(path, payload)
@@ -268,43 +262,21 @@ def _build_spec(
     config = load_dataset_config(directory)
     dataset_id = str(config.get("dataset_id", "")).strip() or directory.name
     bad_bands = _read_bad_bands(config.get("bad_bands"))
-    label_source_payload = config.get("label_source")
-    label_source = (
-        dict(label_source_payload)
-        if isinstance(label_source_payload, Mapping)
-        else {}
-    )
-    taxonomy_labels_payload = config.get("taxonomy_labels")
-    taxonomy_labels = (
-        {str(key): str(value) for key, value in taxonomy_labels_payload.items()}
-        if isinstance(taxonomy_labels_payload, Mapping)
-        else {}
-    )
-    hierarchy_config = config.get("hierarchy")
-    hierarchy_config = (
-        dict(hierarchy_config)
-        if isinstance(hierarchy_config, Mapping)
-        else {}
-    )
-    mapping = (
-        ensure_dataset_mapping(
-            label_source,
-            directory,
-            directory / PIPELINE_DIR_NAME / MAPPING_FILE_NAME,
-            raw_dir_name=DATASET_RAW_DIR_NAME,
-        )
-        if label_source
-        else None
-    )
+    if any(config.get(key) for key in ("label_source", "taxonomy_labels", "hierarchy")):
+        raise ValueError(f"请将旧分类配置迁移为 dataset.json.taxonomy：{directory}")
+    taxonomy_path = resolve_taxonomy_path(config.get("taxonomy"), directory)
+    mapping = DatasetMapping.from_payload(read_json(taxonomy_path)) if taxonomy_path else None
+    if mapping is not None and len(mapping.levels) > 2:
+        raise ValueError(f"taxonomy 的 levels 最多支持两层：{taxonomy_path}")
     hierarchy = (
         build_projected_hierarchy(
             mapping,
-            hierarchy_config.get("levels", ()),
-            hierarchy_config.get("directories", ()),
-            taxonomy_labels,
+            mapping.levels,
+            mapping.levels[:-1],
+            mapping.labels,
         )
-        if mapping is not None and hierarchy_config
-        else HierarchySpec.load(directory / HIERARCHY_FILE_NAME)
+        if mapping is not None
+        else HierarchySpec.flat()
     )
     cosmic_removal = build_folder_cosmic_options(config.get("cosmic_removal"))
     default_test_folders = config.get("default_test_folders")
@@ -322,9 +294,8 @@ def _build_spec(
         hierarchy=hierarchy,
         is_default=bool(config.get("default", False)),
         supplement_dir="extra_data" if (directory / "extra_data").is_dir() else None,
-        label_source=label_source,
-        taxonomy_labels=taxonomy_labels,
-        hierarchy_config=hierarchy_config,
+        taxonomy_path=taxonomy_path,
+        taxonomy_mapping=mapping,
         cosmic_removal=cosmic_removal,
         default_test_folders=None if default_test_folders is None else tuple(default_test_folders),
     )

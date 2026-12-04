@@ -80,7 +80,7 @@ def render_training_page(context) -> None:
     if isinstance(report, dict):
         signature = report.get("hierarchy_signature")
         if signature is not None and signature != context.dataset_spec.hierarchy_signature():
-            st.warning("层级配置已变化，请先在「数据集获取」重建 init 和 train")
+            st.warning("分类配置已变化，请先在「数据集获取」重建 init 和 train")
             return
     profile = context.profile()
     profile_id = profile.profile_id
@@ -98,15 +98,18 @@ def render_training_page(context) -> None:
     if index is None:
         st.info(f"未找到可训练数据：{train_dir}")
     else:
-        _render_dataset_summary(index, train_dir, flat=profile_hierarchy.is_flat)
+        _render_dataset_summary(
+            index,
+            train_dir,
+            level_display_names=tuple(level.display_name for level in profile_hierarchy.levels),
+        )
 
-    st.subheader("训练范围")
-    scope = _render_training_scope(index)
+    st.caption(f"训练目标：{profile_hierarchy.levels[-1].display_name}（全类别）")
     values = _render_config_controls(profile_id, context, profile_hierarchy)
 
     if st.button("开始本地训练", type="primary", disabled=index is None, width="stretch"):
         try:
-            request = _build_train_request(values, scope)
+            request = TrainRequest(config=build_config(values), train_dir=train_dir)
             if request.config.execution.use_gpu and not torch.cuda.is_available():
                 raise RuntimeError(
                     "当前 UI 使用的 Python 环境没有可用 CUDA。请用项目虚拟环境启动："
@@ -126,7 +129,7 @@ def render_training_page(context) -> None:
                 status.update(label="训练完成", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_TRAINING)
             st.success("本地训练完成")
-            st.caption("结果和层级元数据已保存到实验目录")
+            st.caption("结果和类别映射已保存到实验目录")
         except UI_ACTION_ERRORS as error:
             render_action_error("本地训练", error)
 
@@ -137,7 +140,12 @@ def render_training_page(context) -> None:
     )
 
 
-def _render_dataset_summary(index: DatasetIndex, train_dir: Path, *, flat: bool = False) -> None:
+def _render_dataset_summary(
+    index: DatasetIndex,
+    train_dir: Path,
+    *,
+    level_display_names: tuple[str, ...],
+) -> None:
     st.caption(f"训练目录：{train_dir}")
     metrics = st.columns(2 + len(index.level_names))
     metrics[0].metric("数量", f"{len(index)} 条")
@@ -145,40 +153,11 @@ def _render_dataset_summary(index: DatasetIndex, train_dir: Path, *, flat: bool 
     class_counts = index.num_classes_by_level
     for number, level_name in enumerate(index.level_names, 1):
         metrics[number + 1].metric(f"第{number}层总类别数", f"{class_counts[level_name]} 个")
-    if flat:
-        st.caption("第1层按类别统计，同类别跨日期合并")
-    elif len(index.level_names) == 2:
-        st.caption("第1层按属、第2层按种统计，跨日期合并")
-    else:
-        st.caption("按层级统计，同类别跨日期合并")
-
-
-def _render_training_scope(index: DatasetIndex | None) -> dict[str, object]:
-    if index is None:
-        return {"level_name": "level_1", "parent_name": None}
-    level_labels = {f"第{number}层": name for number, name in enumerate(index.level_names, 1)}
-    selected_level = st.selectbox("训练层级", list(level_labels), key="training_level")
-    level_name = level_labels[selected_level]
-    parent_level = index.get_parent_level(level_name)
-    parent_name = None
-    global_head_enable = False
-    if parent_level is not None:
-        global_head_enable = st.checkbox(
-            "训练该层全局模型（不区分父类）",
-            key="training_global_head",
-        )
-        if global_head_enable:
-            st.caption("训练该层全局模型，不选父类")
-        else:
-            parent_names = index.get_class_names(parent_level)
-            parent_name = st.selectbox("训练父类", parent_names, key="training_parent")
-    else:
-        st.caption("当前层级无父类，训练全局模型")
-    return {
-        "level_name": level_name,
-        "parent_name": parent_name,
-        "global_head_enable": global_head_enable,
-    }
+    layers = "、".join(
+        f"第{number}层按{name}"
+        for number, name in enumerate(level_display_names, 1)
+    )
+    st.caption(f"{layers}统计，跨日期合并")
 
 
 def _select_loader_worker_count(label: str, configured: int, *, key: str) -> int:
@@ -282,6 +261,14 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
         value=training.use_ema,
         key="training_ema",
     )
+    if len(hierarchy.level_names) == 2:
+        values["parent_loss_weight"] = st.number_input(
+            f"{hierarchy.levels[0].display_name}分类辅助损失权重",
+            min_value=0.0,
+            value=training.parent_loss_weight,
+            step=0.05,
+            key="training_parent_loss_weight",
+        )
     mixup_columns = st.columns([1, 2])
     mixup_enable = mixup_columns[0].checkbox(
         "同标签 Mixup",
@@ -304,16 +291,6 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
     values["encoder_type"] = {"Transformer": "transformer", "LSTM": "lstm", "不使用": "none"}[values["encoder_type"]]
     values["pooling_type"] = "attn" if values["pooling_type"] == "注意力池化" else "stat"
     return values
-
-
-def _build_train_request(values: dict[str, Any], scope: dict[str, object]) -> TrainRequest:
-    config = build_config(values)
-    return TrainRequest(
-        config=config,
-        level_name=str(scope["level_name"]),
-        parent_name=scope.get("parent_name"),
-        global_head_enable=bool(scope.get("global_head_enable", False)),
-    )
 
 
 def _render_platform_export(profile_id: str, display_name: str, bundle_root: Path) -> None:

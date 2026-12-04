@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from ramanv2.common.file_ops import read_json, write_text_atomic
-from ramanv2.experiments.run_context import CASCADE_MODE_DIR_NAME, METRICS_FILE_NAME, TEST_SAMPLE_CSV_NAME
-from ramanv2.inference.cascade import SUMMARY_JSON_NAME, SUMMARY_TEXT_NAME
-from ramanv2.inference.cascade_report import format_folder_table
+from ramanv2.experiments.run_context import METRICS_FILE_NAME, TEST_SAMPLE_CSV_NAME
+from ramanv2.inference.independent import SUMMARY_JSON_NAME, SUMMARY_TEXT_NAME
+from ramanv2.inference.folder_report import format_folder_table
 
 SUMMARY_SEPARATOR = "=" * 37
 
@@ -66,8 +66,8 @@ def build_result_summary(
     return "\n".join(lines) + "\n"
 
 
-def merge_level_test_inference_summary(inference_dir: Path, level_name: str) -> None:
-    """合并评估指标与已发布的级联推理明细。"""
+def merge_test_inference_summary(inference_dir: Path, level_name: str) -> None:
+    """当逐谱路径一致时，把推理明细合入独立测试摘要。"""
     test_result_dir = inference_dir.parent
     metrics_path = test_result_dir / METRICS_FILE_NAME
     samples_path = test_result_dir / TEST_SAMPLE_CSV_NAME
@@ -91,11 +91,10 @@ def merge_level_test_inference_summary(inference_dir: Path, level_name: str) -> 
     )
     if evaluated != inferred:
         return
-    mode = CASCADE_MODE_DIR_NAME if test_result_dir.parent.name == CASCADE_MODE_DIR_NAME else "model"
     write_text_atomic(
         test_result_dir / SUMMARY_TEXT_NAME,
         build_result_summary(
-            metrics, level_name, mode, inference_payload=inference
+            metrics, level_name, "model", inference_payload=inference
         ),
     )
     (inference_dir / SUMMARY_TEXT_NAME).unlink(missing_ok=True)

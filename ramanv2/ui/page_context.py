@@ -6,11 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ramanv2.common.paths import PROJECT_ROOT
-from ramanv2.data.dataset_mapping import (
-    DatasetMapping,
-    MAPPING_FILE_NAME,
-    ensure_dataset_mapping,
-)
+from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import DatasetRegistry, DatasetSpec, load_dataset_registry
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import (
@@ -45,7 +41,6 @@ class PageContext:
     state_file: Path
     output_root: Path
     bundle_root: Path
-    dataset_mapping_file: Path
 
     @property
     def default_profile_id(self) -> str:
@@ -80,13 +75,8 @@ class PageContext:
         return self.output_root / self.dataset_spec.directory.name
 
     def dataset_mapping(self) -> DatasetMapping:
-        """按 label_source 返回当前数据集的通用前缀映射。"""
-        return ensure_dataset_mapping(
-            self.dataset_spec.label_source,
-            self.dataset_spec.dataset_dir,
-            self.dataset_mapping_file,
-            raw_dir_name=self.dataset_spec.raw_dir.name,
-        )
+        """读取当前数据集的分类或目录前缀映射。"""
+        return self.dataset_spec.load_mapping()
 
 
 def build_page_context(
@@ -118,5 +108,4 @@ def build_page_context(
         state_file=pipeline_state_path_for_spec(spec),
         output_root=root / "output",
         bundle_root=root / "output" / "bundle",
-        dataset_mapping_file=spec.metadata_dir / MAPPING_FILE_NAME,
     )

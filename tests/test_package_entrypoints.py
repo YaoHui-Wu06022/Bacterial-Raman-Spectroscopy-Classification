@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from ramanv2.cli.main import main
-from ramanv2.common.file_ops import write_json
+from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.data.arc_data import read_arc_data, write_arc_data
 from ramanv2.data.datasets import write_dataset_config
 from ramanv2.data.profiles import resolve_selection
@@ -131,15 +131,24 @@ def test_taxonomy_archive_loads_without_mapping_cache(tmp_path):
     dataset = root / "dataset" / "fixture"
     write_dataset_config(
         dataset, "Fixture", [], dataset_id="PB",
-        label_source={"kind": "json", "file": "taxonomy.json"},
-        hierarchy={"levels": ["genus", "species"], "directories": ["genus"]},
+        taxonomy="taxonomy.json",
     )
+    config_path = dataset / "dataset.json"
+    config = read_json(config_path)
+    config["default_test_folders"] = ["20261204/ABC01"]
+    write_json(config_path, config)
+    write_dataset_config(dataset, "Renamed", [(900, 940)], dataset_id="PB", cosmic_removal={"enable": False})
+    assert read_json(config_path) == {
+        "dataset_id": "PB", "display_name": "Renamed", "bad_bands": [[900, 940]],
+        "taxonomy": "taxonomy.json", "default_test_folders": ["20261204/ABC01"],
+    }
     taxonomy = write_json(dataset / "taxonomy.json", {
         "version": 3,
         "levels": ["genus", "species"],
         "prefix_level": "species",
         "grouping_key": "genus",
         "rows": {"ABC": {"genus": "Example", "species": "ABC"}},
+        "labels": {"genus": "Genus", "species": "Species"},
     })
     axis = np.arange(4, dtype=np.float32)
     write_arc_data(dataset / "init" / "Example" / "ABC20261204_01" / "cell1.arc_data", axis, axis + 1)
@@ -156,9 +165,22 @@ def test_taxonomy_archive_loads_without_mapping_cache(tmp_path):
     after = resolve_selection("PB", project_root=restore_root).hierarchy
     assert before.signature() == after.signature()
     assert after.init_relative_dir("ABC20261204_01") == Path("Example")
+    assert after.levels[1].display_name == "Species"
     (restored / "taxonomy.json").unlink()
     with pytest.raises(FileNotFoundError, match="taxonomy.json"):
         resolve_selection("PB", project_root=restore_root)
+
+
+def test_flat_dataset_maps_prefixes_from_init_without_taxonomy(tmp_path):
+    dataset = tmp_path / "dataset" / "food"
+    write_dataset_config(dataset, "Fixture", [], dataset_id="FBB")
+    (dataset / "init" / "Ecoli").mkdir(parents=True)
+    spec = resolve_selection("FBB", project_root=tmp_path).spec
+
+    assert spec.hierarchy.is_flat
+    assert spec.hierarchy.init_relative_dir("Ecoli20261204_01") == Path("Ecoli")
+    assert spec.load_mapping().prefix_to_group() == {"ECOLI": "Ecoli"}
+    assert not spec.metadata_dir.exists()
 
 
 def test_archive_reuse_is_scoped_to_source_root(tmp_path):

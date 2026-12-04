@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Mapping
 
@@ -109,6 +110,7 @@ class TrainingConfig:
     decay_start_ratio: float = 0.6
     # Focal 损失、类别难度 EMA 与早停评分。
     gamma: float = 1.2
+    parent_loss_weight: float = 0.2
     use_ema: bool = True
     ema_alpha: float = 0.9
     ema_start_epoch: int = 1
@@ -126,6 +128,10 @@ class TrainingConfig:
     use_mixup: bool = True
     p_mixup: float = 0.15
     mixup_alpha: float = 0.2
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.parent_loss_weight) or self.parent_loss_weight < 0:
+            raise ValueError("parent_loss_weight 必须是有限非负数")
 
 
 @dataclass(frozen=True)
@@ -196,6 +202,8 @@ def _build_group(group_type, values: Mapping[str, Any]):
 
 def _coerce_field_value(name: str, value: Any) -> Any:
     """恢复 YAML 中列表表示的固定元组字段。"""
+    if name == "parent_loss_weight":
+        return float(value)
     if name == "bad_bands":
         return tuple((float(start), float(end)) for start, end in value)
     if name == "stem_kernel_sizes":

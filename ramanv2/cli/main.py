@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     data_parser = domains.add_parser("data", help="构建、打包和检查常规数据集")
     ramanv2.cli.data.configure_parser(data_parser)
 
-    train_parser = domains.add_parser("train", help="训练层级分类模型")
+    train_parser = domains.add_parser("train", help="训练全局末层分类模型")
     ramanv2.cli.train.configure_parser(train_parser)
 
     infer_parser = domains.add_parser("infer", help="执行独立推理")

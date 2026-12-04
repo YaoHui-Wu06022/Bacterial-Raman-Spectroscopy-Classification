@@ -41,6 +41,7 @@ class LossSpec:
     """主分类、辅助损失、EMA 与早停的计算参数。"""
 
     focal_gamma: float
+    parent_loss_weight: float
     align_enable: bool
     align_weight: float
     align_start_epoch: int
@@ -116,6 +117,7 @@ def build_training_spec(
         ),
         loss=LossSpec(
             focal_gamma=float(training_config.gamma),
+            parent_loss_weight=training_config.parent_loss_weight,
             align_enable=bool(training_config.use_align_loss),
             align_weight=float(training_config.align_loss_weight),
             align_start_epoch=int(training_config.align_start),

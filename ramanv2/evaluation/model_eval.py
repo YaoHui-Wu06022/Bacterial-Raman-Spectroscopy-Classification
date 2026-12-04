@@ -13,10 +13,9 @@ from ramanv2.experiments.data_context import (
     ExperimentDataContext,
     RunEntry,
     load_experiment_data_context,
-    resolve_run_class_ids,
     resolve_run_entry,
 )
-from ramanv2.evaluation.metrics_report import write_model_report
+from ramanv2.evaluation.metrics_report import write_mapped_parent_report, write_model_report
 from ramanv2.inference.predictor import load_predictor
 
 
@@ -41,27 +40,25 @@ def evaluate_model_slot(
     dataset_index = context.dataset_index
     level_index = dataset_index.head_name_to_idx[run_entry.level_name]
     class_names = predictor.resolve_target_class_names()
-    class_ids = resolve_run_class_ids(context, run_entry)
-    local_by_global = {class_id: local_id for local_id, class_id in enumerate(class_ids)}
     preprocessor = InputPreprocessor(context.input_spec, predictor.device)
     paths: list[str] = []
     labels: list[int] = []
     predictions: list[int] = []
     for sample_index in context.validation_indices:
-        global_label = int(dataset_index.level_labels[sample_index, level_index])
-        if global_label not in local_by_global:
-            continue
         inputs = preprocessor.preprocess_intensity(
             dataset_index.get_raw_intensity(int(sample_index))
         )
         prediction = predictor.predict_tensor(inputs, top_k=1)[0]
         paths.append(str(dataset_index.samples[sample_index]))
-        labels.append(local_by_global[global_label])
-        predictions.append(local_by_global[prediction.class_id])
+        labels.append(int(dataset_index.level_labels[sample_index, level_index]))
+        predictions.append(prediction.class_id)
     target = run_entry.run_dir / VAL_RESULT_DIR_NAME
+    parent = predictor.parent_labels
     with TemporaryDirectory(dir=target.parent) as directory:
         staged = Path(directory) / target.name
         write_model_report(staged, class_names, paths, labels, predictions)
+        if parent is not None:
+            write_mapped_parent_report(staged, parent, paths, labels, predictions)
         publish_directory(staged, target)
     return target
 

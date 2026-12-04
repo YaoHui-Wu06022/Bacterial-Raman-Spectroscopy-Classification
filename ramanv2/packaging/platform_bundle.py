@@ -26,7 +26,6 @@ from ramanv2.common.file_ops import (
     publish_files,
 )
 from ramanv2.common.paths import PROJECT_ROOT
-from ramanv2.data.dataset_mapping import MAPPING_FILE_NAME, resolve_taxonomy_path
 from ramanv2.data.profiles import DatasetProfile, DatasetSelection, resolve_selection
 from ramanv2.packaging.archive import build_package_archive
 
@@ -225,20 +224,12 @@ def _resolve_config_files(
 ) -> list[tuple[Path, Path]]:
     """返回数据集根下的配置文件及其归档目标路径。"""
     dataset_archive_root = Path("dataset") / selection.spec.directory.name
-    candidates = [
-        (dataset_archive_root / "dataset.json", selection.spec.config_path),
-        (dataset_archive_root / "hierarchy.json", selection.spec.hierarchy_path),
-    ]
-    config_files = [(archive_path, source) for archive_path, source in candidates if source.is_file()]
-    taxonomy = resolve_taxonomy_path(selection.spec.label_source, selection.spec.dataset_dir)
+    config_files = []
+    if selection.spec.config_path.is_file():
+        config_files.append((dataset_archive_root / "dataset.json", selection.spec.config_path))
+    taxonomy = selection.spec.taxonomy_path
     if taxonomy is not None:
         config_files.append((dataset_archive_root / taxonomy.relative_to(selection.spec.dataset_dir), taxonomy))
-    elif str(selection.spec.label_source.get("kind", "")).strip().lower() == "folder_prefix":
-        mapping_source = selection.spec.metadata_dir / MAPPING_FILE_NAME
-        if mapping_source.is_file():
-            config_files.append(
-                (dataset_archive_root / selection.spec.metadata_dir.name / MAPPING_FILE_NAME, mapping_source)
-            )
     return config_files
 
 

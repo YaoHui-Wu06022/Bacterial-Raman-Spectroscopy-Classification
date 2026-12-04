@@ -1,28 +1,34 @@
-"""层级模型加载、缓存与单条张量预测。"""
+"""单模型权重加载和光谱预测。"""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import torch
 
-from ramanv2.experiments.snapshot import load_run_snapshot
-from ramanv2.core.config import InputConfig
-from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME, MODEL_FILE_NAME
-from ramanv2.experiments.run_manifest import load_hierarchy_meta
-from ramanv2.data.labels import normalize_level_name
-from ramanv2.core.input_spec import InputSpec, build_input_spec
 from ramanv2.common.paths import find_ancestor_dir
+from ramanv2.core.config import InputConfig
+from ramanv2.core.input_spec import InputSpec, build_input_spec
+from ramanv2.data.labels import normalize_level_name
+from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
+from ramanv2.experiments.run_manifest import (
+    ParentLabels,
+    find_run_entry,
+    load_hierarchy_meta,
+    resolve_entry_path,
+    resolve_parent_labels,
+)
+from ramanv2.experiments.snapshot import load_run_snapshot
 from ramanv2.modeling.factory import build_model, validate_model_input
-from ramanv2.modeling.model_spec import build_model_spec
-from ramanv2.experiments.run_manifest import find_run_entry, has_model_path, resolve_entry_path, resolve_slot_class_ids
+from ramanv2.modeling.model_spec import ModelSpec, build_model_spec
 
 
 @dataclass(frozen=True)
 class Prediction:
-    """单层预测的类别名称、概率和全局类别索引。"""
+    """模型输出类别、概率和类别索引。"""
 
     label: str
     probability: float
@@ -31,294 +37,92 @@ class Prediction:
 
 @dataclass
 class Predictor:
-    """持有实验元数据、输入规格和按需加载的分类模型。"""
+    """加载一个全局模型，并按实验快照映射末层预测。"""
 
     experiment_dir: Path
-    run_dir: Path | None
+    run_dir: Path
     meta: dict[str, Any]
     profile_id: str
     dataset_id: str
     input_config: InputConfig
     input_spec: InputSpec
+    model_spec: ModelSpec
+    model_path: Path
     device: torch.device
     predict_level: str
-    level_order: tuple[str, ...]
-    _models: dict[Path, torch.nn.Module] = field(default_factory=dict)
-
-    @property
-    def class_names_by_level(self) -> dict[str, list[str]]:
-        """返回各分类层的完整类别名称。"""
-        return {
-            str(level_name): list(names)
-            for level_name, names in (self.meta.get("class_names_by_level") or {}).items()
-        }
 
     def resolve_target_class_names(self) -> list[str]:
-        """返回当前预测入口实际可输出的类别名称。"""
-        if self.run_dir is None:
-            return self.class_names_by_level[self.predict_level]
-        slot = find_run_entry(self.experiment_dir, self.meta, self.run_dir)
-        entry, parent_id = slot.values, slot.parent_id
-        _class_ids, names = _resolve_entry_classes(
-            self.meta,
-            self.predict_level,
-            parent_id,
-            entry,
-        )
-        return names
+        return self.meta["class_names_by_level"][self.predict_level]
 
-    def predict_tensor(
-        self,
-        values: torch.Tensor,
-        top_k: int = 3,
-    ) -> list[Prediction]:
-        """对单条输入张量执行层级级联或指定 run 预测。"""
-        if self.run_dir is not None:
-            slot = find_run_entry(self.experiment_dir, self.meta, self.run_dir)
-            entry, parent_id = slot.values, slot.parent_id
-            return self._predict_entry(
-                values,
-                self.predict_level,
-                entry,
-                parent_id,
-                top_k,
-            )
+    @cached_property
+    def parent_labels(self) -> ParentLabels | None:
+        return resolve_parent_labels(self.meta, self.predict_level)
 
-        parent_id = None
-        for level_name in self.level_order:
-            direct_class_id = _resolve_single_child_class_id(
-                self.meta,
-                level_name,
-                parent_id,
-            )
-            if direct_class_id is None:
-                entry, model_parent_id = _resolve_level_entry(
-                    self.meta,
-                    level_name,
-                    parent_id,
-                )
-                predictions = self._predict_entry(
-                    values,
-                    level_name,
-                    entry,
-                    model_parent_id,
-                    top_k if level_name == self.predict_level else 1,
-                )
-            else:
-                class_names = self.class_names_by_level[level_name]
-                predictions = [
-                    Prediction(
-                        label=class_names[direct_class_id],
-                        probability=1.0,
-                        class_id=direct_class_id,
-                    )
-                ]
-            if level_name == self.predict_level:
-                return predictions
-            parent_id = predictions[0].class_id
-        raise RuntimeError(f"未找到目标层级：{self.predict_level}")
+    @cached_property
+    def model(self) -> torch.nn.Module:
+        """按实验快照严格加载模型权重，每个预测器只加载一次。"""
+        validate_model_input(self.model_spec, self.input_spec)
+        model = build_model(len(self.resolve_target_class_names()), self.model_spec).to(self.device)
+        model.load_state_dict(torch.load(self.model_path, map_location=self.device), strict=True)
+        return model.eval()
 
-    def load_model(self, level_name: str, entry: Mapping[str, Any], parent_id: int | None):
-        """按元数据条目严格加载模型，并缓存已加载权重。"""
-        model_path = resolve_entry_path(self.experiment_dir, entry, "model_path")
-        if model_path in self._models:
-            return self._models[model_path]
-        run_path = resolve_entry_path(self.experiment_dir, entry, "run_dir")
-        snapshot = load_run_snapshot(run_path, self.experiment_dir)
-        model_spec = build_model_spec(snapshot.config.model, self.input_spec)
-        validate_model_input(model_spec, self.input_spec)
-        class_count = len(resolve_slot_class_ids(self.meta, level_name, parent_id, entry))
-        model = build_model(class_count, model_spec).to(self.device)
-        state = torch.load(model_path, map_location=self.device)
-        model.load_state_dict(state, strict=True)
-        model.eval()
-        self._models[model_path] = model
-        return model
-
-    def _predict_entry(
-        self,
-        values: torch.Tensor,
-        level_name: str,
-        entry: Mapping[str, Any],
-        parent_id: int | None,
-        top_k: int,
-    ) -> list[Prediction]:
-        """执行一个全局层模型或父类子模型，并转换为全局类别标识。"""
-        model = self.load_model(level_name, entry, parent_id)
+    def predict_tensor(self, values: torch.Tensor, top_k: int = 3) -> list[Prediction]:
+        """对一条谱执行一次前向并按概率返回候选类别。"""
         with torch.no_grad():
-            probabilities = torch.softmax(model(values.to(self.device)), dim=1)[0]
-        class_ids, class_names = _resolve_entry_classes(
-            self.meta,
-            level_name,
-            parent_id,
-            entry,
-        )
+            probabilities = self.model(values.to(self.device)).softmax(dim=1)[0]
+        class_names = self.resolve_target_class_names()
         count = min(max(int(top_k), 1), len(class_names))
-        indices = torch.argsort(probabilities, descending=True)[:count].tolist()
         return [
-            Prediction(
-                label=class_names[index],
-                probability=float(probabilities[index].item()),
-                class_id=class_ids[index],
-            )
-            for index in indices
+            Prediction(class_names[index], float(probabilities[index]), index)
+            for index in probabilities.argsort(descending=True)[:count].tolist()
         ]
 
     def predict_batch_class_ids(self, values: torch.Tensor) -> list[int]:
-        """单 run 路径下对一批 ``[B, C, L]`` 输入返回逐行 top-1 全局类别 id。"""
-        if self.run_dir is None:
-            raise ValueError("批量预测仅支持指定 run_dir 的单模型路径")
-        slot = find_run_entry(self.experiment_dir, self.meta, self.run_dir)
-        entry, parent_id = slot.values, slot.parent_id
-        model = self.load_model(self.predict_level, entry, parent_id)
+        """返回一批光谱的 Top-1 类别索引。"""
         with torch.no_grad():
-            probabilities = torch.softmax(model(values.to(self.device)), dim=1)
-        class_ids, _names = _resolve_entry_classes(
-            self.meta, self.predict_level, parent_id, entry
-        )
-        return [int(class_ids[index]) for index in probabilities.argmax(dim=1).tolist()]
+            return self.model(values.to(self.device)).argmax(dim=1).tolist()
+
 
 def predict_spectrum(predictor: Predictor, inputs: torch.Tensor, filename: str, top_k: int) -> dict[str, Any]:
-    """返回单谱的文件名和可写入报告的候选标签。"""
-    return {
-        "file": filename,
-        "predictions": [asdict(item) for item in predictor.predict_tensor(inputs, top_k)],
-    }
+    """返回单谱候选标签，并从同一次预测映射 Top-1 的上层标签。"""
+    predictions = predictor.predict_tensor(inputs, top_k)
+    row = {"file": filename, "predictions": [asdict(item) for item in predictions]}
+    parent = predictor.parent_labels
+    if parent is not None:
+        row["parent_label"] = parent.class_names[parent.child_to_parent[predictions[0].class_id]]
+    return row
 
 
 def load_predictor(
     source_dir: Path | str,
     device: torch.device | str,
-    predict_level: int | str,
+    predict_level: int | str | None = None,
 ) -> Predictor:
-    """从实验目录或模型槽位构建推理预测器。"""
-    source_path = Path(source_dir).resolve()
-    experiment_dir = find_ancestor_dir(source_path, HIERARCHY_META_FILE_NAME)
-    meta = load_hierarchy_meta(experiment_dir / HIERARCHY_META_FILE_NAME)
+    """从已登记的模型槽位或实验根加载末层全局模型。"""
+    source = Path(source_dir).resolve()
+    experiment = find_ancestor_dir(source, HIERARCHY_META_FILE_NAME)
+    meta = load_hierarchy_meta(experiment / HIERARCHY_META_FILE_NAME)
     if meta is None:
-        raise FileNotFoundError(f"缺少 hierarchy_meta.json：{experiment_dir}")
-    level_name = normalize_level_name(predict_level)
-    head_names = tuple(meta.get("head_names") or [])
-    if level_name not in head_names:
-        raise ValueError(f"未知预测层级：{level_name}；可选值：{list(head_names)}")
-    run_dir = _resolve_source_run_dir(source_path, experiment_dir)
-    entry = _resolve_input_entry(meta, experiment_dir, run_dir, level_name)
-    snapshot = load_run_snapshot(
-        resolve_entry_path(experiment_dir, entry, "run_dir"),
-        experiment_dir,
-    )
+        raise FileNotFoundError(f"缺少 hierarchy_meta.json：{experiment}")
+
+    requested = normalize_level_name(predict_level) if predict_level is not None else None
+    run = find_run_entry(experiment, meta, source)
+    level, entry, run_dir = run.level_name, run.values, run.run_dir
+    if requested is not None and requested != level:
+        raise ValueError(f"末层模型位于 {level}，请求的是 {requested}")
+
+    snapshot = load_run_snapshot(run_dir, experiment)
     input_spec = build_input_spec(snapshot.config.input)
-    if run_dir is None:
-        global_entry = (meta.get("level_models") or {}).get(level_name)
-        # 目标层有全局模型时可直接预测，不需要先走上级级联。
-        level_order = (
-            (level_name,)
-            if has_model_path(global_entry)
-            else head_names[: head_names.index(level_name) + 1]
-        )
-    else:
-        level_order = (level_name,)
     return Predictor(
-        experiment_dir=experiment_dir,
+        experiment_dir=experiment,
         run_dir=run_dir,
         meta=meta,
         profile_id=snapshot.config.dataset.profile_id,
         dataset_id=snapshot.config.dataset.dataset_id,
         input_config=snapshot.config.input,
         input_spec=input_spec,
+        model_spec=build_model_spec(snapshot.config.model, input_spec),
+        model_path=resolve_entry_path(experiment, entry, "model_path"),
         device=torch.device(device),
-        predict_level=level_name,
-        level_order=tuple(level_order),
+        predict_level=level,
     )
-
-
-def _resolve_input_entry(
-    meta: Mapping[str, Any],
-    experiment_dir: Path,
-    run_dir: Path | None,
-    level_name: str,
-) -> Mapping[str, Any]:
-    """选择用于确定输入规格的模型条目。"""
-    if run_dir is not None:
-        return find_run_entry(experiment_dir, meta, run_dir).values
-    for current_level in meta.get("head_names") or []:
-        global_entry = (meta.get("level_models") or {}).get(current_level)
-        if global_entry and has_model_path(global_entry):
-            return global_entry
-        parent_entries = (meta.get("parent_models") or {}).get(current_level) or {}
-        for parent_id in sorted(parent_entries, key=int):
-            entry = parent_entries[parent_id]
-            if has_model_path(entry):
-                return entry
-    raise RuntimeError(f"未找到可读取输入规格的模型：{level_name}")
-
-
-def _resolve_level_entry(
-    meta: Mapping[str, Any],
-    level_name: str,
-    parent_id: int | None,
-) -> tuple[Mapping[str, Any], int | None]:
-    """按上一级预测结果选择全局模型或对应父类子模型。"""
-    global_entry = (meta.get("level_models") or {}).get(level_name)
-    if global_entry and has_model_path(global_entry):
-        return global_entry, None
-    if parent_id is None:
-        raise FileNotFoundError(f"{level_name} 缺少全局模型，无法开始层级预测")
-    entry = ((meta.get("parent_models") or {}).get(level_name) or {}).get(str(parent_id))
-    if not has_model_path(entry):
-        raise FileNotFoundError(f"{level_name} 缺少 parent={parent_id} 的子模型")
-    return entry, int(parent_id)
-
-
-def _resolve_single_child_class_id(
-    meta: Mapping[str, Any],
-    level_name: str,
-    parent_id: int | None,
-) -> int | None:
-    """解析无模型的唯一类别/唯一子类直通结果。"""
-    global_entry = (meta.get("level_models") or {}).get(level_name)
-    if global_entry and has_model_path(global_entry):
-        return None
-    if parent_id is None:
-        class_names = (meta.get("class_names_by_level") or {}).get(level_name) or []
-        return 0 if len(class_names) == 1 else None
-    entry = (
-        ((meta.get("parent_models") or {}).get(level_name) or {}).get(str(parent_id))
-    )
-    if entry and has_model_path(entry):
-        return None
-    child_ids = [
-        int(item)
-        for item in (
-            ((meta.get("parent_to_children") or {}).get(level_name) or {})
-            .get(str(parent_id))
-            or []
-        )
-    ]
-    return child_ids[0] if len(child_ids) == 1 else None
-
-
-def _resolve_source_run_dir(
-    source_path: Path,
-    experiment_dir: Path,
-) -> Path | None:
-    """解析实验根或模型槽位目录，拒绝无法识别的目录。"""
-    if source_path == experiment_dir:
-        return None
-    if (source_path / MODEL_FILE_NAME).is_file():
-        return source_path
-    raise ValueError(f"不是有效的模型槽位目录：{source_path}")
-
-
-def _resolve_entry_classes(
-    meta: Mapping[str, Any],
-    level_name: str,
-    parent_id: int | None,
-    entry: Mapping[str, Any],
-) -> tuple[list[int], list[str]]:
-    """返回当前模型输出位置对应的全局类别标识和名称。"""
-    names = list((meta.get("class_names_by_level") or {}).get(level_name) or [])
-    class_ids = resolve_slot_class_ids(meta, level_name, parent_id, entry)
-    return class_ids, [names[index] for index in class_ids]
-
-

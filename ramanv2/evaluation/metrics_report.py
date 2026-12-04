@@ -15,6 +15,8 @@ from sklearn.metrics import classification_report, confusion_matrix
 from ramanv2.common.file_ops import write_json
 from ramanv2.common.metrics import compute_classification_metrics
 from ramanv2.experiments.run_context import CONFUSION_MATRIX_FILE_NAME, METRICS_FILE_NAME
+from ramanv2.experiments.run_manifest import ParentLabels
+from ramanv2.inference.folder_labels import compute_folder_metrics
 from ramanv2.common.plotting import (
     configure_matplotlib_fonts,
     resolve_confusion_matrix_figsize,
@@ -25,6 +27,7 @@ from ramanv2.common.plotting import (
 
 
 configure_matplotlib_fonts()
+MAPPED_PARENT_DIR_NAME = "mapped_parent"
 
 
 def write_model_report(
@@ -56,6 +59,45 @@ def write_model_report(
         metric_class_ids=metric_class_ids,
     )
     return target_dir
+
+
+def write_mapped_parent_report(
+    result_dir: Path,
+    parent: ParentLabels,
+    paths: list[str],
+    labels: list[int],
+    predictions: list[int],
+    *,
+    folders: list[str] | None = None,
+    sample_name: str = "val_eval_results.csv",
+    extra_summary: Mapping[str, Any] | None = None,
+) -> Path:
+    """用同一批末层 Top-1 结果生成映射报告，区分属内和跨属错误。"""
+    mapping = parent.child_to_parent
+    parent_truth = [mapping[int(label)] for label in labels]
+    parent_predictions = [mapping[int(label)] for label in predictions]
+    cross_parent = sum(a != b for a, b in zip(parent_truth, parent_predictions))
+    leaf_errors = sum(a != b for a, b in zip(labels, predictions))
+    summary = {
+        **(extra_summary or {}),
+        "prediction_mode": "leaf_top1_mapping",
+        "level_name": parent.level_name,
+        "leaf_errors": {"within_parent": leaf_errors - cross_parent, "cross_parent": cross_parent},
+    }
+    if folders is not None:
+        summary["folder"] = compute_folder_metrics(
+            folders, parent_truth, parent_predictions, parent.class_names
+        )
+    return write_model_report(
+        result_dir / MAPPED_PARENT_DIR_NAME,
+        parent.class_names,
+        paths,
+        parent_truth,
+        parent_predictions,
+        sample_name=sample_name,
+        extra_summary=summary,
+        metric_class_ids=sorted(set(parent_truth)) if folders is not None else None,
+    )
 
 
 def write_baseline_report(

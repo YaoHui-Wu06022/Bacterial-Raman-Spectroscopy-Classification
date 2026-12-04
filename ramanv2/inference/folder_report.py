@@ -1,4 +1,4 @@
-"""test 文件夹推理的文本、图像和运行清单产物。"""
+"""独立推理的文本、图像和运行清单。"""
 
 from __future__ import annotations
 
@@ -60,6 +60,9 @@ def write_file_report(
                 "\n===============================================\n\n",
             ]
         )
+        if "parent_vote" in summary:
+            parent = summary["parent_vote"]
+            lines.append(f"Mapped parent vote  : {parent['predicted_label']} ({parent['majority_count']} votes)\n\n")
     lines.append("===== FILE-LEVEL SUMMARY =====\n\n")
     for label, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
         lines.append(f"{label:20s} : {count}\n")
@@ -70,6 +73,8 @@ def write_file_report(
         lines.append(
             f"Top-1 -> {top_prediction['label']} ({top_prediction['probability'] * 100:.2f}%)\n"
         )
+        if "parent_label" in item:
+            lines.append(f"Mapped parent -> {item['parent_label']}\n")
         lines.append("Top-k predictions:\n")
         for index, prediction in enumerate(item["predictions"], 1):
             lines.append(

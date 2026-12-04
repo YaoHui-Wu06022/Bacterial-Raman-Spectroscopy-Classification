@@ -75,21 +75,24 @@ def open_experiment_context(
 def resolve_run_dir(
     experiment_dir: Path,
     level_name: str,
-    parent_id: int | None,
+    *,
+    registered_run_dir: Path | None = None,
     resume_run_dir: Path | str | None = None,
+    resume_enable: bool = False,
 ) -> Path:
-    """计算模型槽位目录，或校验恢复训练指向的目标槽位。"""
-    slot_dir = experiment_dir / level_name
-    if parent_id is not None:
-        slot_dir = slot_dir / f"{level_name}_{int(parent_id)}"
-    if resume_run_dir is None:
-        return slot_dir
-
-    target_dir = Path(resume_run_dir).resolve()
-    if not target_dir.is_dir():
-        raise ValueError(f"恢复目录不存在：{target_dir}")
-    if target_dir != slot_dir.resolve():
-        raise ValueError(
-            f"恢复目录与当前训练槽位不一致：run={target_dir}，期望位于 {slot_dir}"
-        )
-    return target_dir
+    """新实验直接用实验根，已有实验或旧 checkpoint 保留原位置。"""
+    legacy_dir = experiment_dir / level_name
+    allowed = (experiment_dir, legacy_dir)
+    if registered_run_dir is not None and registered_run_dir not in allowed:
+        raise ValueError(f"已登记的模型目录不属于当前实验：{registered_run_dir}")
+    if resume_run_dir is not None:
+        target_dir = Path(resume_run_dir).resolve()
+        if target_dir not in ((registered_run_dir,) if registered_run_dir is not None else allowed):
+            raise ValueError(f"恢复目录与当前实验不一致：{target_dir}")
+        return target_dir
+    if registered_run_dir is not None:
+        return registered_run_dir
+    if resume_enable and not (experiment_dir / CHECKPOINT_FILE_NAME).is_file():
+        if (legacy_dir / CHECKPOINT_FILE_NAME).is_file():
+            return legacy_dir
+    return experiment_dir

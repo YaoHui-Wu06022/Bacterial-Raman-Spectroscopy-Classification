@@ -17,30 +17,25 @@ from ramanv2.inference.unlabeled_inference import (
 )
 from ramanv2.inference.predictor import load_predictor
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
-from ramanv2.experiments.run_manifest import has_model_path
+from ramanv2.experiments.run_manifest import find_experiment_dirs, resolve_global_level
 from ramanv2.ui.formatting import relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_INFERENCE,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     render_action_error,
-    ui_cache_version,
 )
 from ramanv2.ui.read_cache import (
-    cached_experiment_dirs,
     cached_json_file,
     cached_text_file,
 )
 
 
 def render_sample_inference_page(context) -> None:
-    """选择实验、层级和 inference_data 日期，执行无标签实际推理。"""
+    """选择实验和采集日期，使用全局模型执行实际推理。"""
     st.title("样本推理")
-    st.caption(
-    "实际推理：raw_data → cosmic_data → shift_data，现场生成，不使用标签"
-)
     profile = context.profile()
-    experiment_dirs = _list_experiment_dirs(context, profile)
+    experiment_dirs = find_experiment_dirs(context.experiment_root(profile))
     if not experiment_dirs:
         st.info(f"没有找到 {context.dataset_spec.display_name} 的实验目录")
         return
@@ -56,17 +51,11 @@ def render_sample_inference_page(context) -> None:
     if not isinstance(meta, dict):
         st.error("实验目录缺少 hierarchy_meta.json")
         return
-    level_names = _predict_level_names(meta)
-    if not level_names:
-        st.error("没有训练完成的预测层级")
+    level_name = resolve_global_level(meta)
+    if level_name is None:
+        st.error("没有训练完成的全局模型")
         return
     level_display = _level_display_names(meta)
-    level_name = st.selectbox(
-        "选择预测层级",
-        level_names,
-        format_func=lambda name: level_display.get(name, name),
-        key=f"inference_level_{experiment_dir.name}",
-    )
     target_labels = _target_class_names(meta, level_name)
 
     inference_root = resolve_inference_data_root(context.dataset_spec.dataset_dir)
@@ -74,7 +63,7 @@ def render_sample_inference_page(context) -> None:
     st.caption(f"实验目录：{experiment_dir}")
     metrics = st.columns(3)
     metrics[0].metric("数据集", context.dataset_id)
-    metrics[1].metric("预测层级", level_display.get(level_name, level_name))
+    metrics[1].metric("预测类别", level_display.get(level_name, "类别"))
     metrics[2].metric("模型类别数", len(target_labels))
     if not date_dirs:
         st.info(f"{inference_root} 下没有推理日期")
@@ -110,17 +99,6 @@ def render_sample_inference_page(context) -> None:
     _render_unlabeled_result(date_dir, level_display)
 
 
-def _list_experiment_dirs(context, profile) -> list[Path]:
-    return [
-        Path(path)
-        for path in cached_experiment_dirs(
-            str(context.experiment_root(profile).resolve()),
-            False,
-            ui_cache_version("inference"),
-        )
-    ]
-
-
 @st.cache_resource(show_spinner=False)
 def _load_cached_predictor(experiment_dir: str, level_name: str, meta_modified_ns: int):
     """复用通过统一种标签版本校验的实验模型。"""
@@ -133,23 +111,8 @@ def _get_cached_predictor(experiment_dir: Path, level_name: str):
     return _load_cached_predictor(str(experiment_dir.resolve()), level_name, meta_path.stat().st_mtime_ns)
 
 
-def _predict_level_names(meta: dict[str, Any]) -> list[str]:
-    """返回训练完成的业务层级名称。"""
-    names = [str(name) for name in (meta.get("head_names") or [])]
-    return [name for name in names if _level_has_model(meta, name)]
-
-
-def _level_has_model(meta: dict[str, Any], level_name: str) -> bool:
-    """层级有全局模型或任一父类子模型才算可推理。"""
-    global_entry = (meta.get("level_models") or {}).get(level_name)
-    if has_model_path(global_entry):
-        return True
-    parent_entries = (meta.get("parent_models") or {}).get(level_name) or {}
-    return any(has_model_path(entry) for entry in parent_entries.values())
-
-
 def _level_display_names(meta: dict[str, Any]) -> dict[str, str]:
-    """返回层级到显示名的映射，例如 level_2 -> 属。"""
+    """从实验清单读取类别字段的显示名。"""
     mapping: dict[str, str] = {}
     for item in (meta.get("hierarchy") or {}).get("levels") or []:
         if isinstance(item, dict):
@@ -187,20 +150,25 @@ def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> N
     target_level = str(payload.get("target_level", ""))
     st.caption(
         f"实验：{payload.get('experiment_dir', '')}  "
-        f"层级：{level_display.get(target_level, target_level)}  "
+        f"预测类别：{level_display.get(target_level, '类别')}  "
         f"模型类别数：{payload.get('model_class_count', '')}"
     )
     folders = payload.get("folders") or []
     if not isinstance(folders, list) or not folders:
         st.info("该日期没有样本结果")
         return
+    parent_enable = "mapped_parent_level" in payload
     st.dataframe(
         [
             {
                 "文件夹": folder.get("folder", ""),
                 "状态": folder.get("status", ""),
-                "预测": folder.get("predicted_label", ""),
+                ("种投票" if parent_enable else "预测"): folder.get("predicted_label", ""),
                 "票数": f"{int(folder.get('majority_count', 0))}/{int(folder.get('total_count', 0))}",
+                **({
+                    "属投票": folder["parent_vote"]["predicted_label"],
+                    "属票数": f"{folder['parent_vote']['majority_count']}/{folder['total_count']}",
+                } if parent_enable else {}),
                 "最高票占比": f"{float(folder.get('majority_ratio', 0.0)) * 100:.1f}%",
                 "平均置信度": f"{float(folder.get('mean_top1_probability', 0.0)) * 100:.1f}%",
                 "失败光谱": int(folder.get("failed_count", 0)),

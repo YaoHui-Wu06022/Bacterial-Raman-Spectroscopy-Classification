@@ -63,14 +63,6 @@ class DatasetIndex:
         }
 
     @property
-    def parent_level_name(self) -> dict[str, str | None]:
-        """返回每个层级标签的直接父层级。"""
-        return {
-            level_name: None if index == 0 else self.head_names[index - 1]
-            for index, level_name in enumerate(self.head_names)
-        }
-
-    @property
     def hierarchy_metadata(self) -> dict:
         """导出训练与评估共同校验的类别顺序和父子关系。"""
         return {
@@ -94,10 +86,6 @@ class DatasetIndex:
     def get_level_key(self, index: int, level_name: str) -> str | None:
         """返回样本在指定业务层级的稳定类别键。"""
         return self.hier_names[index].get(self.resolve_level_name(level_name))
-
-    def get_parent_level(self, level_name: str) -> str | None:
-        """返回指定业务层级的直接父层级。"""
-        return self.parent_level_name.get(self.resolve_level_name(level_name))
 
     def resolve_level_name(self, level_name: str) -> str:
         """校验业务层级名称位于当前数据集结构内。"""

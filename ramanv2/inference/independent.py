@@ -17,27 +17,21 @@ from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_directory
-from ramanv2.experiments.run_manifest import load_hierarchy_meta
-from ramanv2.common.paths import find_ancestor_dir
 from ramanv2.experiments.run_context import (
-    CASCADE_MODE_DIR_NAME,
-    HIERARCHY_META_FILE_NAME,
     INFERENCE_RESULT_DIR_NAME,
-    LEVEL_SUMMARY_DIR_NAME,
     TEST_RESULT_DIR_NAME,
 )
 from ramanv2.data.hierarchy_spec import resolve_hierarchy_from_meta
 from ramanv2.experiments.snapshot import load_run_snapshot
 from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.data.profiles import resolve_selection
-from ramanv2.inference.cascade_report import (
+from ramanv2.inference.folder_report import (
     plot_folder_spectra,
     write_file_report,
     write_summary_json,
     write_summary_report,
 )
 from ramanv2.inference.predictor import Predictor, load_predictor, predict_spectrum
-from ramanv2.experiments.run_manifest import entry_model_exists, has_model_path
 from ramanv2.spectra.axis import build_wn_ref, expected_wavenumbers
 from ramanv2.inference.spectrum_input import (
     list_spectrum_paths,
@@ -56,9 +50,10 @@ SUMMARY_TEXT_NAME = "summary.txt"
 SUMMARY_JSON_NAME = "summary.json"
 SPECTRA_FIGURE_NAME = "spectra.png"
 
+
 def run_independent_inference(
     source_dir: Path | str,
-    level_name: int | str,
+    level_name: int | str | None = None,
     *,
     predictor: Predictor | None = None,
     input_dir: Path | str | None = None,
@@ -71,17 +66,14 @@ def run_independent_inference(
     seed: int | None = None,
     output_dir: Path | None = None,
 ) -> Path:
-    """运行层级级联样本推理并发布 `inference_result/` 产物目录。
+    """运行单模型的独立样本推理并发布 `inference_result/`。
 
     每个文件夹按 cell 分组随机抽取最多 ``INFERENCE_SAMPLES_PER_FOLDER`` 条，
     同一 cell 至多一条。
     """
     target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
-        experiment_dir = find_ancestor_dir(source_dir, HIERARCHY_META_FILE_NAME)
-        predictor = load_predictor(experiment_dir, target_device, level_name)
-    elif predictor.run_dir is not None:
-        raise ValueError("inference_result 只记录级联预测，请从实验根加载模型")
+        predictor = load_predictor(source_dir, target_device, level_name)
     preprocessor = InputPreprocessor(predictor.input_spec, target_device)
     test_dir = _resolve_test_dir(predictor, input_dir)
     input_dirs = resolve_input_dirs(test_dir, one_dir)
@@ -107,7 +99,7 @@ def run_independent_inference(
         str(row["folder"]): (str(row["expected_label"]) if row.get("expected_label") else None)
         for row in selection_rows
     }
-    target_dir = output_dir if output_dir is not None else _resolve_result_dir(predictor)
+    target_dir = output_dir or predictor.run_dir / TEST_RESULT_DIR_NAME / INFERENCE_RESULT_DIR_NAME
     temp_dir = target_dir.parent / f".{target_dir.name}_building_{uuid4().hex[:8]}"
     temp_dir.mkdir(parents=True)
     try:
@@ -125,101 +117,19 @@ def run_independent_inference(
             seed,
         )
         summary = write_summary_report(temp_dir / SUMMARY_TEXT_NAME, rows, evaluate_enable)
+        parent_rows = [row["parent_vote"] for row in rows if "parent_vote" in row]
+        if parent_rows:
+            summary["mapped_parent"] = write_summary_report(
+                temp_dir / "mapped_parent_summary.txt", parent_rows, evaluate_enable
+            )
         summary["input_dir"] = str(test_dir)
         write_summary_json(temp_dir / SUMMARY_JSON_NAME, summary)
         publish_directory(temp_dir, target_dir)
     except Exception:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
-    print(f"[Saved] cascade inference results -> {target_dir}")
+    print(f"[Saved] inference results -> {target_dir}")
     return target_dir
-
-
-def run_experiment_inference(
-    source_dir: Path | str,
-    input_dir: Path | str,
-    levels: tuple[str, ...] = ("level_1", "level_2"),
-    *,
-    device: torch.device | str | None = None,
-    seed: int | None = 42,
-    sample_limit: int | None = INFERENCE_SAMPLES_PER_FOLDER,
-    result_dirs: dict[str, Path] | None = None,
-) -> dict[str, Path]:
-    """按层级生成级联 inference_result；跳过未训练完整的层级。"""
-    experiment_dir = find_ancestor_dir(source_dir, HIERARCHY_META_FILE_NAME)
-    meta = load_hierarchy_meta(experiment_dir / HIERARCHY_META_FILE_NAME)
-    if meta is None:
-        raise FileNotFoundError(f"缺少 {HIERARCHY_META_FILE_NAME}：{experiment_dir}")
-    test_dir = Path(input_dir).resolve()
-    if not test_dir.is_dir():
-        raise FileNotFoundError(f"测试目录不存在：{test_dir}")
-    head_names = tuple(meta.get("head_names") or [])
-    results: dict[str, Path] = {}
-    for level_name in levels:
-        if level_name not in head_names:
-            print(f"[Inference] 跳过 {level_name}：实验未训练该层级")
-            continue
-        level_index = head_names.index(level_name)
-        global_entry = (meta.get("level_models") or {}).get(level_name)
-        prerequisites = () if has_model_path(global_entry) else head_names[:level_index]
-        if any(
-            not _level_models_ready(meta, experiment_dir, prerequisite)
-            for prerequisite in prerequisites
-        ):
-            print(f"[Inference] 跳过 {level_name}：上级模型未就绪")
-            continue
-        if not _level_models_ready(meta, experiment_dir, level_name):
-            print(f"[Inference] 跳过 {level_name}：模型槽位未补齐")
-            continue
-        if _is_direct_pass_level(meta, level_name):
-            print(f"[Inference] 跳过 {level_name}：单类层级直通，无模型产物")
-            continue
-        results[level_name] = run_independent_inference(
-            experiment_dir,
-            level_name,
-            input_dir=test_dir,
-            device=device,
-            sample_limit=sample_limit,
-            seed=seed,
-            output_dir=(result_dirs or {}).get(level_name),
-        )
-    return results
-
-
-def _level_models_ready(
-    meta: dict[str, Any],
-    experiment_dir: Path,
-    level_name: str,
-) -> bool:
-    """判断一个层级的全局模型或全部多子类父模型是否已落盘。"""
-    global_entry = (meta.get("level_models") or {}).get(level_name)
-    if has_model_path(global_entry):
-        return entry_model_exists(experiment_dir, global_entry)
-    parent_map = (meta.get("parent_to_children") or {}).get(level_name) or {}
-    parent_models = (meta.get("parent_models") or {}).get(level_name) or {}
-    if not parent_map:
-        return _is_direct_pass_level(meta, level_name)
-    for parent_text, children in parent_map.items():
-        if len(children) <= 1:
-            continue
-        entry = parent_models.get(str(parent_text))
-        if not has_model_path(entry):
-            return False
-        if not entry_model_exists(experiment_dir, entry):
-            return False
-    return True
-
-
-def _is_direct_pass_level(meta: dict[str, Any], level_name: str) -> bool:
-    """判断层级是否只有一个类别且没有该层模型，可直接透传。"""
-    class_names = (meta.get("class_names_by_level") or {}).get(level_name) or []
-    if len(class_names) != 1:
-        return False
-    global_entry = (meta.get("level_models") or {}).get(level_name)
-    if has_model_path(global_entry):
-        return False
-    parent_entries = (meta.get("parent_models") or {}).get(level_name) or {}
-    return not any(has_model_path(entry) for entry in parent_entries.values())
 
 
 def _run_folder_predictions(
@@ -313,6 +223,17 @@ def _run_single_folder(
     if not predictions:
         return None
     row = build_folder_summary(folder_name, expected_label, class_names, predictions)
+    if (parent_labels := predictor.parent_labels) is not None:
+        expected_parent = None
+        if expected_label in class_names:
+            parent_id = parent_labels.child_to_parent[class_names.index(expected_label)]
+            expected_parent = parent_labels.class_names[parent_id]
+        row["parent_vote"] = build_folder_summary(
+            folder_name,
+            expected_parent,
+            parent_labels.class_names,
+            [{"top1_label": item["parent_label"]} for item in predictions],
+        )
     row["file_predictions"] = predictions
     folder_output_dir = output_dir / folder_name
     folder_output_dir.mkdir(parents=True)
@@ -349,37 +270,6 @@ def _resolve_test_dir(predictor: Predictor, input_dir: Path | str | None) -> Pat
     return test_dir if test_dir.is_dir() else selection.test_root
 
 
-def resolve_cascade_test_result_dir(
-    experiment_dir: Path | str,
-    meta: dict[str, Any],
-    level_name: str,
-) -> Path:
-    """返回从头级联模式的测试结果目录。"""
-    level_dir = Path(experiment_dir) / level_name
-    global_entry = (meta.get("level_models") or {}).get(level_name)
-    if has_model_path(global_entry):
-        return level_dir / TEST_RESULT_DIR_NAME
-    return level_dir / LEVEL_SUMMARY_DIR_NAME / CASCADE_MODE_DIR_NAME / TEST_RESULT_DIR_NAME
-
-
-def resolve_level_inference_dir(
-    experiment_dir: Path | str,
-    meta: dict[str, Any],
-    level_name: str,
-) -> Path:
-    """返回挂在从头级联 test_result 下的 inference_result 目录。"""
-    return resolve_cascade_test_result_dir(experiment_dir, meta, level_name) / INFERENCE_RESULT_DIR_NAME
-
-
-def _resolve_result_dir(predictor: Predictor) -> Path:
-    """返回层级级联推理结果目录。"""
-    return resolve_level_inference_dir(
-        predictor.experiment_dir,
-        predictor.meta,
-        predictor.predict_level,
-    )
-
-
 def _build_train_mean_bank(predictor: Predictor, preprocessor) -> dict[str, np.ndarray]:
     """按目标层级汇总训练集每个类别的均值输入谱。"""
     selection = resolve_selection(predictor.dataset_id, predictor.profile_id)
@@ -411,9 +301,4 @@ def _build_train_mean_bank(predictor: Predictor, preprocessor) -> dict[str, np.n
     }
 
 
-__all__ = [
-    "resolve_cascade_test_result_dir",
-    "resolve_level_inference_dir",
-    "run_experiment_inference",
-    "run_independent_inference",
-]
+__all__ = ["run_independent_inference"]

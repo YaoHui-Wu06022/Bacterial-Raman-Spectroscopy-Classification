@@ -12,7 +12,6 @@ from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.count import collect_taxon_counts, summarize_dataset, summarize_dataset_hierarchy
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.runtime.index import DatasetIndex
-from ramanv2.experiments.run_manifest import find_experiment_dirs, find_model_slot_dirs
 from ramanv2.pipeline.cleaning import scan_date_names
 
 
@@ -29,7 +28,7 @@ def cached_dataset_hierarchy_summary(
     hierarchy_payload: str,
     version: int | tuple[int, int],
 ) -> dict[str, object]:
-    """按 profile 层级缓存类别计数；层级配置变化时签名随之失效。"""
+    """按分类配置缓存类别数量。"""
     del version
     return summarize_dataset_hierarchy(
         Path(root_dir),
@@ -43,7 +42,7 @@ def cached_dataset_taxon_counts(
     hierarchy_payload: str,
     version: int,
 ) -> dict[str, object]:
-    """缓存层级/类别明细；层级或 dataset 版本变化时失效。"""
+    """缓存类别明细，分类配置或数据变化时失效。"""
     del version
     return collect_taxon_counts(
         Path(root_dir),
@@ -118,21 +117,3 @@ def cached_calibration_reports(
         date_name: load_calibration_report(root, date_name)
         for date_name, _, _ in report_fingerprint
     }
-
-
-@st.cache_data(show_spinner=False)
-def cached_run_dirs(level_dir: str, version: int) -> tuple[str, ...]:
-    """缓存结果分析页的模型槽位扫描。"""
-    del version
-    return tuple(str(path.resolve()) for path in find_model_slot_dirs(level_dir))
-
-
-@st.cache_data(show_spinner=False)
-def cached_experiment_dirs(
-    experiment_parent: str,
-    require_complete: bool,
-    version: int,
-) -> tuple[str, ...]:
-    """缓存一个输出命名空间下的实验目录；完整模式要求切分与配置快照齐全。"""
-    del version
-    return tuple(str(path) for path in find_experiment_dirs(experiment_parent, require_complete=require_complete))

@@ -59,13 +59,13 @@ SUPPLEMENT_RECONFIRM_KEY = "full_init_supplement_reconfirm"
 
 
 def _render_taxon_counts(init_root: Path, hierarchy) -> None:
-    """按当前层级展示父级汇总与各类别明细，普通交互复用缓存。"""
+    """展示分类汇总与各类别明细，普通交互复用缓存。"""
     if hierarchy.is_flat:
         if not init_root.is_dir() or not st.checkbox("查看类别数量统计", key="show_flat_label_counts"):
             return
         container = st.container()
     else:
-        container = st.expander("层级数量统计", expanded=False)
+        container = st.expander("类别数量统计", expanded=False)
     with container:
         counts = cached_dataset_taxon_counts(
             str(init_root.resolve()),
@@ -83,9 +83,9 @@ def _render_taxon_counts(init_root: Path, hierarchy) -> None:
         if not rows:
             st.info("init 中没有可统计的光谱")
             return
-        st.caption("仅统计 init，按层级分组，不含 init_test")
+        st.caption("统计 init 中的分类数量")
         detail_label = levels[-1]
-        summary_label = levels[-2] if len(levels) >= 2 else "层级"
+        summary_label = levels[-2] if len(levels) >= 2 else "分类"
         summary_tab, detail_tab = st.tabs([f"各{summary_label}汇总", f"各{detail_label}明细"])
         with summary_tab:
             st.dataframe([
@@ -166,7 +166,7 @@ def _render_prefix_plot_section(
             st.info("暂无可查看的 prefix-plot")
             return
         group_name = st.selectbox(
-            "选择查看的类别" if flat else "选择查看的层级分组",
+            "选择查看的类别" if flat else "选择查看的分类组",
             sorted(group_paths, key=build_natural_key),
             key=f"{key}_genus",
         )
@@ -262,7 +262,7 @@ def _render_date_dataset_update(
     with st.expander("按日期更新 init / init_test", expanded=False):
         render_flash("date_update")
         if _build_report_stale(context, state.dataset_builds.get("full_init")):
-            st.warning("层级配置已变化，请先重建全量 init。")
+            st.warning("分类配置已变化，请先重建全量 init。")
             return
         if not candidates:
             st.info("没有可更新的日期：请先完成仿射并生成 shift")
@@ -390,7 +390,7 @@ def _render_dataset_transfer(context: PageContext, state, catalog: DatasetMappin
         if genus is None:
             st.info(f"种前缀 {prefix} 未映射到属，请补充分类名单")
         else:
-            caption = "整夹移入 init_test；普通来源保留现有文件夹名。" if to_test_enable else f"整夹移回 init 对应层级目录，按 {prefix} 和采集日期追加编号。"
+            caption = "整夹移入 init_test；普通来源保留现有文件夹名。" if to_test_enable else f"整夹移回 init 对应分类目录，按 {prefix} 和采集日期追加编号。"
             st.caption(caption + "仅更新对应审核图")
         label = "将所选 init 直接移入 init_test" if to_test_enable else "将所选 init_test 直接移回 init"
         if not st.button(label, key=f"{key}_confirm", disabled=genus is None, width="stretch"):
@@ -567,7 +567,7 @@ def _render_test_selection(
 
 
 def _build_report_stale(context: PageContext, report: object) -> bool:
-    """构建报告中的层级与当前数据集配置不一致时视为待重建。"""
+    """构建报告中的分类配置发生变化时视为待重建。"""
     if not isinstance(report, dict):
         return False
     signature = report.get("hierarchy_signature")
@@ -680,7 +680,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         "状态",
         "已生成" if full_init_ready else "待重建" if full_summary["exists"] else "未生成",
     )
-    metrics[1].metric("末层类别数", f"{class_count} 个")
+    metrics[1].metric("类别数", f"{class_count} 个")
     metrics[2].metric("来源组数", f"{full_summary['folder_count']} 个")
     metrics[3].metric("init 光谱", f"{full_summary['file_count']} 条")
     metrics[4].metric("init_test 光谱", f"{test_summary['file_count']} 条")
@@ -701,10 +701,10 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         if full_report.get("supplement_pending") or (full_report.get("status") == "pending" and not full_report.get("pending_dates")):
             st.caption("补充数据待同步，请重建全量 init。")
         if stale:
-            st.caption("层级配置已变化，请重建全量 init。")
+            st.caption("分类配置已变化，请重建全量 init。")
     if hierarchy_levels:
         st.caption(
-            "层级计数："
+            "分类统计："
             + "；".join(f"{level['name']} {level['count']} 个" for level in hierarchy_levels)
         )
     _render_taxon_counts(context.init_root, context.hierarchy)

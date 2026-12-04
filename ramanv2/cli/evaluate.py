@@ -10,24 +10,12 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     targets = parser.add_subparsers(dest="target", required=True)
     model = targets.add_parser("model", help="评估深度模型槽位")
     baseline = targets.add_parser("baseline", help="运行 PCA-SVM baseline")
-    summary = targets.add_parser("summary", help="拼接某层级多个模型的验证/测试结果")
     _configure_model_parser(model)
     _configure_baseline_parser(baseline)
-    _configure_summary_parser(summary)
 
 
 def run_command(args: argparse.Namespace) -> int:
-    """执行已经解析完成的模型评估、PCA-SVM baseline 或层级汇总。"""
-    if args.target == "summary":
-        from ramanv2.evaluation.level_summary import summarize_level_results
-
-        report = summarize_level_results(
-            args.source_dir,
-            args.level,
-            "cpu" if args.cpu else None,
-        )
-        print(report["level_summary_dir"])
-        return 0
+    """执行全局模型或 PCA-SVM 的验证评估。"""
     from ramanv2.evaluation.slot_flow import evaluate_slot_bundle
 
     if args.target == "model":
@@ -79,15 +67,7 @@ def _configure_baseline_parser(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(run_command=run_command)
 
 
-def _configure_summary_parser(parser: argparse.ArgumentParser) -> None:
-    """注册层级汇总参数。"""
-    parser.add_argument("--source-dir", required=True, help="实验目录")
-    parser.add_argument("--level", required=True, help="目标层级，例如 level_2")
-    parser.add_argument("--cpu", action="store_true", help="强制使用 CPU")
-    parser.set_defaults(run_command=run_command)
-
-
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
     """注册评估目标共有的模型槽位和层级参数。"""
     parser.add_argument("--source-dir", required=True, help="模型槽位目录")
-    parser.add_argument("--level", required=True, help="目标层级，例如 level_1")
+    parser.add_argument("--level", help="可选校验项，须与实验模型一致")

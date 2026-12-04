@@ -80,10 +80,22 @@ class FocalLoss(torch.nn.Module):
         targets = targets[valid_mask]
         ce_loss = ce_loss[valid_mask]
 
-        focal_factor = (1 - torch.exp(-ce_loss)) ** self.gamma
+        if 0 < self.gamma < 1:
+            # 交叉熵恰好为零时，Focal Loss 的梯度极限也是零。
+            positive = ce_loss > 0
+            focal_base = (-torch.expm1(-ce_loss)).masked_fill(~positive, 1)
+            focal_factor = focal_base.pow(self.gamma).masked_fill(~positive, 0)
+        else:
+            focal_factor = (1 - torch.exp(-ce_loss)) ** self.gamma
         if self.weight is not None:
             return self.weight[targets] * focal_factor * ce_loss
         return focal_factor * ce_loss
+
+
+def compute_parent_logits(logits: torch.Tensor, parent_child_mask: torch.Tensor) -> torch.Tensor:
+    """对同一父类内的末层 logits 做归并，softmax 后等于父类概率和。"""
+    grouped_logits = logits.float().unsqueeze(1).masked_fill(~parent_child_mask, -torch.inf)
+    return torch.logsumexp(grouped_logits, dim=-1)
 
 
 def compute_align_loss(features: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:

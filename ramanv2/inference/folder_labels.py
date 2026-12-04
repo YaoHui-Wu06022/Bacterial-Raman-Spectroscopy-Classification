@@ -76,7 +76,7 @@ def build_test_folder_labels(
 def build_folder_summary(
     folder_name: str,
     expected_label: str | None,
-    class_names: list[str],
+    class_names: Sequence[str],
     predictions: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """汇总文件夹投票，直接取票数最多的标签作为文件夹输出。"""
@@ -99,4 +99,31 @@ def build_folder_summary(
         "correct_count": int(correct_count),
         "correct_ratio": correct_count / total_count if total_count else 0.0,
         "folder_correct": bool(expected_in_model and majority_label == expected_label),
+    }
+
+
+def compute_folder_metrics(
+    folders: list[str],
+    truth: list[int],
+    predictions: list[int],
+    class_names: Sequence[str],
+) -> dict[str, Any]:
+    """按文件夹汇总逐谱的 Top-1 标签，保留各文件夹的票选结果。"""
+    predictions_by_folder: dict[str, list[dict[str, str]]] = {}
+    truth_by_folder: dict[str, int] = {}
+    for folder, expected, predicted in zip(folders, truth, predictions):
+        predictions_by_folder.setdefault(folder, []).append(
+            {"top1_label": class_names[int(predicted)]}
+        )
+        truth_by_folder.setdefault(folder, int(expected))
+    rows = [
+        build_folder_summary(folder, class_names[truth_by_folder[folder]], class_names, votes)
+        for folder, votes in predictions_by_folder.items()
+    ]
+    correct = sum(row["folder_correct"] for row in rows)
+    return {
+        "folder_count": len(rows),
+        "folder_correct": correct,
+        "folder_accuracy": correct / len(rows) if rows else 0.0,
+        "rows": rows,
     }

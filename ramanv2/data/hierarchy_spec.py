@@ -1,4 +1,4 @@
-"""数据集层级配置：dataset/<id>/hierarchy.json。"""
+"""数据集业务层级及实验快照中的层级表示。"""
 
 from __future__ import annotations
 
@@ -8,12 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from ramanv2.common.file_ops import read_json
 from ramanv2.core.label_schema import FLAT_LABEL_SCHEMA, HIERARCHY_LABEL_SCHEMA
 from ramanv2.data.naming import parse_folder_prefix
 
 
-HIERARCHY_FILE_NAME = "hierarchy.json"
 HIERARCHY_VERSION = 1
 
 
@@ -77,7 +75,7 @@ class HierarchySpec:
 
     @classmethod
     def flat(cls) -> "HierarchySpec":
-        """无 hierarchy.json 时的默认单层：按来源前缀生成父目录。"""
+        """无 taxonomy 时的默认单层：按来源前缀生成父目录。"""
         return cls(
             levels=(HierarchyLevel("level_1", "类别", directory=True),),
             mappings={},
@@ -106,15 +104,6 @@ class HierarchySpec:
             if isinstance(mapping, Mapping)
         }
         return cls(levels=levels, mappings=mappings, explicit=True)
-
-    @classmethod
-    def load(cls, path: Path | str | None) -> "HierarchySpec":
-        if path is None:
-            return cls.flat()
-        target = Path(path)
-        if not target.is_file():
-            return cls.flat()
-        return cls.from_payload(read_json(target))
 
     @property
     def is_flat(self) -> bool:

@@ -1,4 +1,4 @@
-"""训练集切分、范围解析与局部标签映射。"""
+"""末层分类的训练任务与数据切分。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 
-from ramanv2.data.labels import select_parent_indices
 from ramanv2.experiments.split import load_split_files, save_split_files
 
 
@@ -18,105 +17,31 @@ class TrainTask:
 
     level_name: str
     level_index: int
-    head_names: tuple[str, ...]
-    visible_class_ids: tuple[int, ...]
-    label_map: np.ndarray | None
     train_indices: np.ndarray
     val_indices: np.ndarray
     weight_labels: np.ndarray
-    parent_id: int | None
-    model_tag: str
-
-    @property
-    def num_classes(self) -> int:
-        """返回当前分类头可见的类别数。"""
-        return len(self.visible_class_ids)
+    num_classes: int
 
 
-def build_global_train_task(
+def build_train_task(
     dataset: Any,
-    level_name: str,
     train_indices: np.ndarray | list[int],
     val_indices: np.ndarray | list[int],
 ) -> TrainTask:
-    """构建使用指定层全部类别的全局训练任务。"""
-    resolved_level = dataset.resolve_level_name(level_name)
-    level_index = dataset.head_name_to_idx[resolved_level]
+    """构建末层全部类别的训练任务。"""
+    level_name = dataset.level_names[-1]
+    level_index = dataset.head_name_to_idx[level_name]
     task_train_indices = _freeze_indices(train_indices)
     task_val_indices = _freeze_indices(val_indices)
-    visible_class_ids = tuple(range(dataset.num_classes_by_level[resolved_level]))
     return TrainTask(
-        level_name=resolved_level,
+        level_name=level_name,
         level_index=level_index,
-        head_names=tuple(dataset.head_names),
-        visible_class_ids=visible_class_ids,
-        label_map=None,
         train_indices=task_train_indices,
         val_indices=task_val_indices,
         weight_labels=_freeze_indices(
             dataset.level_labels[task_train_indices, level_index]
         ),
-        parent_id=None,
-        model_tag=resolved_level,
-    )
-
-
-def build_parent_train_task(
-    dataset: Any,
-    level_name: str,
-    parent_id: int,
-    train_indices: np.ndarray | list[int],
-    val_indices: np.ndarray | list[int],
-) -> TrainTask | None:
-    """构建指定父类内的子模型任务；样本从实验级切分中筛选，保证与上层同源。"""
-    resolved_level = dataset.resolve_level_name(level_name)
-    parent_level = dataset.get_parent_level(resolved_level)
-    if parent_level is None:
-        raise ValueError(f"{resolved_level} 没有父层，不能构建父类子模型任务")
-
-    child_ids = tuple(
-        dataset.parent_to_children.get(resolved_level, {}).get(int(parent_id), [])
-    )
-    if len(child_ids) <= 1:
-        return None
-
-    level_index = dataset.head_name_to_idx[resolved_level]
-    parent_level_index = dataset.head_name_to_idx[parent_level]
-    task_train_indices = _freeze_indices(
-        select_parent_indices(
-            dataset.level_labels,
-            train_indices,
-            parent_index=parent_level_index,
-            level_index=level_index,
-            parent_id=parent_id,
-        )
-    )
-    task_val_indices = _freeze_indices(
-        select_parent_indices(
-            dataset.level_labels,
-            val_indices,
-            parent_index=parent_level_index,
-            level_index=level_index,
-            parent_id=parent_id,
-        )
-    )
-    label_map = build_label_map_np(
-        list(child_ids),
-        dataset.num_classes_by_level[resolved_level],
-    )
-    return TrainTask(
-        level_name=resolved_level,
-        level_index=level_index,
-        head_names=tuple(dataset.head_names),
-        visible_class_ids=child_ids,
-        label_map=_freeze_indices(label_map),
-        train_indices=task_train_indices,
-        val_indices=task_val_indices,
-        weight_labels=_freeze_indices(
-            label_map[dataset.level_labels[task_train_indices, level_index]]
-        ),
-        parent_id=int(parent_id),
-        model_tag=f"{resolved_level}_{int(parent_id)}",
+        num_classes=dataset.num_classes_by_level[level_name],
     )
 
 
@@ -165,7 +90,7 @@ def resolve_train_split(
     split_dir: Path | str,
     reuse_existing_enable: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """生成或复用实验级训练切分；同实验内所有模型共用同一份索引。"""
+    """生成训练切分，或在续训时复用实验已保存的索引。"""
     existing_split = load_split_files(dataset, split_dir) if reuse_existing_enable else None
     if existing_split is not None:
         train_indices, val_indices = existing_split
@@ -182,66 +107,4 @@ def resolve_train_split(
         f"train={len(train_indices)}, val={len(val_indices)}"
     )
     return np.asarray(train_indices), np.asarray(val_indices)
-
-
-def resolve_parent_target(
-    dataset: Any,
-    level_name: str,
-    parent_id: int | None,
-    parent_name: str | None,
-    global_head_enable: bool = False,
-) -> int | None:
-    """解析本次训练的目标父类；全局模型返回 None。
-
-    ``global_head_enable`` 为真时表示训练该层全部类别的全局模型，
-    任意层级都允许不指定父类；否则首层全局，其余层级必须指定父类。
-    """
-    resolved_level = dataset.resolve_level_name(level_name)
-    if global_head_enable:
-        if parent_id is not None or parent_name is not None:
-            raise ValueError("训练全局模型时不能指定 parent")
-        return None
-    parent_level = dataset.get_parent_level(resolved_level)
-    if parent_level is None:
-        if parent_id is not None or parent_name is not None:
-            raise ValueError(f"{resolved_level} 没有父层，不能指定 parent")
-        return None
-    if parent_id is not None and parent_name is not None:
-        raise ValueError("parent_id 与 parent_name 只能指定一个")
-    if parent_name is not None:
-        parent_level_index = dataset.head_name_to_idx[parent_level]
-        parent_id = _resolve_parent_index_by_name(
-            dataset,
-            parent_level_index,
-            parent_name,
-        )
-        if parent_id is None:
-            raise ValueError(f"{parent_level} 中找不到父类名称：{parent_name}")
-    if parent_id is None:
-        raise ValueError(f"训练 {resolved_level} 必须指定 parent（父类索引或名称）")
-    parent_id = int(parent_id)
-    if parent_id not in dataset.parent_to_children.get(resolved_level, {}):
-        raise ValueError(f"{parent_level} 中不存在父类索引：{parent_id}")
-    return parent_id
-
-
-def _resolve_parent_index_by_name(
-    dataset: Any,
-    parent_level_index: int,
-    parent_name: str,
-) -> int | None:
-    """读取指定父层名称对应的全局类别索引。"""
-    return dataset.label_maps_by_level[parent_level_index].get(parent_name)
-
-
-def build_label_map_np(
-    child_ids: list[int] | np.ndarray,
-    num_classes: int,
-) -> np.ndarray:
-    """将全局类别索引映射为父类内子模型使用的局部类别索引。"""
-    mapping = np.full(num_classes, -1, dtype=np.int64)
-    for local_index, global_index in enumerate(child_ids):
-        mapping[int(global_index)] = local_index
-    return mapping
-
 

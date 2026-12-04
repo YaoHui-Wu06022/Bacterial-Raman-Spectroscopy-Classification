@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
 
 import numpy as np
 import torch
@@ -30,8 +29,6 @@ from ramanv2.experiments.run_context import (
 from ramanv2.experiments.data_context import (
     ExperimentDataContext,
     load_experiment_data_context,
-    resolve_level_name,
-    resolve_run_class_ids,
     resolve_run_entry,
 )
 from ramanv2.inference.predictor import load_predictor
@@ -43,11 +40,9 @@ class AnalysisTask:
     """一个模型槽位的分析范围。"""
 
     level_name: str
-    parent_id: int | None
     class_ids: tuple[int, ...]
     class_names: tuple[str, ...]
     slot_dir: str
-    entry: Mapping[str, Any]
     train_indices: np.ndarray
     validation_indices: np.ndarray
 
@@ -66,8 +61,7 @@ def interpret_slot(
     缺省时按注册表解析。
     """
     context = load_experiment_data_context(source_dir, train_dir=train_dir)
-    level = resolve_level_name(context, level_name)
-    task = build_slot_task(context, level)
+    task = build_slot_task(context, level_name)
     return _run_slot_analysis(
         context,
         task,
@@ -85,11 +79,10 @@ def umap_slot(
 ) -> Path:
     """只为一个模型槽位重新生成 Train/Val 联合 UMAP。"""
     context = load_experiment_data_context(source_dir, train_dir=train_dir)
-    level = resolve_level_name(context, level_name)
-    task = build_slot_task(context, level)
+    task = build_slot_task(context, level_name)
     target_device = resolve_device(device)
     predictor = load_predictor(task.slot_dir, target_device, task.level_name)
-    model = predictor.load_model(task.level_name, task.entry, task.parent_id)
+    model = predictor.model
     output_path = (
         Path(task.slot_dir)
         / ANALYSIS_RESULT_DIR_NAME
@@ -107,39 +100,17 @@ def umap_slot(
 
 
 def build_slot_task(context: ExperimentDataContext, level_name: str) -> AnalysisTask:
-    """按模型槽位的类别空间筛选固定训练与验证索引。"""
+    """按模型槽位加载其固定训练与验证切分。"""
     run_entry = resolve_run_entry(context, level_name, action="分析")
     level_name = run_entry.level_name
-    parent_id = run_entry.parent_id
-    class_ids = tuple(resolve_run_class_ids(context, run_entry))
-    if not class_ids:
-        raise ValueError(f"{level_name} 缺少可分析类别")
-    level_index = context.dataset_index.head_name_to_idx[level_name]
-    parent_index = (
-        None
-        if parent_id is None
-        else context.dataset_index.head_name_to_idx[
-            context.dataset_index.get_parent_level(level_name)
-        ]
-    )
-
-    def select(indices):
-        labels = context.dataset_index.level_labels[indices]
-        mask = np.isin(labels[:, level_index], class_ids)
-        if parent_index is not None:
-            mask &= labels[:, parent_index] == parent_id
-        return indices[mask]
-
-    all_names = context.dataset_index.get_class_names(level_name)
+    class_names = tuple(context.dataset_index.get_class_names(level_name))
     return AnalysisTask(
         level_name=level_name,
-        parent_id=parent_id,
-        class_ids=class_ids,
-        class_names=tuple(all_names[index] for index in class_ids),
+        class_ids=tuple(range(len(class_names))),
+        class_names=class_names,
         slot_dir=str(run_entry.run_dir),
-        entry=run_entry.values,
-        train_indices=select(context.train_indices),
-        validation_indices=select(context.validation_indices),
+        train_indices=context.train_indices,
+        validation_indices=context.validation_indices,
     )
 
 
@@ -197,7 +168,7 @@ def _analyze_task(
 ) -> tuple[np.ndarray, dict[str, float]]:
     """执行一个模型任务的 IG、层归因、图表和可选 UMAP。"""
     predictor = load_predictor(task.slot_dir, device, task.level_name)
-    model = predictor.load_model(task.level_name, task.entry, task.parent_id)
+    model = predictor.model
     config = context.config.analysis
     sample_count = len(
         task.train_indices if config.attribution_split == "train" else task.validation_indices

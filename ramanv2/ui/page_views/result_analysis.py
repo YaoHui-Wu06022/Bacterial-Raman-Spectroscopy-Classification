@@ -9,10 +9,10 @@ from pathlib import Path
 import streamlit as st
 
 from ramanv2.analysis.interpret import interpret_slot, umap_slot
-from ramanv2.common.paths import build_natural_key
 from ramanv2.experiments.run_context import (
     ANALYSIS_LOG_FILE_NAME,
     ANALYSIS_RESULT_DIR_NAME,
+    BASELINE_TEST_RESULT_DIR_NAME,
     BASELINE_VAL_RESULT_DIR_NAME,
     CASCADE_MODE_DIR_NAME,
     CONFUSION_MATRIX_FILE_NAME,
@@ -24,174 +24,118 @@ from ramanv2.experiments.run_context import (
     UMAP_FIGURE_NAME,
     VAL_RESULT_DIR_NAME,
 )
+from ramanv2.evaluation.metrics_report import MAPPED_PARENT_DIR_NAME
 from ramanv2.evaluation.pca_svm import BaselineSpec
 from ramanv2.evaluation.slot_flow import evaluate_slot_bundle
-from ramanv2.evaluation.level_summary import summarize_level_results
-from ramanv2.experiments.run_manifest import find_level_dirs, has_model_path, load_hierarchy_meta
-from ramanv2.ui.read_cache import (
-    cached_experiment_dirs,
-    cached_json_file,
-    cached_run_dirs,
-    cached_text_file,
+from ramanv2.experiments.run_manifest import (
+    can_recompute_results,
+    entry_model_exists,
+    find_experiment_dirs,
+    find_level_dirs,
+    find_result_runs,
+    load_hierarchy_meta,
+    resolve_entry_path,
+    resolve_global_level,
 )
+from ramanv2.ui.read_cache import cached_json_file, cached_text_file
 from ramanv2.ui.formatting import format_ratio, relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_ANALYSIS,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     render_action_error,
-    ui_cache_version,
 )
 
 
 @dataclass(frozen=True)
 class ResultSection:
-    """描述一个结果区块的差异；按钮、读取门控与错误处理共用一套。"""
-
-    key: str
     title: str
-    read_label: str
-    compute_label: str
-    compute: Callable[[Path, str], None]
-    result_path: Callable[[Path], Path]
-    exists: Callable[[Path], bool]
-    missing_message: str
-    pending_message: str
-    error_label: str
-    success_message: str
+    relative_path: str
     render: Callable[[Path], None]
-
-    @property
-    def read_key(self) -> str:
-        return f"result_analysis_{self.key}_read"
+    compute: Callable[[Path, str], object] | None = None
 
 
 def render_result_analysis_page(context) -> None:
-    """按实验目录、层级和 run 逐级选择并展示结果。"""
+    """直接读取选中实验的模型报告。"""
     st.title("结果分析")
-    experiments = _list_experiment_dirs(context)
-    if not experiments:
-        st.info("未发现包含完整切分和层级元数据的实验")
-        return
-    experiment_labels = [relative_label(path, context.project_root) for path in experiments]
-    experiment_label = st.selectbox(
-        "实验目录", experiment_labels,
-        index=_selected_index("result_analysis_experiment", experiment_labels),
-        key="result_analysis_experiment_select",
-    )
-    experiment_dir = experiments[experiment_labels.index(experiment_label)]
-    st.session_state["result_analysis_experiment"] = experiment_label
-    levels = find_level_dirs(experiment_dir)
-    if not levels:
-        st.warning("实验目录中没有可用层级")
-        return
-    level_names = [path.name for path in levels]
-    level_name = st.selectbox(
-        "层级", level_names,
-        index=_selected_index("result_analysis_level", level_names),
-        key="result_analysis_level_select",
-    )
-    st.session_state["result_analysis_level"] = level_name
-    run_dirs = _find_run_dirs(experiment_dir / level_name)
-    meta = load_hierarchy_meta(experiment_dir / HIERARCHY_META_FILE_NAME)
-    global_entry = (meta.get("level_models") or {}).get(level_name) if meta else None
-    if run_dirs and not has_model_path(global_entry):
-        _render_level_summary(experiment_dir, level_name)
-    if not run_dirs:
-        st.warning("当前层级没有可用模型")
-        return
-    run_labels = [str(path.relative_to(experiment_dir)) for path in run_dirs]
-    run_label = st.selectbox(
-        "模型", run_labels,
-        index=_selected_index("result_analysis_run", run_labels),
-        key="result_analysis_run_select",
-    )
-    st.session_state["result_analysis_run"] = run_label
-    run_dir = run_dirs[run_labels.index(run_label)]
-    st.caption(f"当前模型：{run_dir}")
-    for section in _RESULT_SECTIONS:
-        _render_result_section(run_dir, level_name, section)
-
-
-def _list_experiment_dirs(context) -> list[Path]:
-    """汇总当前数据集所有命名空间的完整实验目录。"""
     root = context.experiment_root(context.profile())
-    paths = cached_experiment_dirs(str(root.resolve()), True, ui_cache_version("analysis"))
-    return [Path(path) for path in sorted(set(paths), key=build_natural_key, reverse=True)]
-
-
-def _find_run_dirs(level_dir: Path | str) -> list[Path]:
-    """发现全局模型和父类子模型的槽位目录。"""
-    root = Path(level_dir)
-    if not root.is_dir():
-        return []
-    return [Path(path) for path in cached_run_dirs(str(root.resolve()), ui_cache_version("analysis"))]
-
-
-def _render_level_summary(experiment_dir: Path, level_name: str) -> None:
-    """渲染层级汇总的生成与查看区域。"""
-    st.subheader("层级汇总")
-    summary_root = Path(experiment_dir) / level_name / LEVEL_SUMMARY_DIR_NAME
-    if st.button(
-        "重算层级汇总（两种模式）",
-        type="primary",
-        width="stretch",
-        key=f"level_summary_compute_{level_name}",
-    ):
-        try:
-            with st.spinner("正在拼接两种模式的验证与测试结果…"):
-                summarize_level_results(experiment_dir, level_name)
-            invalidate_ui_cache(*INVALIDATE_ANALYSIS)
-            st.success("层级汇总已更新")
-        except UI_ACTION_ERRORS as error:
-            render_action_error("层级汇总", error)
-    mode_labels = {
-        PARENT_KNOWN_MODE_DIR_NAME: "已知上层（parent_known）",
-        CASCADE_MODE_DIR_NAME: "从头级联（cascade）",
-    }
-    mode = st.selectbox(
-        "评估模式",
-        [PARENT_KNOWN_MODE_DIR_NAME, CASCADE_MODE_DIR_NAME],
-        format_func=lambda value: mode_labels[value],
-        key=f"level_summary_mode_{level_name}",
+    experiments = find_experiment_dirs(root, for_results=True)
+    if not experiments:
+        st.info("当前数据集的输出目录中没有可查看的实验。")
+        return
+    experiment_dir = st.selectbox(
+        "实验", experiments,
+        format_func=lambda path: relative_label(path, root),
+        key="result_analysis_experiment",
     )
-    result_labels = {VAL_RESULT_DIR_NAME: "验证结果", TEST_RESULT_DIR_NAME: "测试结果"}
-    output_name = st.radio(
-        "数据划分",
-        list(result_labels),
-        format_func=result_labels.__getitem__,
-        horizontal=True,
-        key=f"level_summary_result_{level_name}",
+    if experiment_dir is None:
+        return
+    try:
+        meta = load_hierarchy_meta(experiment_dir / HIERARCHY_META_FILE_NAME) or {}
+    except UI_ACTION_ERRORS:
+        meta = {}
+    model_level = resolve_global_level(meta)
+    entry = (meta.get("level_models") or {}).get(model_level)
+    active_run = (
+        resolve_entry_path(experiment_dir, entry, "run_dir")
+        if entry_model_exists(experiment_dir, entry) and entry.get("run_dir") else None
     )
-    result_dir = summary_root / mode / output_name
-    if not (result_dir / METRICS_FILE_NAME).is_file():
-        st.info("尚未生成层级汇总")
-        return
-    _render_confusion(result_dir)
+    saved_runs = find_result_runs(experiment_dir)
+    if active_run is not None:
+        can_compute = can_recompute_results(experiment_dir)
+        if not can_compute:
+            st.caption("可查看已有报告，重算需要配置快照和训练、验证切分。")
+        _render_run_results(active_run, model_level if can_compute else None)
+    archived_runs = [run for run in saved_runs if run != active_run]
+    archived_reports = [
+        (f"{mode_label} · {split_label}", report)
+        for model_dir in find_level_dirs(experiment_dir)
+        for old_mode, mode_label in (
+            (PARENT_KNOWN_MODE_DIR_NAME, "历史对照 · 条件预测"),
+            (CASCADE_MODE_DIR_NAME, "历史对照 · 完整预测"),
+        )
+        for split, split_label in ((VAL_RESULT_DIR_NAME, "验证"), (TEST_RESULT_DIR_NAME, "独测"))
+        if ((report := model_dir / LEVEL_SUMMARY_DIR_NAME / old_mode / split) / METRICS_FILE_NAME).is_file()
+    ]
+    if archived_runs or archived_reports:
+        st.subheader("历史报告")
+        archives = [
+            (f"归档模型 {index}", run)
+            for index, run in enumerate(archived_runs, start=1)
+        ] + archived_reports
+        selected = 0
+        if len(archives) > 1:
+            selected = st.selectbox(
+                "选择报告", range(len(archives)),
+                format_func=lambda index: archives[index][0],
+                key=f"result_archive_{experiment_dir}",
+            )
+        if selected is not None:
+            report = archives[selected][1]
+            if selected < len(archived_runs):
+                _render_run_results(report, None)
+            else:
+                _render_model_confusion(report)
 
 
-def _render_result_section(run_dir: Path, level_name: str, section: ResultSection) -> None:
-    """渲染一个结果区块：读取/重算按钮、结果门控与具体展示。"""
-    st.subheader(section.title)
-    actions = st.columns(2)
-    if actions[0].button(section.read_label, width="stretch"):
-        st.session_state[section.read_key] = str(run_dir)
-    if actions[1].button(section.compute_label, type="primary", width="stretch"):
-        try:
-            section.compute(run_dir, level_name)
-            invalidate_ui_cache(*INVALIDATE_ANALYSIS)
-            st.session_state[section.read_key] = str(run_dir)
-            st.success(section.success_message)
-        except UI_ACTION_ERRORS as error:
-            render_action_error(section.error_label, error)
-    result_path = section.result_path(run_dir)
-    if not section.exists(result_path):
-        st.info(section.missing_message)
-        return
-    if st.session_state.get(section.read_key) != str(run_dir):
-        st.caption(section.pending_message)
-        return
-    section.render(result_path)
+def _render_run_results(run_dir: Path, model_level: str | None) -> None:
+    for section in _RESULT_SECTIONS:
+        result_path = run_dir / section.relative_path
+        can_compute = model_level is not None and section.compute is not None
+        if not result_path.exists() and not can_compute:
+            continue
+        st.subheader(section.title)
+        if can_compute and st.button(f"重新计算{section.title}", key=f"recompute_{run_dir}_{section.relative_path}"):
+            try:
+                section.compute(run_dir, model_level)
+                invalidate_ui_cache(*INVALIDATE_ANALYSIS)
+                st.success(f"{section.title}已更新。")
+            except UI_ACTION_ERRORS as error:
+                render_action_error(section.title, error)
+        if result_path.exists():
+            section.render(result_path)
+        else:
+            st.caption("点击重新计算可生成报告。")
 
 
 def _render_confusion(result_dir: Path) -> None:
@@ -206,17 +150,20 @@ def _render_confusion(result_dir: Path) -> None:
     if not isinstance(payload, dict):
         return
     summary = payload.get("summary", {})
-    columns = st.columns(3)
+    folder_metrics = payload.get("folder")
+    columns = st.columns(4 if isinstance(folder_metrics, dict) else 3)
     columns[0].metric("Accuracy", format_ratio(summary.get("accuracy"), "—"))
     columns[1].metric("Macro F1", format_ratio(summary.get("macro_f1"), "—"))
     columns[2].metric("Macro Recall", format_ratio(summary.get("macro_recall"), "—"))
+    if isinstance(folder_metrics, dict):
+        columns[3].metric("文件夹投票准确率", format_ratio(folder_metrics.get("folder_accuracy"), "—"))
     with st.expander("分类报告", expanded=False):
         st.dataframe(payload.get("classes", []), width="stretch")
 
 
 def _render_baseline(result_dir: Path) -> None:
     """展示 PCA-SVM 基线的混淆矩阵、指标与 PCA 信息。"""
-    _render_confusion(result_dir)
+    _render_model_confusion(result_dir)
     report_path = result_dir / "metrics.txt"
     if report_path.is_file():
         stat = report_path.stat()
@@ -225,6 +172,15 @@ def _render_baseline(result_dir: Path) -> None:
     scatter_path = result_dir / "pca_scatter.png"
     if scatter_path.is_file():
         st.image(str(scatter_path), caption="PCA scatter (train)", width="stretch")
+
+
+def _render_model_confusion(result_dir: Path) -> None:
+    """在同一模型的验证结果下展示属级结果。"""
+    _render_confusion(result_dir)
+    parent_dir = result_dir / MAPPED_PARENT_DIR_NAME
+    if (parent_dir / METRICS_FILE_NAME).is_file():
+        st.markdown("**属级结果（由分类预测汇总）**")
+        _render_confusion(parent_dir)
 
 
 def _render_analysis(analysis_dir: Path) -> None:
@@ -251,77 +207,25 @@ def _render_figures(figure_dir: Path, caption: str) -> None:
     st.image(str(figures[names.index(selected)]), width="stretch")
 
 
-def _selected_index(key: str, options: list[str]) -> int:
-    value = st.session_state.get(key)
-    return options.index(value) if value in options else 0
-
-
 _RESULT_SECTIONS = (
     ResultSection(
-        key="confusion",
-        title="混淆矩阵",
-        read_label="读取已有混淆矩阵",
-        compute_label="重新计算混淆矩阵",
-        compute=lambda run_dir, level_name: evaluate_slot_bundle(
-            run_dir,
-            level_name=level_name,
-            include_model=True,
-            include_baseline=False,
-        ).model_result_dir,
-        result_path=lambda run_dir: run_dir / VAL_RESULT_DIR_NAME,
-        exists=Path.is_dir,
-        missing_message="尚无评估结果，请点击重新计算。",
-        pending_message="已有评估结果；点击读取已有混淆矩阵后查看。",
-        error_label="混淆矩阵计算",
-        success_message="混淆矩阵已重新计算。",
-        render=_render_confusion,
+        "验证集混淆矩阵", VAL_RESULT_DIR_NAME, _render_model_confusion,
+        lambda run_dir, model_level: evaluate_slot_bundle(
+            run_dir, level_name=model_level, include_model=True, include_baseline=False,
+        ),
     ),
+    ResultSection("独立测试", TEST_RESULT_DIR_NAME, _render_model_confusion),
     ResultSection(
-        key="baseline",
-        title="PCA-SVM 基线",
-        read_label="读取已有基线结果",
-        compute_label="重新计算基线结果",
-        compute=lambda run_dir, level_name: evaluate_slot_bundle(
-            run_dir,
-            level_name=level_name,
-            include_model=False,
-            include_baseline=True,
+        "PCA-SVM 验证基线", BASELINE_VAL_RESULT_DIR_NAME, _render_baseline,
+        lambda run_dir, model_level: evaluate_slot_bundle(
+            run_dir, level_name=model_level, include_model=False, include_baseline=True,
             baseline_spec=BaselineSpec(),
-        ).baseline_result_dir,
-        result_path=lambda run_dir: run_dir / BASELINE_VAL_RESULT_DIR_NAME,
-        exists=Path.is_dir,
-        missing_message="尚无 PCA-SVM 基线结果，请点击重新计算。",
-        pending_message="已有基线结果；点击读取已有基线结果后查看。",
-        error_label="PCA-SVM 基线计算",
-        success_message="PCA-SVM 基线结果已更新。",
-        render=_render_baseline,
+        ),
     ),
+    ResultSection("PCA-SVM 独测基线", BASELINE_TEST_RESULT_DIR_NAME, _render_baseline),
     ResultSection(
-        key="analysis",
-        title="Analysis",
-        read_label="读取已有 Analysis",
-        compute_label="重新计算 Analysis",
-        compute=lambda run_dir, level_name: interpret_slot(run_dir, level_name, umap_enable=False),
-        result_path=lambda run_dir: run_dir / ANALYSIS_RESULT_DIR_NAME,
-        exists=Path.is_dir,
-        missing_message="尚无 Analysis 结果，请点击重新计算。",
-        pending_message="已有 Analysis 结果；点击读取已有 Analysis 后查看。",
-        error_label="Analysis 计算",
-        success_message="Analysis 已重新计算，未重新生成 UMAP。",
-        render=_render_analysis,
+        "Analysis", ANALYSIS_RESULT_DIR_NAME, _render_analysis,
+        lambda run_dir, model_level: interpret_slot(run_dir, model_level, umap_enable=False),
     ),
-    ResultSection(
-        key="umap",
-        title="UMAP",
-        read_label="读取已有 UMAP",
-        compute_label="重新计算 UMAP",
-        compute=umap_slot,
-        result_path=lambda run_dir: run_dir / ANALYSIS_RESULT_DIR_NAME / "figures" / UMAP_FIGURE_NAME,
-        exists=Path.is_file,
-        missing_message="尚无 UMAP 图，请点击重新计算。",
-        pending_message="已有 UMAP 图；点击读取已有 UMAP 后查看。",
-        error_label="UMAP 计算",
-        success_message="UMAP 已重新计算。",
-        render=_render_umap,
-    ),
+    ResultSection("UMAP", f"{ANALYSIS_RESULT_DIR_NAME}/figures/{UMAP_FIGURE_NAME}", _render_umap, umap_slot),
 )

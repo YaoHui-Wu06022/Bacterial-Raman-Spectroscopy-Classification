@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 if TYPE_CHECKING:
     import torch
 
@@ -39,20 +37,3 @@ def select_level_targets(labels: torch.Tensor, level_index: int | None = None) -
         return labels
     target_index = labels.size(1) - 1 if level_index is None else level_index
     return labels[:, target_index]
-
-
-def select_parent_indices(
-    labels: np.ndarray,
-    indices: np.ndarray | list[int],
-    *,
-    parent_index: int,
-    level_index: int,
-    parent_id: int,
-) -> np.ndarray:
-    """筛选属于指定父类且目标层标签有效的样本索引。"""
-    candidate_indices = np.asarray(indices, dtype=np.int64)
-    candidate_labels = labels[candidate_indices]
-    mask = (candidate_labels[:, parent_index] == int(parent_id)) & (
-        candidate_labels[:, level_index] >= 0
-    )
-    return candidate_indices[mask]

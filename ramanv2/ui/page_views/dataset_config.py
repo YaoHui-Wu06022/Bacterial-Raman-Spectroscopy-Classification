@@ -107,9 +107,6 @@ def render_dataset_config_page(context: PageContext) -> None:
                 display_name,
                 bands,
                 dataset_id=dataset_id,
-                label_source=spec.label_source,
-                taxonomy_labels=spec.taxonomy_labels,
-                hierarchy=spec.hierarchy_config,
                 cosmic_removal=build_folder_cosmic_payload(
                     replace(spec.cosmic_removal, enable=bool(cosmic_enable))
                 ),

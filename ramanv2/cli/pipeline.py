@@ -8,7 +8,6 @@ from pathlib import Path
 
 from ramanv2.common.file_ops import write_json
 from ramanv2.data.naming import BEAD_FOLDER_NAME
-from ramanv2.data.dataset_mapping import MAPPING_FILE_NAME, ensure_dataset_mapping
 from ramanv2.data.profiles import resolve_selection
 from ramanv2.pipeline.state import pipeline_state_path_for_spec
 
@@ -72,16 +71,6 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     ingest.add_argument("--apply", action="store_true", dest="apply_enable", help="实际生成 cosmic_data；默认只预览")
     ingest.add_argument("--json", action="store_true", dest="json_enable", help="输出完整 JSON 报告")
     ingest.set_defaults(run_command=run_command)
-
-
-def _dataset_mapping_for_spec(spec):
-    """按 label_source 读取或生成当前数据集的通用前缀映射。"""
-    return ensure_dataset_mapping(
-        spec.label_source,
-        spec.directory,
-        spec.metadata_dir / MAPPING_FILE_NAME,
-        raw_dir_name=spec.raw_dir.name,
-    )
 
 
 def run_command(args: argparse.Namespace) -> int:
@@ -188,7 +177,7 @@ def run_command(args: argparse.Namespace) -> int:
             spec,
             state,
             state_path,
-            _dataset_mapping_for_spec(spec),
+            spec.load_mapping(),
             shift_root=args.shift_root,
             init_root=args.init_root,
             selected_test_folders=args.test_folders,
@@ -215,7 +204,7 @@ def run_command(args: argparse.Namespace) -> int:
         from ramanv2.pipeline.db import refresh_fingerprints
         from ramanv2.pipeline.reconcile import rebuild_pipeline_records
 
-        catalog = _dataset_mapping_for_spec(spec)
+        catalog = spec.load_mapping()
         summary = rebuild_pipeline_records(
             cosmic_root,
             spec.shift_dir,

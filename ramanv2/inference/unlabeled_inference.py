@@ -91,8 +91,7 @@ def run_unlabeled_inference(
     target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
         predictor = load_predictor(experiment_dir, target_device, level_name)
-    elif predictor.run_dir is not None:
-        raise ValueError("实际推理请从实验根加载级联模型")
+    parent_labels = predictor.parent_labels
 
     affine = analyze_date(source, result_root)
     status = str(affine.get("status", ""))
@@ -168,6 +167,8 @@ def run_unlabeled_inference(
                     )
                 }
             )
+            if parent_labels is not None:
+                folder_reports[-1]["parent_vote"] = report["parent_vote"]
         summary = {
             "date": source.name,
             "experiment_dir": str(Path(experiment_dir).resolve()),
@@ -189,6 +190,8 @@ def run_unlabeled_inference(
             "result_dir": str(result_dir),
             "folders": folder_reports,
         }
+        if parent_labels is not None:
+            summary["mapped_parent_level"] = parent_labels.level_name
         _write_summary(temporary, summary)
         publish_directory(temporary, result_dir)
         return summary
@@ -290,7 +293,7 @@ def _predict_folder(
         if total_count
         else 0.0
     )
-    return {
+    report = {
         "folder": folder.name,
         "status": "ok" if rows else "failed",
         "predicted_label": predicted_label,
@@ -310,6 +313,17 @@ def _predict_folder(
         "rows": rows,
         "failures": failures,
     }
+    if predictor.parent_labels is not None:
+        parent_ranked = sorted(
+            aggregate_top1_votes([row["parent_label"] for row in rows], top_probabilities),
+            key=lambda item: (-item[1], -item[2], item[0]),
+        )
+        report["parent_vote"] = {
+            "predicted_label": parent_ranked[0][0] if parent_ranked else "",
+            "majority_count": parent_ranked[0][1] if parent_ranked else 0,
+            "label_votes": [{"label": label, "count": count} for label, count, _ in parent_ranked],
+        }
+    return report
 
 
 def _write_folder_outputs(folder_dir: Path, report: dict[str, Any]) -> None:
@@ -322,6 +336,9 @@ def _write_folder_outputs(folder_dir: Path, report: dict[str, Any]) -> None:
     header = ["file", "status", "error"]
     for index in range(max_count):
         header.extend([f"top{index + 1}_label", f"top{index + 1}_probability"])
+    parent_vote = report.get("parent_vote")
+    if parent_vote is not None:
+        header.append("top1_parent_label")
     with (folder_dir / "predictions.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(header)
@@ -329,7 +346,10 @@ def _write_folder_outputs(folder_dir: Path, report: dict[str, Any]) -> None:
             values = [row["file"], "ok", ""]
             for prediction in row["predictions"]:
                 values.extend([prediction["label"], f"{prediction['probability']:.6f}"])
-            values.extend([""] * (len(header) - len(values)))
+            missing = len(header) - len(values) - int(parent_vote is not None)
+            values.extend([""] * missing)
+            if parent_vote is not None:
+                values.append(row["parent_label"])
             writer.writerow(values)
         for failure in report["failures"]:
             values = [failure["file"], "failed", failure["error"]]
@@ -352,6 +372,9 @@ def _write_folder_outputs(folder_dir: Path, report: dict[str, Any]) -> None:
         f"(mean p={item['mean_probability'] * 100:.2f}%)"
         for item in report["label_votes"]
     )
+    if parent_vote is not None:
+        lines.extend(["", f"parent_predicted_label = {parent_vote['predicted_label']}"])
+        lines.extend(f"  {item['label']}: {item['count']}" for item in parent_vote["label_votes"])
     (folder_dir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -368,10 +391,20 @@ def _write_summary(result_dir: Path, summary: dict[str, Any]) -> None:
         "mean_top1_probability",
         "failed_count",
     ]
+    parent_enable = "mapped_parent_level" in summary
+    if parent_enable:
+        columns.extend(["parent_predicted_label", "parent_majority_count"])
     with (result_dir / "summary.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         for folder in summary["folders"]:
+            if parent_enable:
+                vote = folder["parent_vote"]
+                folder = {
+                    **folder,
+                    "parent_predicted_label": vote["predicted_label"],
+                    "parent_majority_count": vote["majority_count"],
+                }
             writer.writerow(folder)
     affine = summary["affine"]
     lines = [
