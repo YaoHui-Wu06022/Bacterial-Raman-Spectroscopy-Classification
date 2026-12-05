@@ -19,6 +19,7 @@ from ramanv2.data.labels import select_level_targets
 from ramanv2.data.naming import parse_training_source
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.run_manifest import ParentLabels
+from ramanv2.modeling.classifier import DualViewRamanClassifier
 from ramanv2.training.train_spec import ExecutionSpec, MixupSpec, TrainingSpec
 from ramanv2.common.device import resolve_device
 from ramanv2.training.checkpoint import (
@@ -428,11 +429,9 @@ def _run_train_epoch(
         )
         labels = labels_cpu.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=device.type, enabled=amp_enable):
-            logits, embeddings = model(inputs, return_embedding_enable=True)
-        loss_values = _compute_batch_losses(
-            logits.float(),
-            embeddings.float(),
+        loss_values, diagnostic_tensors = _forward_and_compute_losses(
+            model,
+            inputs,
             labels,
             criterion,
             supcon_criterion,
@@ -441,6 +440,8 @@ def _run_train_epoch(
             supcon_weight,
             parent_loss,
             parent_loss_weight,
+            device_type=device.type,
+            amp_enable=amp_enable,
         )
         # 输入、前向和损失不再逐 batch 做 isfinite 同步；非有限梯度由
         # ``clip_grad_norm_(error_if_nonfinite=True)`` 拦截并写入诊断。
@@ -461,7 +462,7 @@ def _run_train_epoch(
                 inputs,
                 labels,
                 sample_paths,
-                tensors={"logits": logits, "embedding": embeddings},
+                tensors=diagnostic_tensors,
                 losses=loss_values,
             )
             continue
@@ -492,6 +493,83 @@ def _run_train_epoch(
         "accuracy": float(correct_count) / max(float(sample_count), 1.0),
         "skipped_batches": float(skipped_batches),
     }, diagnostic_written_enable
+
+
+def _forward_and_compute_losses(
+    model: torch.nn.Module,
+    inputs: torch.Tensor,
+    labels: torch.Tensor,
+    criterion: FocalLoss,
+    supcon_criterion: SupConLoss,
+    train_task: TrainTask,
+    align_weight: float,
+    supcon_weight: float,
+    parent_loss: tuple[torch.Tensor, FocalLoss] | None,
+    parent_loss_weight: float,
+    *,
+    device_type: str,
+    amp_enable: bool,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """执行单塔或双塔前向并计算批次损失，同时返回用于异常诊断的关键张量。"""
+    if isinstance(model, DualViewRamanClassifier):
+        with torch.autocast(device_type=device_type, enabled=amp_enable):
+            (logits_int, emb_int), (logits_d1, emb_d1) = model.forward_branches(inputs)
+        loss_int = _compute_batch_losses(
+            logits_int.float(),
+            emb_int.float(),
+            labels,
+            criterion,
+            supcon_criterion,
+            train_task,
+            align_weight,
+            supcon_weight,
+            parent_loss,
+            parent_loss_weight,
+        )
+        loss_d1 = _compute_batch_losses(
+            logits_d1.float(),
+            emb_d1.float(),
+            labels,
+            criterion,
+            supcon_criterion,
+            train_task,
+            align_weight,
+            supcon_weight,
+            parent_loss,
+            parent_loss_weight,
+        )
+        fused_logits = model.fuse_logits(logits_int.float(), logits_d1.float()).detach()
+        valid_mask = loss_int["valid_mask"]
+        loss_values = {
+            key: 0.5 * (loss_int[key] + loss_d1[key])
+            for key in ("classification", "align", "supcon", "parent", "total")
+        }
+        loss_values["valid_mask"] = valid_mask
+        loss_values["logits"] = fused_logits[valid_mask] if valid_mask.any() else fused_logits[:0]
+        loss_values["targets"] = loss_int["targets"]
+        tensors = {
+            "intensity_logits": logits_int,
+            "intensity_embedding": emb_int,
+            "derivative_logits": logits_d1,
+            "derivative_embedding": emb_d1,
+        }
+        return loss_values, tensors
+
+    with torch.autocast(device_type=device_type, enabled=amp_enable):
+        logits, embeddings = model(inputs, return_embedding_enable=True)
+    loss_values = _compute_batch_losses(
+        logits.float(),
+        embeddings.float(),
+        labels,
+        criterion,
+        supcon_criterion,
+        train_task,
+        align_weight,
+        supcon_weight,
+        parent_loss,
+        parent_loss_weight,
+    )
+    return loss_values, {"logits": logits, "embedding": embeddings}
 
 
 def _compute_batch_losses(
@@ -638,7 +716,7 @@ def _save_epoch_artifacts(
         if checkpoint_due:
             # 最佳模型早于恢复点时保留独立副本，续训可回到一致的最佳权重和指标。
             best_model_state = None
-            if not improved_enable:
+            if not improved_enable and train_artifacts.model_path.is_file():
                 best_model_state = torch.load(train_artifacts.model_path, map_location="cpu", weights_only=True)
             checkpoint = staged / train_artifacts.checkpoint_path.name
             write_training_checkpoint(

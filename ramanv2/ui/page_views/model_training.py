@@ -234,14 +234,22 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
         "use_amp": st.checkbox("使用混合精度", value=amp_default, key="training_amp"),
         "deterministic": st.checkbox("启用确定性训练", value=execution.deterministic, key="training_deterministic"),
         "norm_method": st.radio("输入归一化", ("SNV 标准化", "不归一化"), index=0 if input_config.norm_method == "snv" else 1, key="training_norm"),
-        "smooth_use": st.checkbox("加入平滑谱", value=input_config.smooth_use, key="training_smooth"),
-        "d1_use": st.checkbox("加入一阶导谱", value=input_config.d1_use, key="training_d1"),
+        "dual_view_use": st.checkbox("双塔双视角（SNV+Smooth / SNV+D1）", value=model.dual_view_use, key="training_dual_view"),
         "target_points": st.selectbox("输入点数", TARGET_POINTS, index=TARGET_POINTS.index(input_config.target_points), key="training_points"),
         "backbone_type": st.radio("模型主干", ("卷积网络", "直接输入"), index=0 if model.backbone_type == "cnn" else 1, key="training_backbone"),
         "cnn_block_type": st.selectbox("卷积模块", ("ResNet", "ResNeXt"), index=1 if model.cnn_block_type == "resnext" else 0, key="training_block"),
         "encoder_type": st.selectbox("序列编码器", ("Transformer", "LSTM", "不使用"), index={"transformer": 0, "lstm": 1, "none": 2}.get(model.encoder_type, 0), key="training_encoder"),
         "pooling_type": st.selectbox("特征池化", ("注意力池化", "统计池化"), index=0 if model.pooling_type == "attn" else 1, key="training_pooling"),
     }
+    dual_view_use = bool(values["dual_view_use"])
+    if dual_view_use:
+        st.checkbox("加入平滑谱（双塔自动启用）", value=True, disabled=True, key="training_smooth_locked")
+        st.checkbox("加入一阶导谱（双塔自动启用）", value=True, disabled=True, key="training_d1_locked")
+        values["smooth_use"] = True
+        values["d1_use"] = True
+    else:
+        values["smooth_use"] = st.checkbox("加入平滑谱", value=input_config.smooth_use, key="training_smooth")
+        values["d1_use"] = st.checkbox("加入一阶导谱", value=input_config.d1_use, key="training_d1")
     with st.expander("更多训练设置", expanded=False):
         values["loader_pin_memory"] = st.checkbox("固定内存加载", value=training.loader_pin_memory, key="training_pin")
         values["loader_persistent_workers"] = st.checkbox("保持加载进程", value=persistent_default, key="training_persistent")

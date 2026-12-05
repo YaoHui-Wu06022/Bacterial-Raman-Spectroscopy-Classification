@@ -108,7 +108,8 @@ def write_layer_attribution_plot(
     values: tuple[float, ...],
 ) -> None:
     """保存 activation × gradient 的层归因柱状图。"""
-    figure, axis = plt.subplots(figsize=(10, 5))
+    width = max(10.0, len(names) * 0.45)
+    figure, axis = plt.subplots(figsize=(width, 5.5 if len(names) > 16 else 5.0))
     axis.bar(names, values)
     axis.set_ylabel("Layer Importance (Normalized |A × G|)")
     axis.tick_params(axis="x", rotation=60)

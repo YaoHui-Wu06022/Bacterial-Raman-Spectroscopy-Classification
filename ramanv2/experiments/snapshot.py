@@ -39,8 +39,14 @@ def write_shared_config(path: Path | str, config: Config) -> None:
 
 
 def _restore_optional_training_defaults(values: Mapping[str, Any]) -> dict[str, Any]:
-    """旧快照沿用随机采样，属级辅助损失保持关闭。"""
-    return {"source_balanced_sampling_use": False, "parent_loss_weight": 0.0, **values}
+    """旧快照沿用历史默认：随机采样、关闭属级辅助损失、零分类头 Dropout 与单塔结构。"""
+    return {
+        "source_balanced_sampling_use": False,
+        "parent_loss_weight": 0.0,
+        "head_dropout": 0.0,
+        "dual_view_use": False,
+        **values,
+    }
 
 
 def assert_shared_compatible(config: Config, shared_values: Mapping[str, Any]) -> None:

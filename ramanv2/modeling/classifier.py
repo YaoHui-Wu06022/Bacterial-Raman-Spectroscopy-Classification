@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
+import math
 
 import torch
 import torch.nn as nn
@@ -203,3 +205,66 @@ class RamanClassifier1D(nn.Module):
         features = self.pool_features(self.forward_sequence(self.forward_features(values).permute(0, 2, 1)))
         logits = self.head(self.head_dropout(features))
         return (logits, features) if return_embedding_enable else logits
+
+
+class DualViewRamanClassifier(nn.Module):
+    """强度视角 [snv, smooth] 与导数视角 [snv, d1] 的单权重双塔分类器。"""
+
+    def __init__(self, num_classes: int, model_spec: ModelSpec):
+        super().__init__()
+        if model_spec.in_channels != 3:
+            raise ValueError("双塔模式需要 3 通道输入（原谱、平滑谱、一阶导）")
+        self.num_classes = int(num_classes)
+        self.in_channels = model_spec.in_channels
+        branch_spec = replace(model_spec, in_channels=2, dual_view_enable=False)
+        self.intensity_branch = RamanClassifier1D(self.num_classes, branch_spec)
+        self.derivative_branch = RamanClassifier1D(self.num_classes, branch_spec)
+        self.feat_dim = self.intensity_branch.feat_dim + self.derivative_branch.feat_dim
+
+    def forward_branches(
+        self,
+        values: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+        """分别对强度塔与导数塔前向，供训练循环独立计算两塔损失。"""
+        intensity_inputs = values[:, :2, :]
+        derivative_inputs = torch.stack((values[:, 0, :], values[:, 2, :]), dim=1)
+        return (
+            self.intensity_branch(intensity_inputs, return_embedding_enable=True),
+            self.derivative_branch(derivative_inputs, return_embedding_enable=True),
+        )
+
+    @staticmethod
+    def fuse_logits(
+        intensity_logits: torch.Tensor,
+        derivative_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """在 FP32 对数空间做 50/50 概率平均：log(0.5 * p_int + 0.5 * p_d1)。"""
+        log_p_int = functional.log_softmax(intensity_logits.float(), dim=1)
+        log_p_d1 = functional.log_softmax(derivative_logits.float(), dim=1)
+        return torch.logaddexp(log_p_int, log_p_d1) - math.log(2.0)
+
+    def load_state_dict(self, state_dict, *args, **kwargs):
+        """加载权重时丢弃旧 checkpoint 中的位置编码表；该表由公式重建。"""
+        filtered = {
+            name: value
+            for name, value in state_dict.items()
+            if not name.endswith("pos_encoder.pe")
+        }
+        return super().load_state_dict(filtered, *args, **kwargs)
+
+    def forward(self, values: torch.Tensor, return_embedding_enable: bool = False):
+        """返回双塔 50/50 概率平均的对数概率；需要时附带 L2 归一化拼接 embedding。"""
+        (intensity_logits, intensity_features), (derivative_logits, derivative_features) = (
+            self.forward_branches(values)
+        )
+        fused_log_probs = self.fuse_logits(intensity_logits, derivative_logits)
+        if not return_embedding_enable:
+            return fused_log_probs
+        joint_embedding = torch.cat(
+            (
+                functional.normalize(intensity_features, p=2, dim=1),
+                functional.normalize(derivative_features, p=2, dim=1),
+            ),
+            dim=1,
+        )
+        return fused_log_probs, joint_embedding

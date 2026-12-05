@@ -37,6 +37,7 @@ class ModelSpec:
     cosine_head_enable: bool
     cosine_scale: float
     head_dropout: float
+    dual_view_enable: bool = False
 
 
 def build_model_spec(model_config: ModelConfig, input_spec: InputSpec) -> ModelSpec:
@@ -67,6 +68,7 @@ def build_model_spec(model_config: ModelConfig, input_spec: InputSpec) -> ModelS
         cosine_head_enable=bool(model_config.cosine_head),
         cosine_scale=float(model_config.cosine_scale),
         head_dropout=float(model_config.head_dropout),
+        dual_view_enable=bool(model_config.dual_view_use),
     )
 
 
@@ -90,3 +92,5 @@ def validate_model_spec(model_spec: ModelSpec) -> None:
         raise ValueError("ResNeXt cardinality 必须为正数")
     if not 0.0 <= model_spec.head_dropout < 1.0:
         raise ValueError("head_dropout 必须落在 [0, 1) 区间")
+    if model_spec.dual_view_enable and model_spec.in_channels != 3:
+        raise ValueError("双塔模式需要 3 通道输入（原谱、平滑谱、一阶导）")

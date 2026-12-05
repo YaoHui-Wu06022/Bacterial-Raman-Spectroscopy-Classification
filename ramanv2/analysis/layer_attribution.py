@@ -54,32 +54,52 @@ def merge_layer_attribution_scores(layer_scores: dict[str, float]) -> dict[str, 
     return {name: value / (total + 1e-8) for name, value in groups.items()}
 
 
+_DUAL_BRANCH_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("intensity_branch.", "intensity"),
+    ("derivative_branch.", "derivative"),
+)
+
+
+def _split_branch_prefix(name: str) -> tuple[str | None, str]:
+    """拆分双塔模块前缀，返回分支显示名和塔内相对路径。"""
+    for prefix, label in _DUAL_BRANCH_PREFIXES:
+        if name.startswith(prefix):
+            return label, name[len(prefix) :]
+    return None, name
+
+
 def _collect_attribution_modules(model: torch.nn.Module) -> dict[str, torch.nn.Module]:
     """收集残差块、编码器层与输入投影等可解释模块。"""
     modules: dict[str, torch.nn.Module] = {}
     for name, module in model.named_modules():
+        _, relative_name = _split_branch_prefix(name)
         if isinstance(module, (ResidualBottleneck1D, nn.TransformerEncoderLayer, nn.LSTM)):
             modules[name] = module
-        elif name in ("conv1", "input_proj") or (name.startswith("stem_branches.") and name.count(".") == 1):
+        elif relative_name in ("conv1", "input_proj") or (
+            relative_name.startswith("stem_branches.") and relative_name.count(".") == 1
+        ):
             modules[name] = module
     if modules:
         return modules
     return {
         name: module
         for name, module in model.named_modules()
-        if name in ("layer1", "layer2", "layer3", "layer4", "transformer", "lstm")
+        if _split_branch_prefix(name)[1] in ("layer1", "layer2", "layer3", "layer4", "transformer", "lstm")
     }
 
 
 def _resolve_layer_group_name(name: str) -> str:
-    """将模块路径映射为日志使用的 stage 名称。"""
-    if name.startswith("stem_branches"):
-        return "stem"
-    if name.startswith("transformer"):
-        return "transformer"
-    if name.startswith("lstm"):
-        return "lstm"
-    return name.split(".", 1)[0]
+    """将模块路径映射为日志使用的 stage 名称；双塔保留分支标识。"""
+    branch_label, relative_name = _split_branch_prefix(name)
+    if relative_name.startswith("stem_branches"):
+        stage = "stem"
+    elif relative_name.startswith("transformer"):
+        stage = "transformer"
+    elif relative_name.startswith("lstm"):
+        stage = "lstm"
+    else:
+        stage = relative_name.split(".", 1)[0]
+    return f"{branch_label}.{stage}" if branch_label is not None else stage
 
 
 def _build_forward_hook(storage: dict[str, torch.Tensor], name: str):

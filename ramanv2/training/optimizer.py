@@ -61,9 +61,14 @@ def build_optimizer(
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if name.startswith("stem_branches"):
+        relative_name = (
+            name.split(".", 1)[1]
+            if name.startswith(("intensity_branch.", "derivative_branch."))
+            else name
+        )
+        if relative_name.startswith("stem_branches"):
             stem_parameters.append(parameter)
-        elif name.startswith("head"):
+        elif relative_name.startswith("head"):
             head_parameters.append(parameter)
         else:
             backbone_parameters.append(parameter)

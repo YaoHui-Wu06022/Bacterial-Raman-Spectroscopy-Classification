@@ -37,7 +37,7 @@ class InputConfig:
     # 模型输入通道：原谱始终保留，平滑谱和一阶导由开关额外叠加。
     norm_method: str = "snv"
     smooth_use: bool = True
-    d1_use: bool = True
+    d1_use: bool = False
     win_smooth: int = 11
     win1: int = 11
 
@@ -66,9 +66,10 @@ class ModelConfig:
     lstm_layers: int = 2
     lstm_dropout: float = 0.2
     lstm_bidirectional: bool = False
-    # 聚合方式与分类头形式。
+    # 聚合方式与分类头形式；dual_view_use 开启 SNV+Smooth / SNV+D1 双塔独立监督。
     pooling_type: str = "attn"
     head_dropout: float = 0.2
+    dual_view_use: bool = False
     cosine_head: bool = False
     cosine_scale: float = 25.0
     stem_kernel_sizes: tuple[int, ...] = (3, 7, 15)
@@ -185,10 +186,15 @@ class Config:
 def build_config(values: Mapping[str, Any] | None = None) -> Config:
     """用扁平快照或局部覆盖构建不可变配置对象。"""
     source = dict(values or {})
+    model = _build_group(ModelConfig, source)
+    if model.dual_view_use:
+        # 双塔模式固定使用 SNV+Smooth 与 SNV+D1 两个视角，自动补齐所需通道开关。
+        source["smooth_use"] = True
+        source["d1_use"] = True
     return Config(
         dataset=_build_group(DatasetConfig, source),
         input=_build_group(InputConfig, source),
-        model=_build_group(ModelConfig, source),
+        model=model,
         training=_build_group(TrainingConfig, source),
         execution=_build_group(ExecutionConfig, source),
         analysis=_build_group(AnalysisConfig, source),
