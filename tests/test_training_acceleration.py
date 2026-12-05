@@ -184,3 +184,73 @@ def test_compile_use_config_snapshot_and_routing(tmp_path: Path, monkeypatch) ->
     assert captured[0][1] == {"dynamic": None}
     assert captured[1][1] == {"dynamic": None}
     assert all(not key.startswith("_orig_mod.") for key in dual_model.state_dict())
+
+
+def test_lstm_avoids_cuda_bf16_fallback_and_runs_dual_view(monkeypatch) -> None:
+    """CUDA bf16 autocast 下 LSTM 临时切 FP32 以命中 cuDNN 融合核，fp16 与 CPU 保持原路径。"""
+    import ramanv2.modeling.classifier
+
+    lstm_config = build_config({"encoder_type": "lstm", "dual_view_use": True})
+    model = build_model(3, build_model_spec(lstm_config.model, build_input_spec(lstm_config.input)))
+
+    # 常规 CPU 前向与反向畅通
+    inputs = torch.randn(4, 3, 128)
+    logits = model(inputs)
+    assert logits.shape == (4, 3)
+    logits.sum().backward()
+
+    # 模拟 CUDA bfloat16 autocast 路径：应关闭 autocast 并向 lstm 传入 float32
+    branch = model.intensity_branch
+    seen_calls: list[tuple[torch.dtype, bool]] = []
+    autocast_states: list[bool] = []
+
+    class DummyAutocast:
+        def __init__(self, device_type: str, enabled: bool = True, **_kwargs):
+            self.device_type = device_type
+            self.enabled = enabled
+
+        def __enter__(self):
+            autocast_states.append(self.enabled)
+
+        def __exit__(self, *_exc):
+            autocast_states.pop()
+
+    class FakeCudaTensor:
+        is_cuda = True
+        dtype = torch.bfloat16
+
+        def __init__(self, tensor: torch.Tensor):
+            self._tensor = tensor
+
+        def float(self) -> torch.Tensor:
+            return self._tensor.float()
+
+    class FakeLstm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight_ih_l0 = torch.nn.Parameter(torch.empty(1, dtype=torch.float32))
+
+        def forward(self, values: torch.Tensor):
+            in_autocast = autocast_states[-1] if autocast_states else True
+            seen_calls.append((values.dtype, in_autocast))
+            return values, None
+
+    monkeypatch.setattr(torch.amp, "autocast", DummyAutocast)
+    monkeypatch.setattr(ramanv2.modeling.classifier, "_is_cuda_bf16_autocast_active", lambda: True)
+    monkeypatch.setattr(branch, "lstm", FakeLstm())
+
+    out = branch.forward_sequence(FakeCudaTensor(torch.randn(2, 16, branch.proj_dim, dtype=torch.bfloat16)))
+    assert out.dtype == torch.float32
+    assert seen_calls == [(torch.float32, False)]
+
+    # 模拟 CUDA float16 autocast：不干预，保持原路径
+    seen_calls.clear()
+    monkeypatch.setattr(ramanv2.modeling.classifier, "_is_cuda_bf16_autocast_active", lambda: False)
+
+    class FakeCudaFp16Tensor(FakeCudaTensor):
+        dtype = torch.float16
+
+    fp16_in = FakeCudaFp16Tensor(torch.randn(2, 16, branch.proj_dim, dtype=torch.float16))
+    out_fp16 = branch.forward_sequence(fp16_in)
+    assert out_fp16 is fp16_in
+    assert seen_calls == [(torch.float16, True)]

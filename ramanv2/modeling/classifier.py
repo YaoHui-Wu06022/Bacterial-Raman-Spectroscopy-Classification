@@ -14,6 +14,19 @@ from ramanv2.modeling.layers import PositionalEncoding1D, ResidualBottleneck1D, 
 from ramanv2.modeling.model_spec import ModelSpec
 
 
+def _is_cuda_bf16_autocast_active() -> bool:
+    """判断当前是否处于 CUDA bfloat16 自动混合精度上下文。"""
+    try:
+        if not torch.is_autocast_enabled("cuda"):
+            return False
+    except TypeError:
+        if not torch.is_autocast_enabled():
+            return False
+    if hasattr(torch, "get_autocast_dtype"):
+        return torch.get_autocast_dtype("cuda") == torch.bfloat16
+    return torch.get_autocast_gpu_dtype() == torch.bfloat16
+
+
 class CosineClassifier(nn.Module):
     """使用特征和类别向量方向相似度的分类头。"""
 
@@ -191,6 +204,15 @@ class RamanClassifier1D(nn.Module):
         if self.transformer_enable:
             return self.transformer(self.pos_encoder(values))
         if self.lstm_enable:
+            # cuDNN 融合 LSTM 不支持 bfloat16，退回逐时间步循环会慢数十倍；
+            # 处于 CUDA bf16 autocast 且权重为 FP32 时临时切 FP32（走 cuDNN 融合核 + TF32，无需 GradScaler）。
+            if (
+                values.is_cuda
+                and self.lstm.weight_ih_l0.dtype == torch.float32
+                and (values.dtype == torch.bfloat16 or _is_cuda_bf16_autocast_active())
+            ):
+                with torch.amp.autocast("cuda", enabled=False):
+                    return self.lstm(values.float())[0]
             return self.lstm(values)[0]
         return values
 
