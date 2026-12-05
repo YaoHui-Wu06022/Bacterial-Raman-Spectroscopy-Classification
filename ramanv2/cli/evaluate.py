@@ -21,7 +21,6 @@ def run_command(args: argparse.Namespace) -> int:
     if args.target == "model":
         result_dir = evaluate_slot_bundle(
             args.source_dir,
-            level_name=args.level,
             device="cpu" if args.cpu else None,
             include_model=True,
             include_baseline=False,
@@ -39,7 +38,6 @@ def run_command(args: argparse.Namespace) -> int:
         )
         result_dir = evaluate_slot_bundle(
             args.source_dir,
-            level_name=args.level,
             include_model=False,
             include_baseline=True,
             baseline_spec=spec,
@@ -68,6 +66,5 @@ def _configure_baseline_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
-    """注册评估目标共有的模型槽位和层级参数。"""
-    parser.add_argument("--source-dir", required=True, help="模型槽位目录")
-    parser.add_argument("--level", help="可选校验项，须与实验模型一致")
+    """注册评估目标共有的实验目录参数。"""
+    parser.add_argument("--source-dir", required=True, help="实验根目录")

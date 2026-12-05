@@ -53,7 +53,6 @@ SPECTRA_FIGURE_NAME = "spectra.png"
 
 def run_independent_inference(
     source_dir: Path | str,
-    level_name: int | str | None = None,
     *,
     predictor: Predictor | None = None,
     input_dir: Path | str | None = None,
@@ -73,7 +72,7 @@ def run_independent_inference(
     """
     target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
-        predictor = load_predictor(source_dir, target_device, level_name)
+        predictor = load_predictor(source_dir, target_device)
     preprocessor = InputPreprocessor(predictor.input_spec, target_device)
     test_dir = _resolve_test_dir(predictor, input_dir)
     input_dirs = resolve_input_dirs(test_dir, one_dir)

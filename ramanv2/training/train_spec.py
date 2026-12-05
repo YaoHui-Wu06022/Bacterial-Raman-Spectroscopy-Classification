@@ -93,6 +93,7 @@ class ExecutionSpec:
     use_gpu_enable: bool
     amp_enable: bool
     deterministic_enable: bool
+    compile_enable: bool = False
 
 
 def build_training_spec(
@@ -154,6 +155,7 @@ def build_execution_spec(execution_config: ExecutionConfig) -> ExecutionSpec:
         use_gpu_enable=bool(execution_config.use_gpu),
         amp_enable=bool(execution_config.use_amp),
         deterministic_enable=bool(execution_config.deterministic),
+        compile_enable=bool(execution_config.compile_use),
     )
 
 

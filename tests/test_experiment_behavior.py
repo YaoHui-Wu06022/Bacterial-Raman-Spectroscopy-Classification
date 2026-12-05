@@ -39,7 +39,7 @@ def build_experiment_fixture(tmp_path, hierarchical):
     index = DatasetIndex(train_dir, hierarchy=hierarchy)
     config = build_config(
         dict(label_schema=hierarchy.label_schema, target_points=32, bad_bands=[],
-             smooth_use=False, d1_use=False,
+             smooth_use=False, d1_use=False, dual_view_use=False,
              backbone_type="direct", encoder_type="none", transformer_dim=8)
     )
     spec = build_model_spec(config.model, build_input_spec(config.input))
@@ -78,11 +78,10 @@ def test_saved_hierarchical_experiment_and_predictor(tmp_path):
         resolve_slot_level(run_dir)
     assert resolve_slot_level(experiment) == "level_2"
     assert predictor.predict_batch_class_ids(inputs) == [2]
-    task = build_slot_task(context, "level_2")
+    task = build_slot_task(context)
+    assert task.level_name == "level_2"
     assert task.class_ids == (0, 1, 2)
     assert len(task.train_indices) == len(task.validation_indices) == 6
-    with pytest.raises(ValueError, match="末层模型位于 level_2"):
-        load_predictor(experiment, "cpu", "level_1")
 
 
 def test_independent_inference_maps_parent_from_global_model(tmp_path):

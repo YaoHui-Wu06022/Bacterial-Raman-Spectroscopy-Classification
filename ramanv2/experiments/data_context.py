@@ -41,11 +41,14 @@ class ExperimentDataContext:
 def load_experiment_data_context(
     source_dir: Path | str,
     train_dir: Path | str | None = None,
+    *,
+    load_intensity_enable: bool = True,
 ) -> ExperimentDataContext:
     """从实验根目录读取评估和分析所需的不可变输入。
 
     ``train_dir`` 用于非注册表数据集（如 BID）显式指定训练根；
     传入时不再通过注册表解析数据集。
+    ``load_intensity_enable`` 为 False 时仅扫描目录，强度数组在首次读取时按需加载。
     """
     experiment_dir = Path(source_dir).resolve()
     config = load_run_snapshot(experiment_dir)
@@ -63,6 +66,7 @@ def load_experiment_data_context(
     dataset_index = DatasetIndex(
         resolved_train_dir,
         hierarchy=resolve_hierarchy_from_meta(meta),
+        load_intensity_enable=load_intensity_enable,
     )
     class_names = dataset_index.get_class_names(dataset_index.level_names[-1])
     assert_hierarchy_compatible(meta, build_hierarchy_meta(dataset_index.hierarchy, class_names))
@@ -83,13 +87,6 @@ def load_experiment_data_context(
     )
 
 
-def resolve_run_entry(
-    context: ExperimentDataContext, level_name: str | None = None, *, action: str = "评估",
-) -> RunEntry:
-    """定位模型，并校验调用方指定的输出层。"""
-    entry = find_run_entry(context.experiment_dir, context.meta)
-    if level_name is not None:
-        level = context.dataset_index.resolve_level_name(level_name)
-        if entry.level_name != level:
-            raise ValueError(f"模型槽位属于 {entry.level_name}，不能按 {level} {action}")
-    return entry
+def resolve_run_entry(context: ExperimentDataContext) -> RunEntry:
+    """定位实验根目录的末层模型。"""
+    return find_run_entry(context.experiment_dir, context.meta)

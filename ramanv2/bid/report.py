@@ -104,7 +104,6 @@ BID_CONFUSION_STYLE = BidConfusionStyle(
 
 def evaluate_bid_model_run(
     source_dir: Path | str,
-    level_name: str,
     device: str | None = None,
     train_dir: Path | str | None = None,
     style: BidConfusionStyle = BID_CONFUSION_STYLE,
@@ -112,7 +111,6 @@ def evaluate_bid_model_run(
     """评估 BID 验证集并重绘混淆矩阵。"""
     result_dir = evaluate_model_run(
         source_dir,
-        level_name,
         device,
         train_dir=train_dir,
     )

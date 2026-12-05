@@ -73,11 +73,10 @@ def render_sample_inference_page(context) -> None:
         try:
             with st.status("正在执行实际推理…", expanded=True) as status:
                 status.write("正在加载模型。")
-                predictor = _get_cached_predictor(experiment_dir, level_name)
+                predictor = _get_cached_predictor(experiment_dir)
                 status.write("正在拟合小球仿射、生成 cosmic/shift 并推理全部光谱。")
                 report = run_unlabeled_inference(
                     experiment_dir,
-                    level_name,
                     date_dir,
                     predictor=predictor,
                     dataset_spec=context.dataset_spec,
@@ -96,15 +95,15 @@ def render_sample_inference_page(context) -> None:
 
 
 @st.cache_resource(show_spinner=False)
-def _load_cached_predictor(experiment_dir: str, level_name: str, meta_modified_ns: int):
-    """复用通过统一种标签版本校验的实验模型。"""
+def _load_cached_predictor(experiment_dir: str, meta_modified_ns: int):
+    """复用通过标签版本校验的实验模型。"""
     del meta_modified_ns
-    return load_predictor(experiment_dir, resolve_device("cpu"), level_name)
+    return load_predictor(experiment_dir, resolve_device("cpu"))
 
 
-def _get_cached_predictor(experiment_dir: Path, level_name: str):
+def _get_cached_predictor(experiment_dir: Path):
     meta_path = experiment_dir / HIERARCHY_META_FILE_NAME
-    return _load_cached_predictor(str(experiment_dir.resolve()), level_name, meta_path.stat().st_mtime_ns)
+    return _load_cached_predictor(str(experiment_dir.resolve()), meta_path.stat().st_mtime_ns)
 
 
 def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> None:

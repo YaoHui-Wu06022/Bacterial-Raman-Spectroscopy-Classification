@@ -38,8 +38,9 @@ from ramanv2.training.workflow import TrainRequest, run_training
 
 def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     default_cfg = build_config()
-    assert default_cfg.input.d1_use is False
-    assert default_cfg.model.dual_view_use is False
+    assert default_cfg.input.dual_view_use is True
+    assert default_cfg.input.smooth_use is True
+    assert default_cfg.input.d1_use is True
 
     # 关闭双塔时，即使开启 d1_use 也仍构建原单塔 3 通道模型。
     single_d1 = build_config({"d1_use": True, "dual_view_use": False, "target_points": 32})
@@ -58,7 +59,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     assert isinstance(build_model(4, dual_model_spec), DualViewRamanClassifier)
 
     # 旧快照缺少 head_dropout 与 dual_view_use 时按历史默认（0.0 / False）恢复并兼容校验。
-    legacy_values = default_cfg.to_dict()
+    legacy_values = build_config({"dual_view_use": False}).to_dict()
     legacy_values.pop("head_dropout")
     legacy_values.pop("dual_view_use")
     legacy_values["source_balanced_sampling_use"] = True
@@ -66,7 +67,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     write_yaml_dict(tmp_path / SHARED_CONFIG_NAME, legacy_values)
     restored = load_run_snapshot(tmp_path)
     assert restored.model.head_dropout == 0.0
-    assert restored.model.dual_view_use is False
+    assert restored.input.dual_view_use is False
     assert_shared_compatible(restored, legacy_values)
 
 
@@ -164,14 +165,14 @@ def test_dual_view_end_to_end_training_eval_inference_and_analysis(tmp_path):
     assert any(name.startswith("derivative_branch.") for name in se_stats)
 
     # 验证集与独立测试集均可直接加载单 .pt 双塔预测。
-    val_dir = evaluate_model_run(experiment_dir, "level_2", device="cpu", train_dir=train_dir)
+    val_dir = evaluate_model_run(experiment_dir, device="cpu", train_dir=train_dir)
     assert (val_dir / "mapped_parent" / "metrics.json").is_file()
     test_report = evaluate_test_set(experiment_dir, device="cpu", test_dir=test_dir, train_dir=train_dir)
     assert test_report["support"] == 3
     assert "mapped_parent_result_dir" in test_report
 
     # 验证 IG 与 Layer Attribution 均可正常分析双塔模型。
-    predictor = load_predictor(experiment_dir, "cpu", "level_2")
+    predictor = load_predictor(experiment_dir, "cpu")
     model = predictor.model
     assert isinstance(model, DualViewRamanClassifier)
     dummy_inputs = torch.randn(6, 3, len(axis))
@@ -183,3 +184,21 @@ def test_dual_view_end_to_end_training_eval_inference_and_analysis(tmp_path):
     merged = merge_layer_attribution_scores(layer_scores)
     assert "intensity.stem" in merged and "derivative.stem" in merged
     assert "intensity.layer1" in merged and "derivative.layer1" in merged
+
+    # 验证快速 IG（参数冻结 + autograd.grad + alpha 打包）与逐 step 基准数值一致且不污染权重梯度。
+    baseline = dummy_inputs.mean(dim=0, keepdim=True)
+    ref_grad = torch.zeros_like(dummy_inputs)
+    for step in range(4):
+        alpha = (step + 0.5) / 4.0
+        point = (baseline + alpha * (dummy_inputs - baseline)).detach().requires_grad_(True)
+        model.zero_grad(set_to_none=True)
+        model(point).gather(1, dummy_labels[:, None]).sum().backward()
+        ref_grad += point.grad.detach()
+    ref_attr = (dummy_inputs - baseline) * ref_grad / 4.0
+    ref_channel = ref_attr.abs().mean(dim=2).mean(dim=0).numpy()
+    ref_channel /= ref_channel.sum() + 1e-8
+    model.zero_grad(set_to_none=True)
+    fast_ig = compute_integrated_gradients(model, dummy_inputs, dummy_labels, 6, 4, 2, 3)
+    np.testing.assert_allclose(fast_ig.channel_importance, ref_channel, rtol=1e-4, atol=1e-5)
+    assert all(parameter.requires_grad for parameter in model.parameters())
+    assert all(parameter.grad is None for parameter in model.parameters())

@@ -64,7 +64,13 @@ class FocalLoss(torch.nn.Module):
         self.weight = weight
         self.ignore_index = -100 if ignore_index is None else ignore_index
 
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        all_valid_enable: bool = False,
+    ) -> torch.Tensor:
         """以 float32 计算分类损失，避免混合精度下高置信样本过早舍入。"""
         logits = logits.float()
         ce_loss = torch.nn.functional.cross_entropy(
@@ -74,11 +80,12 @@ class FocalLoss(torch.nn.Module):
             reduction="none",
             ignore_index=self.ignore_index,
         )
-        valid_mask = targets != self.ignore_index
-        if not valid_mask.any():
-            return torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
-        targets = targets[valid_mask]
-        ce_loss = ce_loss[valid_mask]
+        if not all_valid_enable:
+            valid_mask = targets != self.ignore_index
+            if not valid_mask.any():
+                return torch.tensor(0.0, device=logits.device, dtype=logits.dtype)
+            targets = targets[valid_mask]
+            ce_loss = ce_loss[valid_mask]
 
         if 0 < self.gamma < 1:
             # 交叉熵恰好为零时，Focal Loss 的梯度极限也是零。

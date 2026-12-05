@@ -38,13 +38,15 @@ def write_shared_config(path: Path | str, config: Config) -> None:
     write_yaml_dict(path, config.to_dict())
 
 
-def _restore_optional_training_defaults(values: Mapping[str, Any]) -> dict[str, Any]:
-    """旧快照沿用历史默认：随机采样、关闭属级辅助损失、零分类头 Dropout 与单塔结构。"""
+def _restore_optional_defaults(values: Mapping[str, Any]) -> dict[str, Any]:
+    """缺少可选字段的快照沿用对应设置的历史默认值。"""
     return {
         "source_balanced_sampling_use": False,
         "parent_loss_weight": 0.0,
         "head_dropout": 0.0,
         "dual_view_use": False,
+        "compile_use": False,
+        "ig_amp_use": False,
         **values,
     }
 
@@ -52,7 +54,7 @@ def _restore_optional_training_defaults(values: Mapping[str, Any]) -> dict[str, 
 def assert_shared_compatible(config: Config, shared_values: Mapping[str, Any]) -> None:
     """确认当前完整配置与实验根已有快照一致。"""
     validate_label_schema(shared_values)
-    shared = _restore_optional_training_defaults(shared_values)
+    shared = _restore_optional_defaults(shared_values)
     current = config.to_dict()
     mismatches = [
         f"{key}: {shared.get(key)!r} != {value!r}"
@@ -70,7 +72,7 @@ def load_run_snapshot(experiment_dir: Path | str) -> Config:
         raise FileNotFoundError(f"缺少实验配置快照：{shared_path}")
     values = read_yaml_dict(shared_path)
     validate_label_schema(values)
-    return build_config(_restore_optional_training_defaults(values))
+    return build_config(_restore_optional_defaults(values))
 
 
 __all__ = [

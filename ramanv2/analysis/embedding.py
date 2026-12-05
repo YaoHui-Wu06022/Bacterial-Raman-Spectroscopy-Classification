@@ -17,6 +17,7 @@ import torch
 from matplotlib.cm import ScalarMappable
 from matplotlib.lines import Line2D
 
+from ramanv2.common.device import resolve_amp_dtype
 from ramanv2.common.plotting import CATEGORICAL_PALETTE, configure_matplotlib_fonts
 
 
@@ -27,16 +28,25 @@ def _extract_embeddings(
     model: torch.nn.Module,
     inputs: torch.Tensor,
     batch_size: int = 128,
+    *,
+    amp_enable: bool = False,
 ) -> torch.Tensor:
     """分批提取 embedding，避免整层 Train/Val 一次性前向占满显存。"""
+    amp_dtype = resolve_amp_dtype(inputs.device, amp_enable)
+    autocast_enable = amp_dtype is not None
     embeddings: list[torch.Tensor] = []
     with torch.no_grad():
         for start in range(0, len(inputs), batch_size):
-            _logits, batch_embeddings = model(
-                inputs[start : start + batch_size],
-                return_embedding_enable=True,
-            )
-            embeddings.append(batch_embeddings.cpu())
+            with torch.autocast(
+                device_type=inputs.device.type,
+                dtype=amp_dtype,
+                enabled=autocast_enable,
+            ):
+                _logits, batch_embeddings = model(
+                    inputs[start : start + batch_size],
+                    return_embedding_enable=True,
+                )
+            embeddings.append(batch_embeddings.float().cpu())
     return torch.cat(embeddings, dim=0)
 
 
@@ -51,14 +61,16 @@ def write_train_val_umap(
     neighbors: int,
     min_dist: float,
     seed: int,
+    *,
+    amp_enable: bool = False,
 ) -> None:
     """提取 Train/Val embedding 并保存联合 UMAP 散点图。"""
     try:
         import umap
     except ImportError as exc:
         raise ImportError("UMAP 分析需要安装 umap-learn") from exc
-    train_embeddings = _extract_embeddings(model, train_inputs)
-    validation_embeddings = _extract_embeddings(model, validation_inputs)
+    train_embeddings = _extract_embeddings(model, train_inputs, amp_enable=amp_enable)
+    validation_embeddings = _extract_embeddings(model, validation_inputs, amp_enable=amp_enable)
     arrays = [train_embeddings.cpu().numpy(), validation_embeddings.cpu().numpy()]
     labels = np.concatenate(
         [

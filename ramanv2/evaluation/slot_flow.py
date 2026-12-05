@@ -37,15 +37,13 @@ def evaluate_slot_bundle(
     *,
     include_model: bool = True,
     include_baseline: bool = True,
-    level_name: str | None = None,
     device: str | None = None,
     baseline_spec: BaselineSpec | None = None,
     train_dir: Path | str | None = None,
 ) -> SlotEvaluation:
-    """按开关评估槽位的模型与/或 PCA-SVM 基线。"""
+    """按开关评估实验根目录的模型与/或 PCA-SVM 基线。"""
     target_dir = Path(slot_dir).resolve()
     resolved_level = resolve_slot_level(target_dir)
-    target_level = resolved_level if level_name is None else str(level_name)
     model_result_dir = None
     model_metrics = None
     mapped_parent_result_dir = None
@@ -56,7 +54,7 @@ def evaluate_slot_bundle(
     baseline_mapped_parent_metrics = None
     if include_model or include_baseline:
         context = load_experiment_data_context(target_dir, train_dir)
-        entry = resolve_run_entry(context, target_level)
+        entry = resolve_run_entry(context)
         target_dir = entry.run_dir
         if include_model:
             model_result_dir = evaluate_model_slot(context, entry, device)

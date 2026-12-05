@@ -100,7 +100,7 @@ def evaluate_test_set(
     if indices.size == 0:
         raise RuntimeError(f"测试集没有属于 {run_entry.run_dir} 类别范围的样本")
 
-    predictor = load_predictor(run_entry.run_dir, target_device, level_name)
+    predictor = load_predictor(run_entry.run_dir, target_device)
     preprocessor = InputPreprocessor(context.input_spec, predictor.device)
     predicted = _predict_indices(predictor, preprocessor, sample_paths, indices)
     truth = labels[indices].tolist()

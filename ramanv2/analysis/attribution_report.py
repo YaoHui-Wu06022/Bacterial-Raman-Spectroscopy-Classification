@@ -34,7 +34,9 @@ def save_task_reports(
     separate_class_plots_enable: bool,
 ) -> None:
     """写入一个模型任务的通道、层和类别波段产物。"""
-    band = normalize_band_importance(band, row_norm)
+    sampled = sample_counts > 0
+    class_names = tuple(name for name, has_samples in zip(class_names, sampled) if has_samples)
+    band = normalize_band_importance(band[sampled], row_norm)
     x_label = "Wavenumber (cm$^{-1}$)"
     if len(wavenumbers) != band.shape[1]:
         wavenumbers = np.arange(band.shape[1])
@@ -62,7 +64,7 @@ def save_task_reports(
         band,
         wavenumbers,
     )
-    summary = compute_mean_band_importance(wavenumbers, band[sample_counts > 0])
+    summary = compute_mean_band_importance(wavenumbers, band)
     write_mean_band_importance_plot(
         figure_dir / "mean_band_importance.png",
         wavenumbers,
@@ -75,7 +77,7 @@ def save_task_reports(
             "band_importance_heatmap",
             class_names,
             band,
-            mean_spectra,
+            mean_spectra[sampled],
             wavenumbers,
             bad_bands,
         )
@@ -188,17 +190,17 @@ def save_class_band_heatmaps(
     wavenumbers: np.ndarray,
     bad_bands,
 ) -> None:
-    """按类别保存带波数轴、坏区和颜色归因填充的单谱图。"""
-    for class_name, row, spectrum in zip(class_names, values, mean_spectra):
-        output_path = figure_dir / f"{file_prefix}__{_build_class_plot_name(class_name)}.png"
-        write_class_band_heatmap(
-            output_path,
-            class_name,
-            row,
-            spectrum,
-            wavenumbers,
-            bad_bands,
-        )
+    """按类别保存带波数轴、坏区和颜色归因填充的单谱图，复用画布避免重复布局开销。"""
+    entries = list(zip(class_names, values, mean_spectra))
+    if not entries:
+        return
+    canvas = _create_class_band_canvas(wavenumbers, bad_bands)
+    try:
+        for class_name, row, spectrum in entries:
+            output_path = figure_dir / f"{file_prefix}__{_build_class_plot_name(class_name)}.png"
+            _render_class_band_canvas(canvas, output_path, class_name, row, spectrum)
+    finally:
+        plt.close(canvas["figure"])
 
 
 def write_class_band_heatmap(
@@ -210,24 +212,38 @@ def write_class_band_heatmap(
     bad_bands,
 ) -> None:
     """保存单类别的平均光谱和 Integrated Gradients 波段填充图。"""
-    if len(importance) != len(mean_spectrum) or len(importance) != len(wavenumbers):
-        raise ValueError("波段归因、平均光谱与波数轴长度必须一致")
-    display_name = shorten_class_names((class_name,))[0]
-    normalized_spectrum = (
-        np.zeros_like(mean_spectrum) if np.ptp(mean_spectrum) < 1e-8
-        else normalize_spectrum(mean_spectrum, "minmax", eps=1e-8)
-    )
+    canvas = _create_class_band_canvas(wavenumbers, bad_bands)
+    try:
+        _render_class_band_canvas(canvas, output_path, class_name, importance, mean_spectrum)
+    finally:
+        plt.close(canvas["figure"])
+
+
+def _create_class_band_canvas(wavenumbers: np.ndarray, bad_bands) -> dict:
+    """初始化单类波段归因图的公共画布、色条与分段曲线句柄。"""
+    wn = np.asarray(wavenumbers, dtype=np.float64)
+    gap_indices = estimate_gap_indices(wn)
+    segments = _build_valid_segments(len(wn), gap_indices)
+    valid_mask = np.ones(max(len(wn) - 1, 0), dtype=bool)
+    for gap_index in gap_indices:
+        if 0 <= gap_index < valid_mask.size:
+            valid_mask[gap_index] = False
+    valid_indices = np.flatnonzero(valid_mask)
+
     figure, axis = plt.subplots(figsize=(12, 4.5))
     add_bad_band_spans(axis, normalize_bad_bands(bad_bands), alpha=0.15, zorder=0)
-    _add_colored_band_fill(axis, wavenumbers, normalized_spectrum, importance)
-    _plot_spectrum_segments(axis, wavenumbers, normalized_spectrum)
-    axis.set_xlim(wavenumbers[0], wavenumbers[-1])
+    collection = PolyCollection([], facecolors=[], edgecolors="none", alpha=0.9)
+    axis.add_collection(collection)
+    lines = [
+        axis.plot(wn[start:end], np.zeros(end - start, dtype=np.float64), color="#1f1f1f", linewidth=1.0)[0]
+        for start, end in segments
+    ]
+    axis.set_xlim(wn[0], wn[-1])
     axis.set_ylim(-0.05, 0.85)
-    tick_indices = np.linspace(0, len(wavenumbers) - 1, 6, dtype=int)
-    axis.set_xticks(wavenumbers[tick_indices])
-    axis.set_xticklabels([f"{wavenumbers[index]:.0f}" for index in tick_indices])
+    tick_indices = np.linspace(0, len(wn) - 1, 6, dtype=int)
+    axis.set_xticks(wn[tick_indices])
+    axis.set_xticklabels([f"{wn[index]:.0f}" for index in tick_indices])
     axis.set_xlabel("Wavenumber")
-    axis.set_title(f"Band Importance - {display_name}")
     color_map = plt.get_cmap("Blues")
     scalar_map = plt.cm.ScalarMappable(
         cmap=color_map,
@@ -244,8 +260,59 @@ def write_class_band_heatmap(
     )
     colorbar.ax.tick_params(labelsize=8)
     figure.subplots_adjust(left=0.075, right=0.94, top=0.90, bottom=0.16)
-    figure.savefig(output_path, dpi=300)
-    plt.close(figure)
+    return {
+        "figure": figure,
+        "axis": axis,
+        "wavenumbers": wn,
+        "valid_indices": valid_indices,
+        "segments": segments,
+        "collection": collection,
+        "lines": lines,
+        "color_map": color_map,
+    }
+
+
+def _render_class_band_canvas(
+    canvas: dict,
+    output_path: Path,
+    class_name: str,
+    importance: np.ndarray,
+    mean_spectrum: np.ndarray,
+) -> None:
+    """原地更新单类光谱与归因多边形并输出 PNG。"""
+    wn = canvas["wavenumbers"]
+    if len(importance) != len(mean_spectrum) or len(importance) != len(wn):
+        raise ValueError("波段归因、平均光谱与波数轴长度必须一致")
+    display_name = shorten_class_names((class_name,))[0]
+    normalized_spectrum = (
+        np.zeros_like(mean_spectrum, dtype=np.float64)
+        if np.ptp(mean_spectrum) < 1e-8
+        else np.asarray(normalize_spectrum(mean_spectrum, "minmax", eps=1e-8), dtype=np.float64)
+    )
+    scaled_spectrum = normalized_spectrum * 0.8
+    valid_indices = canvas["valid_indices"]
+    if valid_indices.size > 0:
+        x0 = wn[valid_indices]
+        x1 = wn[valid_indices + 1]
+        y0 = scaled_spectrum[valid_indices]
+        y1 = scaled_spectrum[valid_indices + 1]
+        zeros = np.zeros_like(x0)
+        polygons = np.stack(
+            (
+                np.column_stack((x0, zeros)),
+                np.column_stack((x0, y0)),
+                np.column_stack((x1, y1)),
+                np.column_stack((x1, zeros)),
+            ),
+            axis=1,
+        )
+        mid_importance = np.clip((importance[valid_indices] + importance[valid_indices + 1]) * 0.5, 0.0, 1.0)
+        canvas["collection"].set_verts(polygons)
+        canvas["collection"].set_facecolor(canvas["color_map"](mid_importance))
+    for line, (start, end) in zip(canvas["lines"], canvas["segments"]):
+        line.set_ydata(scaled_spectrum[start:end])
+    canvas["axis"].set_title(f"Band Importance - {display_name}")
+    canvas["figure"].savefig(output_path, dpi=300)
 
 
 def _build_class_plot_name(class_name: str) -> str:
@@ -254,42 +321,15 @@ def _build_class_plot_name(class_name: str) -> str:
     return "__".join(part for part in parts if part)
 
 
-def _add_colored_band_fill(
-    axis,
-    wavenumbers: np.ndarray,
-    spectrum: np.ndarray,
-    importance: np.ndarray,
-) -> None:
-    """按相邻波段的归因强度为光谱下方区域逐段着色。"""
-    gap_indices = set(estimate_gap_indices(wavenumbers))
-    color_map = plt.get_cmap("Blues")
-    color_norm = plt.Normalize(vmin=0.0, vmax=1.0)
-    polygons = []
-    colors = []
-    for index in range(len(wavenumbers) - 1):
-        if index in gap_indices:
-            continue
-        polygons.append(
-            [
-                (wavenumbers[index], 0.0),
-                (wavenumbers[index], spectrum[index] * 0.8),
-                (wavenumbers[index + 1], spectrum[index + 1] * 0.8),
-                (wavenumbers[index + 1], 0.0),
-            ]
-        )
-        colors.append(color_map(color_norm((importance[index] + importance[index + 1]) * 0.5)))
-    axis.add_collection(
-        PolyCollection(polygons, facecolors=colors, edgecolors="none", alpha=0.9)
-    )
-
-
-def _plot_spectrum_segments(axis, wavenumbers: np.ndarray, spectrum: np.ndarray) -> None:
-    """在有效波段分段绘制平均光谱，避免跨越坏区连线。"""
+def _build_valid_segments(length: int, gap_indices: list[int]) -> list[tuple[int, int]]:
+    """返回跳过坏区后的有效波段切片区间。"""
+    segments: list[tuple[int, int]] = []
     start = 0
-    for gap_index in estimate_gap_indices(wavenumbers):
+    for gap_index in gap_indices:
         end = gap_index + 1
         if end - start > 1:
-            axis.plot(wavenumbers[start:end], spectrum[start:end] * 0.8, color="#1f1f1f", linewidth=1.0)
+            segments.append((start, end))
         start = end
-    if len(wavenumbers) - start > 1:
-        axis.plot(wavenumbers[start:], spectrum[start:] * 0.8, color="#1f1f1f", linewidth=1.0)
+    if length - start > 1:
+        segments.append((start, length))
+    return segments

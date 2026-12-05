@@ -221,6 +221,14 @@ def _set_random_seed(seed: int, deterministic_enable: bool) -> None:
         torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = deterministic_enable
     torch.backends.cudnn.benchmark = not deterministic_enable
+    allow_tf32_enable = not deterministic_enable
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision") and hasattr(torch.backends.cudnn, "conv"):
+        precision = "tf32" if allow_tf32_enable else "ieee"
+        torch.backends.cuda.matmul.fp32_precision = precision
+        torch.backends.cudnn.conv.fp32_precision = precision
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32_enable
+        torch.backends.cudnn.allow_tf32 = allow_tf32_enable
 
 
 def _validate_task_samples(train_task: TrainTask) -> None:

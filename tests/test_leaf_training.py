@@ -50,6 +50,7 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
         "label_schema": selection.hierarchy.label_schema,
         "target_points": len(axis),
         "smooth_use": False,
+        "dual_view_use": False,
         "backbone_type": "direct",
         "encoder_type": "none",
         "se_use": True,
@@ -125,7 +126,7 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
     assert metrics["train_parent_loss"] > 0
     assert metrics["train_weighted_parent_loss"] == pytest.approx(0.2 * metrics["train_parent_loss"])
 
-    validation = evaluate_model_run(slot, leaf, "cpu", train_dir)
+    validation = evaluate_model_run(slot, device="cpu", train_dir=train_dir)
     assert validation == experiment_dir / "val_result"
     assert (validation / "mapped_parent" / "metrics.json").is_file()
     test_dir = dataset_dir / "test"

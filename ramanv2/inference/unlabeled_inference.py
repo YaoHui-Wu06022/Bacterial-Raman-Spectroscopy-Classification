@@ -70,7 +70,6 @@ def list_inference_dates(dataset_dir: Path | str) -> list[Path]:
 
 def run_unlabeled_inference(
     experiment_dir: Path | str,
-    level_name: str,
     date_dir: Path | str,
     *,
     predictor: Predictor | None = None,
@@ -90,7 +89,7 @@ def run_unlabeled_inference(
     result_root = source.parent / UNLABELED_RESULT_DIR_NAME
     target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
-        predictor = load_predictor(experiment_dir, target_device, level_name)
+        predictor = load_predictor(experiment_dir, target_device)
     parent_labels = predictor.parent_labels
 
     affine = analyze_date(source, result_root)
@@ -172,7 +171,7 @@ def run_unlabeled_inference(
         summary = {
             "date": source.name,
             "experiment_dir": str(Path(experiment_dir).resolve()),
-            "target_level": str(level_name),
+            "target_level": predictor.predict_level,
             "model_class_count": len(predictor.resolve_target_class_names()),
             "top_k": max(int(top_k), 1),
             "generated_at": datetime.now(timezone.utc).isoformat(),

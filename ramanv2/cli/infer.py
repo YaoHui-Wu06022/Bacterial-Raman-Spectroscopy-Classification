@@ -7,8 +7,7 @@ import argparse
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
     """注册独立推理命令参数。"""
-    parser.add_argument("--source-dir", required=True, help="实验目录")
-    parser.add_argument("--level", help="可选校验项，须与模型的末层一致")
+    parser.add_argument("--source-dir", required=True, help="实验根目录")
     parser.add_argument("--input-dir", default=None, help="覆盖 profile 默认测试目录")
     parser.add_argument("--one-dir", default=None, help="只预测输入根下的一个文件夹")
     parser.add_argument("--top-k", type=int, default=3, help="逐谱输出的 top-k 数量")
@@ -25,7 +24,6 @@ def run_command(args: argparse.Namespace) -> int:
 
     inference_dir = run_independent_inference(
         args.source_dir,
-        args.level,
         input_dir=args.input_dir,
         one_dir=args.one_dir,
         top_k=args.top_k,

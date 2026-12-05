@@ -21,13 +21,12 @@ from ramanv2.inference.predictor import load_predictor
 
 def evaluate_model_run(
     source_dir: Path | str,
-    level_name: str,
     device: str | None = None,
     train_dir: Path | str | None = None,
 ) -> Path:
-    """评估一个模型槽位在其类别范围内的验证集表现。"""
+    """评估实验根目录的模型在其类别范围内的验证集表现。"""
     context = load_experiment_data_context(source_dir, train_dir)
-    return evaluate_model_slot(context, resolve_run_entry(context, level_name), device)
+    return evaluate_model_slot(context, resolve_run_entry(context), device)
 
 
 def evaluate_model_slot(
@@ -36,7 +35,7 @@ def evaluate_model_slot(
     device: str | None = None,
 ) -> Path:
     """使用已加载的实验数据评估槽位，写入验证报告。"""
-    predictor = load_predictor(run_entry.run_dir, resolve_device(device), run_entry.level_name)
+    predictor = load_predictor(run_entry.run_dir, resolve_device(device))
     dataset_index = context.dataset_index
     level_index = dataset_index.head_name_to_idx[run_entry.level_name]
     class_names = predictor.resolve_target_class_names()

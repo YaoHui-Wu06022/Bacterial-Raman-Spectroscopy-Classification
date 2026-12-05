@@ -45,7 +45,7 @@ class ResultSection:
     title: str
     relative_path: str
     render: Callable[[Path, str], None]
-    compute: Callable[[Path, str], object] | None = None
+    compute: Callable[[Path], object] | None = None
 
 
 def render_result_analysis_page(context) -> None:
@@ -73,22 +73,22 @@ def render_result_analysis_page(context) -> None:
         return
     levels = meta.get("levels") or []
     parent_display = levels[0]["display_name"] if len(levels) == 2 else "top"
-    if not can_recompute_results(experiment_dir):
+    recompute_enable = can_recompute_results(experiment_dir)
+    if not recompute_enable:
         st.caption("重算需要模型权重、配置快照和训练、验证切分。")
-        model_level = None
-    _render_run_results(experiment_dir, model_level, parent_display)
+    _render_run_results(experiment_dir, recompute_enable, parent_display)
 
 
-def _render_run_results(run_dir: Path, model_level: str | None, parent_display: str) -> None:
+def _render_run_results(run_dir: Path, recompute_enable: bool, parent_display: str) -> None:
     for section in _RESULT_SECTIONS:
         result_path = run_dir / section.relative_path
-        can_compute = model_level is not None and section.compute is not None
+        can_compute = recompute_enable and section.compute is not None
         if not result_path.exists() and not can_compute:
             continue
         st.subheader(section.title)
         if can_compute and st.button(f"重新计算{section.title}", key=f"recompute_{run_dir}_{section.relative_path}"):
             try:
-                section.compute(run_dir, model_level)
+                section.compute(run_dir)
                 invalidate_ui_cache(*INVALIDATE_ANALYSIS)
                 st.success(f"{section.title}已更新。")
             except UI_ACTION_ERRORS as error:
@@ -171,22 +171,22 @@ def _render_figures(figure_dir: Path, caption: str) -> None:
 _RESULT_SECTIONS = (
     ResultSection(
         "验证集混淆矩阵", VAL_RESULT_DIR_NAME, _render_model_confusion,
-        lambda run_dir, model_level: evaluate_slot_bundle(
-            run_dir, level_name=model_level, include_model=True, include_baseline=False,
+        lambda run_dir: evaluate_slot_bundle(
+            run_dir, include_model=True, include_baseline=False,
         ),
     ),
     ResultSection("独立测试", TEST_RESULT_DIR_NAME, _render_model_confusion),
     ResultSection(
         "PCA-SVM 验证基线", BASELINE_VAL_RESULT_DIR_NAME, _render_baseline,
-        lambda run_dir, model_level: evaluate_slot_bundle(
-            run_dir, level_name=model_level, include_model=False, include_baseline=True,
+        lambda run_dir: evaluate_slot_bundle(
+            run_dir, include_model=False, include_baseline=True,
             baseline_spec=BaselineSpec(),
         ),
     ),
     ResultSection("PCA-SVM 独测基线", BASELINE_TEST_RESULT_DIR_NAME, _render_baseline),
     ResultSection(
         "Analysis", ANALYSIS_RESULT_DIR_NAME, _render_analysis,
-        lambda run_dir, model_level: interpret_slot(run_dir, model_level, umap_enable=False),
+        lambda run_dir: interpret_slot(run_dir, umap_enable=False),
     ),
     ResultSection("UMAP", f"{ANALYSIS_RESULT_DIR_NAME}/figures/{UMAP_FIGURE_NAME}", _render_umap, umap_slot),
 )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import torch
 from ramanv2.analysis.attribution_report import save_task_reports
 from ramanv2.analysis.embedding import write_train_val_umap
 from ramanv2.analysis.integrated_gradients import (
+    IntegratedGradientsResult,
     collect_task_inputs,
     compute_integrated_gradients,
     select_balanced_task_sample_indices,
@@ -48,40 +50,46 @@ class AnalysisTask:
 
 
 def interpret_slot(
-    source_dir: str,
-    level_name: str,
+    source_dir: Path | str,
     device: str | None = None,
     attribution_batch_count: int | None = None,
     umap_enable: bool = True,
     train_dir: Path | str | None = None,
+    *,
+    ig_amp_enable: bool | None = None,
 ) -> Path:
-    """分析一个模型槽位，结果写入槽位 analysis_result。
+    """分析实验根目录的模型，结果写入 analysis_result。
 
     ``train_dir`` 用于未注册数据集（如 BID）：数据索引与切分需显式指向训练根，
     缺省时按注册表解析。
+    ``ig_amp_enable`` 仅覆盖本次分析，省略时读取实验快照。
     """
-    context = load_experiment_data_context(source_dir, train_dir=train_dir)
-    task = build_slot_task(context, level_name)
+    context = load_experiment_data_context(
+        source_dir,
+        train_dir=train_dir,
+        load_intensity_enable=umap_enable,
+    )
+    task = build_slot_task(context)
     return _run_slot_analysis(
         context,
         task,
         device,
         attribution_batch_count,
         umap_enable,
+        ig_amp_enable=(context.config.analysis.ig_amp_use if ig_amp_enable is None else ig_amp_enable),
     )
 
 
 def umap_slot(
-    source_dir: str,
-    level_name: str,
+    source_dir: Path | str,
     device: str | None = None,
     train_dir: Path | str | None = None,
 ) -> Path:
-    """只为一个模型槽位重新生成 Train/Val 联合 UMAP。"""
+    """只为实验根目录的模型重新生成 Train/Val 联合 UMAP。"""
     context = load_experiment_data_context(source_dir, train_dir=train_dir)
-    task = build_slot_task(context, level_name)
+    task = build_slot_task(context)
     target_device = resolve_device(device)
-    predictor = load_predictor(task.slot_dir, target_device, task.level_name)
+    predictor = load_predictor(task.slot_dir, target_device)
     model = predictor.model
     output_path = (
         Path(task.slot_dir)
@@ -99,9 +107,9 @@ def umap_slot(
     return output_path
 
 
-def build_slot_task(context: ExperimentDataContext, level_name: str) -> AnalysisTask:
-    """按模型槽位加载其固定训练与验证切分。"""
-    run_entry = resolve_run_entry(context, level_name, action="分析")
+def build_slot_task(context: ExperimentDataContext) -> AnalysisTask:
+    """按实验根目录加载其固定训练与验证切分。"""
+    run_entry = resolve_run_entry(context)
     level_name = run_entry.level_name
     class_names = tuple(context.dataset_index.get_class_names(level_name))
     return AnalysisTask(
@@ -120,6 +128,8 @@ def _run_slot_analysis(
     device_value: str | None,
     attribution_batch_count: int | None,
     umap_enable: bool,
+    *,
+    ig_amp_enable: bool,
 ) -> Path:
     """执行单模型分析并写入槽位 analysis_result。"""
     device = resolve_device(device_value)
@@ -127,22 +137,22 @@ def _run_slot_analysis(
     temp_dir = create_temporary_path(output_dir)
     try:
         figure_dir, log_dir = _prepare_analysis_dirs(temp_dir)
-        channel, layer_scores = _analyze_task(
+        ig_result, layer_scores = _analyze_task(
             context,
             task,
             device,
             figure_dir,
             collect_embedding=umap_enable,
             attribution_batch_count=attribution_batch_count,
+            ig_amp_enable=ig_amp_enable,
         )
         se_lines = build_se_summary_lines(task)
         if se_lines:
             (log_dir / "se_summary.txt").write_text("\n".join(se_lines) + "\n", encoding="utf-8")
         _write_analysis_log(
-            channel,
+            ig_result,
             merge_layer_attribution_scores(layer_scores),
             log_dir / ANALYSIS_LOG_FILE_NAME,
-            band_count=len(task.class_names),
             level_name=task.level_name,
             device=device,
             execution_config=context.config.execution,
@@ -151,6 +161,10 @@ def _run_slot_analysis(
             figure_dir=output_dir / figure_dir.name,
             separate_class_plots_enable=context.config.analysis.separate_class_plots_use,
         )
+        # UMAP 可以单独生成，仅重算归因时把现有图一起带入发布目录。
+        previous_umap = output_dir / figure_dir.name / UMAP_FIGURE_NAME
+        if not umap_enable and previous_umap.is_file():
+            shutil.copy2(previous_umap, figure_dir / UMAP_FIGURE_NAME)
         publish_directory(temp_dir, output_dir)
     finally:
         if temp_dir.exists():
@@ -165,9 +179,11 @@ def _analyze_task(
     figure_dir: Path,
     collect_embedding: bool,
     attribution_batch_count: int | None = None,
-) -> tuple[np.ndarray, dict[str, float]]:
+    *,
+    ig_amp_enable: bool,
+) -> tuple[IntegratedGradientsResult, dict[str, float]]:
     """执行一个模型任务的 IG、层归因、图表和可选 UMAP。"""
-    predictor = load_predictor(task.slot_dir, device, task.level_name)
+    predictor = load_predictor(task.slot_dir, device)
     model = predictor.model
     config = context.config.analysis
     sample_count = len(
@@ -203,8 +219,10 @@ def _analyze_task(
         config.ig_steps,
         config.max_per_class,
         len(task.class_ids),
+        amp_enable=ig_amp_enable,
     )
-    layer_scores = compute_layer_attribution(model, inputs[:batch_size], labels[:batch_size])
+    # 层归因同样需要保存激活与梯度，沿用 IG 限制后的光谱批量。
+    layer_scores = compute_layer_attribution(model, inputs[:result.batch_size], labels[:result.batch_size])
     save_task_reports(
         figure_dir,
         task.class_names,
@@ -221,7 +239,7 @@ def _analyze_task(
     )
     if collect_embedding:
         _save_task_umap(context, task, model, device, figure_dir / UMAP_FIGURE_NAME)
-    return result.channel_importance, layer_scores
+    return result, layer_scores
 
 
 def _save_task_umap(context, task, model, device, output_path: Path) -> None:
@@ -240,6 +258,7 @@ def _save_task_umap(context, task, model, device, output_path: Path) -> None:
         config.umap_neighbors,
         config.umap_min_dist,
         context.config.execution.seed,
+        amp_enable=context.config.execution.use_amp,
     )
 
 
@@ -263,10 +282,9 @@ def _prepare_analysis_dirs(output_dir: Path) -> tuple[Path, Path]:
 
 
 def _write_analysis_log(
-    channel: np.ndarray,
+    ig_result: IntegratedGradientsResult,
     layer_scores: dict[str, float],
     output_path: Path,
-    band_count: int,
     level_name: str,
     device: torch.device,
     execution_config,
@@ -276,6 +294,9 @@ def _write_analysis_log(
     separate_class_plots_enable: bool,
 ) -> None:
     """按稳定段落写入通道、层、SE 与波段归因摘要日志。"""
+    channel = ig_result.channel_importance
+    sampled_classes = np.count_nonzero(ig_result.sample_counts)
+    precision = "BF16 AMP" if ig_result.amp_dtype == torch.bfloat16 else "FP32"
     lines = [
         f"Analysis target: {level_name}",
         "Using device: "
@@ -283,6 +304,8 @@ def _write_analysis_log(
         f"cuda_available={torch.cuda.is_available()})",
         "",
         "=== Computing input channel importance and band importance ===",
+        f"IG precision: {precision}",
+        f"IG coverage: {sampled_classes}/{len(ig_result.sample_counts)} classes, {ig_result.sample_count} spectra",
         f"Using channel names: {list(channel_names[: len(channel)])}",
         f"Input channel importance: {np.array2string(channel)}",
         "",
@@ -298,7 +321,7 @@ def _write_analysis_log(
             "",
             "=== Computing band importance heatmap ===",
             "Saved band importance heatmap figures: "
-            f"{band_count if separate_class_plots_enable else 1}",
+            f"{sampled_classes if separate_class_plots_enable else 1}",
             "Saved full-spectrum band importance CSV: "
             f"{figure_dir / 'band_importance_per_class.csv'}",
         ]

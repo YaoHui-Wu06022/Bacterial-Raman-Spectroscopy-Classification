@@ -11,7 +11,6 @@ import torch
 
 from ramanv2.core.config import InputConfig
 from ramanv2.core.input_spec import InputSpec, build_input_spec
-from ramanv2.data.labels import normalize_level_name
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
 from ramanv2.experiments.run_manifest import (
     ParentLabels,
@@ -94,7 +93,6 @@ def predict_spectrum(predictor: Predictor, inputs: torch.Tensor, filename: str, 
 def load_predictor(
     source_dir: Path | str,
     device: torch.device | str,
-    predict_level: int | str | None = None,
 ) -> Predictor:
     """从实验根目录加载训练完成的末层模型。"""
     experiment = Path(source_dir).resolve()
@@ -102,11 +100,8 @@ def load_predictor(
     if meta is None:
         raise FileNotFoundError(f"缺少 hierarchy_meta.json：{experiment}")
 
-    requested = normalize_level_name(predict_level) if predict_level is not None else None
     run = find_run_entry(experiment, meta)
     level = run.level_name
-    if requested is not None and requested != level:
-        raise ValueError(f"末层模型位于 {level}，请求的是 {requested}")
 
     config = load_run_snapshot(experiment)
     input_spec = build_input_spec(config.input)

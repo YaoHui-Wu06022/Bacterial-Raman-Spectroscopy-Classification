@@ -79,10 +79,12 @@ BID_INPUT_VALUES = {
     "bad_bands": (),
 }
 BID_STAGE_TRAINING_VALUES = {
-    "ref": {},
+    "ref": {
+        # BID ref 样本量大、单轮耗时长，开启 torch.compile 净提速明显。
+        "compile_use": True,
+    },
     "finetune": {
         "learning_rate": 1e-4,
-        "epochs": 50,
         # BID 为已预处理的干净数据，微调阶段关闭随机增强与同标签 mixup。
         "p_piecewise_gain": 0.0,
         "p_noise": 0.0,
@@ -92,6 +94,10 @@ BID_STAGE_TRAINING_VALUES = {
         # BID 类平衡：focal 退化为普通 CE，关闭类别难度 EMA。
         "gamma": 0.0,
         "use_ema": False,
+        # 微调阶段不再使用辅助表示损失，且训练很短默认关闭 torch.compile。
+        "use_align_loss": True,
+        "use_supcon_loss": True,
+        "compile_use": False,
     },
 }
 
@@ -108,8 +114,14 @@ def build_bid_config(
         "profile_id": BID_DATASET_ID,
         "label_schema": FLAT_LABEL_SCHEMA,
         "train_split": 0.9,
+        "epochs": 50,
         "patience": 20,
         "p_axis": 0.0,
+        # BID 两阶段均为 50 轮，统一提前辅助损失区间以匹配余弦退火与后期衰减。
+        "align_start": 6,
+        "align_end": 18,
+        "supcon_start": 10,
+        "supcon_end": 22,
         **BID_INPUT_VALUES,
         **BID_STAGE_TRAINING_VALUES[stage],
     }

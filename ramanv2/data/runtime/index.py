@@ -60,8 +60,14 @@ class DatasetIndex:
         }
 
     def get_raw_intensity(self, index: int) -> np.ndarray:
-        """返回指定样本的只读原始强度数组。"""
-        return self._raw_intensities[Path(self.samples[index])]
+        """返回指定样本的只读原始强度数组；未预加载时按需读取并缓存。"""
+        path = Path(self.samples[index])
+        values = self._raw_intensities.get(path)
+        if values is None:
+            values = load_arc_intensity(path)
+            values.setflags(write=False)
+            self._raw_intensities[path] = values
+        return values
 
     def get_class_names(self, level_name: str) -> list[str]:
         """返回指定业务层级的类别名称。"""

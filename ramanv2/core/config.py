@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any, Mapping
 
 from ramanv2.core.label_schema import HIERARCHY_LABEL_SCHEMA
@@ -34,10 +34,11 @@ class InputConfig:
     cut_max: float = 1800.0
     target_points: int = 1024
     bad_bands: tuple[tuple[float, float], ...] = DEFAULT_BAD_BANDS
-    # 模型输入通道：原谱始终保留，平滑谱和一阶导由开关额外叠加。
+    # 模型输入通道：原谱始终保留，平滑谱和一阶导由开关额外叠加；dual_view_use 开启 SNV+Smooth / SNV+D1 双塔独立监督。
     norm_method: str = "snv"
     smooth_use: bool = True
     d1_use: bool = False
+    dual_view_use: bool = True
     win_smooth: int = 11
     win1: int = 11
 
@@ -66,10 +67,9 @@ class ModelConfig:
     lstm_layers: int = 2
     lstm_dropout: float = 0.2
     lstm_bidirectional: bool = False
-    # 聚合方式与分类头形式；dual_view_use 开启 SNV+Smooth / SNV+D1 双塔独立监督。
+    # 聚合方式与分类头形式
     pooling_type: str = "attn"
     head_dropout: float = 0.2
-    dual_view_use: bool = False
     cosine_head: bool = False
     cosine_scale: float = 25.0
     stem_kernel_sizes: tuple[int, ...] = (3, 7, 15)
@@ -146,11 +146,12 @@ class ExecutionConfig:
 
     # 运行随机性、设备、混合精度和断点保存策略。
     seed: int = 42
-    resume_training: bool = True
-    checkpoint_interval: int = 20
-    use_gpu: bool = True
-    use_amp: bool = True
-    deterministic: bool = False
+    resume_training: bool = True  # 目录已有 checkpoint.pt 时自动续训。
+    checkpoint_interval: int = 20  # 周期保存续训 checkpoint 的间隔轮数。
+    use_gpu: bool = True  # 有可用 CUDA 设备时优先使用 GPU。
+    use_amp: bool = True  # 自动混合精度；Ampere+(如 3090)优先 bf16，其余(如 2080 Ti)回退 fp16+GradScaler。
+    deterministic: bool = False  # 为 False 时开启 cuDNN benchmark 与 TF32 加速；需严格复现时设为 True。
+    compile_use: bool = False  # 开启 torch.compile(dynamic=None) 加速长训练；CPU 或无 Triton 环境自动跳过。
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,7 @@ class AnalysisConfig:
     attribution_split: str = "train"
     attribution_batch_count: int = 10
     ig_steps: int = 32
+    ig_amp_use: bool = False  # IG 默认用 FP32，只有支持原生 BF16 的 CUDA 设备可开启混合精度。
     max_per_class: int = 50
     row_norm: str = "max"
     separate_class_plots_use: bool = True
@@ -186,15 +188,14 @@ class Config:
 def build_config(values: Mapping[str, Any] | None = None) -> Config:
     """用扁平快照或局部覆盖构建不可变配置对象。"""
     source = dict(values or {})
-    model = _build_group(ModelConfig, source)
-    if model.dual_view_use:
+    input_config = _build_group(InputConfig, source)
+    if input_config.dual_view_use:
         # 双塔模式固定使用 SNV+Smooth 与 SNV+D1 两个视角，自动补齐所需通道开关。
-        source["smooth_use"] = True
-        source["d1_use"] = True
+        input_config = replace(input_config, smooth_use=True, d1_use=True)
     return Config(
         dataset=_build_group(DatasetConfig, source),
-        input=_build_group(InputConfig, source),
-        model=model,
+        input=input_config,
+        model=_build_group(ModelConfig, source),
         training=_build_group(TrainingConfig, source),
         execution=_build_group(ExecutionConfig, source),
         analysis=_build_group(AnalysisConfig, source),

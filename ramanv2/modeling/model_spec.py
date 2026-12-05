@@ -68,7 +68,7 @@ def build_model_spec(model_config: ModelConfig, input_spec: InputSpec) -> ModelS
         cosine_head_enable=bool(model_config.cosine_head),
         cosine_scale=float(model_config.cosine_scale),
         head_dropout=float(model_config.head_dropout),
-        dual_view_enable=bool(model_config.dual_view_use),
+        dual_view_enable=bool(input_spec.dual_view_enable),
     )
 
 
