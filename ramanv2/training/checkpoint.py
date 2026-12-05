@@ -35,8 +35,10 @@ def write_training_checkpoint(
     patience_counter: int,
     ema_class_ce: torch.Tensor,
     scaler: torch.amp.GradScaler | None = None,
+    *,
+    best_model_state: dict[str, torch.Tensor] | None = None,
 ) -> None:
-    """保存可恢复训练状态；传入 scaler 时一并保存其缩放状态。"""
+    """保存训练状态，并按需保存早于恢复点的最佳权重。"""
     checkpoint = {
         "epoch": int(epoch),
         "model_state": model.state_dict(),
@@ -52,14 +54,19 @@ def write_training_checkpoint(
         "python_rng_state": random.getstate(),
         "grad_scaler_state": None if scaler is None else scaler.state_dict(),
     }
-    # 先写同级临时文件再原子替换，避免中断时留下不可恢复的半截 checkpoint。
-    temporary = create_temporary_path(checkpoint_path)
+    if best_model_state is not None:
+        checkpoint["best_model_state"] = best_model_state
+    _save_torch_payload(checkpoint_path, checkpoint)
+
+
+def _save_torch_payload(path: Path | str, payload: object) -> None:
+    """先写同级临时文件，再原子发布训练产物。"""
+    temporary = create_temporary_path(path)
     try:
-        torch.save(checkpoint, temporary)
-        publish_file(temporary, checkpoint_path)
-    except Exception:
+        torch.save(payload, temporary)
+        publish_file(temporary, path)
+    finally:
         temporary.unlink(missing_ok=True)
-        raise
 
 
 def restore_training_checkpoint(
@@ -70,6 +77,8 @@ def restore_training_checkpoint(
     device: torch.device,
     log_message: Callable[[str], None],
     scaler: torch.amp.GradScaler | None = None,
+    *,
+    best_model_path: Path | str | None = None,
 ) -> tuple[int, float, int, int, torch.Tensor | None]:
     """恢复训练状态并返回下一轮 epoch 与早停相关状态。"""
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
@@ -85,6 +94,10 @@ def restore_training_checkpoint(
         ema_class_ce = ema_class_ce.to(device=device, dtype=torch.float32)
     epoch = int(checkpoint.get("epoch", 0))
     best_epoch = int(checkpoint.get("best_epoch", -1))
+    if best_model_path is not None:
+        best_state = checkpoint["model_state"] if best_epoch == epoch else checkpoint.get("best_model_state")
+        if best_state is not None:
+            _save_torch_payload(best_model_path, best_state)
     log_message(
         f"[Resume] loaded checkpoint: {checkpoint_path}, "
         f"last_epoch={epoch}, best_epoch={best_epoch}"

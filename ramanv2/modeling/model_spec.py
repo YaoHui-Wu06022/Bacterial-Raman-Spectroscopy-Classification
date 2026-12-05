@@ -36,6 +36,7 @@ class ModelSpec:
     pooling_type: str
     cosine_head_enable: bool
     cosine_scale: float
+    head_dropout: float
 
 
 def build_model_spec(model_config: ModelConfig, input_spec: InputSpec) -> ModelSpec:
@@ -65,6 +66,7 @@ def build_model_spec(model_config: ModelConfig, input_spec: InputSpec) -> ModelS
         pooling_type=str(model_config.pooling_type).lower(),
         cosine_head_enable=bool(model_config.cosine_head),
         cosine_scale=float(model_config.cosine_scale),
+        head_dropout=float(model_config.head_dropout),
     )
 
 
@@ -86,3 +88,5 @@ def validate_model_spec(model_spec: ModelSpec) -> None:
         raise ValueError("transformer_dim 必须能被 transformer_nhead 整除")
     if model_spec.cnn_block_type == "resnext" and model_spec.cardinality <= 0:
         raise ValueError("ResNeXt cardinality 必须为正数")
+    if not 0.0 <= model_spec.head_dropout < 1.0:
+        raise ValueError("head_dropout 必须落在 [0, 1) 区间")

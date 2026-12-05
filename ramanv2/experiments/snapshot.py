@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -10,20 +9,10 @@ import yaml
 
 from ramanv2.core.label_schema import validate_label_schema
 from ramanv2.common.file_ops import write_text_atomic
-from ramanv2.common.paths import find_ancestor_dir
 from ramanv2.core.config import Config, build_config
 
 
 SHARED_CONFIG_NAME = "shared_config.yaml"
-
-
-@dataclass(frozen=True)
-class RunSnapshot:
-    """读取到的配置、实验根与模型槽位路径。"""
-
-    config: Config
-    experiment_dir: Path
-    run_dir: Path
 
 
 def read_yaml_dict(path: Path | str) -> dict[str, Any]:
@@ -68,38 +57,20 @@ def assert_shared_compatible(config: Config, shared_values: Mapping[str, Any]) -
         raise ValueError("实验根共享配置不一致：\n" + "\n".join(mismatches))
 
 
-def load_run_snapshot(
-    run_dir: Path | str,
-    experiment_dir: Path | str | None = None,
-) -> RunSnapshot:
-    """读取模型槽位所属实验的完整配置快照。"""
-    run_path = Path(run_dir).resolve()
-    experiment_path = resolve_experiment_dir(run_path, experiment_dir)
-    shared_path = experiment_path / SHARED_CONFIG_NAME
+def load_run_snapshot(experiment_dir: Path | str) -> Config:
+    """读取实验根目录的完整配置快照。"""
+    shared_path = Path(experiment_dir).resolve() / SHARED_CONFIG_NAME
     if not shared_path.is_file():
         raise FileNotFoundError(f"缺少实验配置快照：{shared_path}")
     values = read_yaml_dict(shared_path)
     validate_label_schema(values)
-    return RunSnapshot(
-        build_config(_restore_optional_training_defaults(values)), experiment_path, run_path
-    )
-
-
-def resolve_experiment_dir(
-    source_dir: Path | str, experiment_dir: Path | str | None = None,
-) -> Path:
-    """从显式路径或父目录链中定位 shared_config.yaml。"""
-    if experiment_dir is not None:
-        return Path(experiment_dir).resolve()
-    return find_ancestor_dir(source_dir, SHARED_CONFIG_NAME)
+    return build_config(_restore_optional_training_defaults(values))
 
 
 __all__ = [
-    "RunSnapshot",
     "SHARED_CONFIG_NAME",
     "assert_shared_compatible",
     "load_run_snapshot",
-    "resolve_experiment_dir",
     "read_yaml_dict",
     "write_shared_config",
     "write_yaml_dict",

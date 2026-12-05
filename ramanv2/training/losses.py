@@ -98,27 +98,26 @@ def compute_parent_logits(logits: torch.Tensor, parent_child_mask: torch.Tensor)
     return torch.logsumexp(grouped_logits, dim=-1)
 
 
-def compute_align_loss(features: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """计算 batch 内同类 embedding 围绕类中心的平均离散度。"""
+def compute_align_loss(
+    features: torch.Tensor, labels: torch.Tensor, num_classes: int,
+) -> torch.Tensor:
+    """用固定类别维度聚合每类离散度，仅对有多个样本的类别等权平均。"""
     valid_mask = labels >= 0
-    if not valid_mask.any():
-        return torch.tensor(0.0, device=features.device)
-
-    valid_labels = labels[valid_mask]
-    valid_features = features[valid_mask]
-    loss_sum = 0.0
-    group_count = 0
-    for label in valid_labels.unique():
-        group_features = valid_features[valid_labels == label]
-        if group_features.size(0) <= 1:
-            continue
-        centered = group_features - group_features.mean(dim=0, keepdim=True)
-        loss_sum += (centered * centered).sum(dim=1).mean()
-        group_count += 1
-
-    if group_count == 0:
-        return torch.tensor(0.0, device=features.device)
-    return loss_sum / group_count
+    class_ids = labels.clamp_min(0)
+    counts = features.new_zeros((num_classes,)).scatter_add_(0, class_ids, valid_mask.to(features.dtype))
+    class_mask = counts > 1
+    sample_mask = valid_mask & class_mask[class_ids]
+    grouped_features = features.masked_fill(~sample_mask[:, None], 0)
+    class_sums = features.new_zeros((num_classes, features.size(1))).scatter_add_(
+        0, class_ids[:, None].expand_as(features), grouped_features,
+    )
+    denominators = counts.clamp_min(1)
+    centers = class_sums / denominators[:, None]
+    centered = (grouped_features - centers[class_ids]).masked_fill(~sample_mask[:, None], 0)
+    class_distances = features.new_zeros((num_classes,)).scatter_add_(
+        0, class_ids, centered.square().sum(dim=1),
+    )
+    return (class_distances / denominators).sum() / class_mask.sum().clamp_min(1)
 
 
 class SupConLoss(torch.nn.Module):

@@ -176,7 +176,7 @@ def _render_prefix_plot_section(
             prefix_name = group_name if group_name in stems else stems[0]
             caption = group_name
         else:
-            prefix_name = st.selectbox("选择查看的种前缀", [path.stem for path in plot_paths], key=f"{key}_prefix")
+            prefix_name = st.selectbox("选择查看的类别前缀", [path.stem for path in plot_paths], key=f"{key}_prefix")
             caption = f"{group_name} / {prefix_name}"
         selected = figure_root / group_name / f"{prefix_name}.png"
         if selected.is_file():
@@ -388,7 +388,7 @@ def _render_dataset_transfer(context: PageContext, state, catalog: DatasetMappin
         prefix = parse_folder_prefix(selected.rsplit("/", 1)[-1], uppercase_enable=True)
         genus = next((name for name, prefixes in catalog.genera.items() if prefix in prefixes), None) if catalog is not None else None
         if genus is None:
-            st.info(f"种前缀 {prefix} 未映射到属，请补充分类名单")
+            st.info(f"前缀 {prefix} 未映射到上层类别，请补充分类名单")
         else:
             caption = "整夹移入 init_test；普通来源保留现有文件夹名。" if to_test_enable else f"整夹移回 init 对应分类目录，按 {prefix} 和采集日期追加编号。"
             st.caption(caption + "仅更新对应审核图")

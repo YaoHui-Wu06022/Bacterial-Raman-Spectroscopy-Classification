@@ -77,25 +77,15 @@ BID_INPUT_VALUES = {
     "cut_max": 1792.4,
     "target_points": 1000,
     "bad_bands": (),
-    "norm_method": "snv",
-    "smooth_use": True,
-    "d1_use": False,
-    "win_smooth": 11,
 }
 BID_STAGE_TRAINING_VALUES = {
-    "ref": {
-        "train_split": 0.9,
-        "patience": 20,
-    },
+    "ref": {},
     "finetune": {
-        "train_split": 0.9,
-        "patience": 20,
         "learning_rate": 1e-4,
         "epochs": 50,
         # BID 为已预处理的干净数据，微调阶段关闭随机增强与同标签 mixup。
         "p_piecewise_gain": 0.0,
         "p_noise": 0.0,
-        "p_axis": 0.0,
         "p_baseline_weak": 0.0,
         "p_baseline_strong": 0.0,
         "use_mixup": False,
@@ -110,13 +100,16 @@ def build_bid_config(
     stage: str,
     overrides: Mapping[str, Any] | None = None,
 ) -> Config:
-    """构建 BID 指定阶段配置；输入为 1000 点原谱加 SG 平滑通道。"""
+    """构建 BID 指定阶段配置，保留 1000 点采样轴并沿用全局输入通道。"""
     if stage not in BID_STAGE_TRAINING_VALUES:
         raise ValueError(f"未知 BID 阶段：{stage}；可选值：{list(BID_STAGE_TRAINING_VALUES)}")
     values = {
         "dataset_id": BID_DATASET_ID,
         "profile_id": BID_DATASET_ID,
         "label_schema": FLAT_LABEL_SCHEMA,
+        "train_split": 0.9,
+        "patience": 20,
+        "p_axis": 0.0,
         **BID_INPUT_VALUES,
         **BID_STAGE_TRAINING_VALUES[stage],
     }

@@ -14,26 +14,22 @@ import torch
 from torch.utils.data import Subset
 
 from ramanv2.core.config import Config
-from ramanv2.experiments.snapshot import load_run_snapshot
+from ramanv2.experiments.snapshot import SHARED_CONFIG_NAME
 from ramanv2.experiments.run_manifest import (
     ParentLabels,
     assert_hierarchy_compatible,
-    build_hierarchy_entry,
     build_hierarchy_meta,
     load_hierarchy_meta,
-    resolve_entry_path,
     resolve_parent_labels,
     write_hierarchy_meta,
 )
 from ramanv2.core.input_spec import build_input_spec
 from ramanv2.common.device import resolve_device
-from ramanv2.common.paths import PROJECT_ROOT, relpath, resolve_path
+from ramanv2.common.paths import PROJECT_ROOT, resolve_path
 from ramanv2.experiments.run_context import (
     CHECKPOINT_FILE_NAME,
     HIERARCHY_META_FILE_NAME,
-    ExperimentContext,
     open_experiment_context,
-    resolve_run_dir,
 )
 from ramanv2.data.runtime.augmentation import build_augmentation_spec
 from ramanv2.data.runtime.dataset import RamanDataset
@@ -41,6 +37,7 @@ from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.data.profiles import DatasetSelection, resolve_selection
 from ramanv2.modeling.factory import build_model, validate_model_input
 from ramanv2.modeling.model_spec import ModelSpec, build_model_spec
+from ramanv2.training.checkpoint import remove_training_checkpoint
 from ramanv2.training.loop import TrainArtifacts, TrainResult, run_train_loop
 from ramanv2.training.optimizer import build_loader
 from ramanv2.training.run_context import RunContext, open_run_context
@@ -82,7 +79,6 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
     runtime_spec = build_execution_spec(config.execution)
     model_spec = build_model_spec(config.model, input_spec)
     validate_model_input(model_spec, input_spec)
-    _set_random_seed(train_spec.seed, runtime_spec.deterministic_enable)
 
     selection = request.selection or resolve_selection(
         config.dataset.dataset_id,
@@ -96,46 +92,40 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
     level_name = levels[-1]
     experiment_dir = _resolve_experiment_dir(request, selection)
     existing_meta = load_hierarchy_meta(experiment_dir / HIERARCHY_META_FILE_NAME)
+    # 优先检查完成状态，避免误重跑清理已有结果。
+    if existing_meta is not None and existing_meta["trained"]:
+        raise ValueError("实验已完成训练，请使用新实验目录")
+    checkpoint_path = experiment_dir / CHECKPOINT_FILE_NAME
+    checkpoint_exists = checkpoint_path.is_file()
+    if request.resume_run_dir is not None:
+        snapshot_path = experiment_dir / SHARED_CONFIG_NAME
+        if not snapshot_path.is_file():
+            raise FileNotFoundError(f"恢复训练缺少实验配置快照：{snapshot_path}")
+        if not checkpoint_exists:
+            raise FileNotFoundError(f"恢复训练缺少 checkpoint：{checkpoint_path}")
+    resume_enable = checkpoint_exists and (request.resume_run_dir is not None or runtime_spec.resume_enable)
+    if resume_enable and existing_meta is None:
+        raise FileNotFoundError("恢复训练缺少 hierarchy_meta.json，无法确认 checkpoint 的类别映射")
+
+    _set_random_seed(train_spec.seed, runtime_spec.deterministic_enable)
     dataset_index = DatasetIndex(
         _resolve_train_dir(request, selection),
         hierarchy=selection.hierarchy,
     )
-    registered_entry = ((existing_meta or {}).get("level_models") or {}).get(level_name)
-    run_dir = resolve_run_dir(
-        experiment_dir,
-        level_name,
-        registered_run_dir=(
-            resolve_entry_path(experiment_dir, registered_entry, "run_dir") if registered_entry else None
-        ),
-        resume_run_dir=request.resume_run_dir,
-        resume_enable=runtime_spec.resume_enable,
-    )
-    level_models: dict[str, dict[str, Any]] = {}
-    current_meta = build_hierarchy_meta(
-        **dataset_index.hierarchy_metadata,
-        level_models=level_models,
-        label_schema=selection.hierarchy.label_schema,
-        hierarchy=dataset_index.hierarchy.to_payload(),
-    )
+    class_names = dataset_index.get_class_names(level_name)
+    current_meta = build_hierarchy_meta(selection.hierarchy, class_names)
     parent_labels = resolve_parent_labels(current_meta, level_name)
     taxonomy = selection.spec.taxonomy_mapping
     if parent_labels is not None and taxonomy is not None:
         taxonomy_classes = {
             selection.hierarchy.expected_label(prefix, level_name) for prefix in taxonomy.rows
         }
-        unexpected_classes = sorted(set(dataset_index.get_class_names(level_name)) - taxonomy_classes)
+        unexpected_classes = sorted(set(class_names) - taxonomy_classes)
         if unexpected_classes:
             raise ValueError(f"训练目录与 taxonomy.json 的类别映射不一致：{unexpected_classes}。请重新构建 train。")
-    resume_enable = request.resume_run_dir is not None or (
-        runtime_spec.resume_enable and (run_dir / CHECKPOINT_FILE_NAME).is_file()
-    )
-    if resume_enable and existing_meta is None:
-        raise FileNotFoundError("恢复训练缺少 hierarchy_meta.json，无法确认 checkpoint 的类别映射")
     # 先检查历史标签空间，避免创建槽位、改写快照后才发现分类头不兼容。
     if existing_meta is not None:
         assert_hierarchy_compatible(existing_meta, current_meta)
-        if set(existing_meta.get("level_models") or {}) - {level_name} or existing_meta.get("parent_models"):
-            raise ValueError("该目录包含旧上层或分支模型，请使用新实验目录")
     experiment_context = open_experiment_context(experiment_dir, config)
     train_indices, validation_indices = resolve_train_split(
         dataset_index,
@@ -151,14 +141,13 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
         dataset_index,
         input_spec,
         build_augmentation_spec(config.training),
-        augmentation_enable=True,
     )
-    validation_dataset = RamanDataset(dataset_index, input_spec, cache_input_enable=True)
+    validation_dataset = RamanDataset(dataset_index, input_spec)
     runtime_spec = replace(runtime_spec, resume_enable=resume_enable)
     _validate_task_samples(train_task)
-    if existing_meta is None:
+    if not resume_enable:
         write_hierarchy_meta(experiment_context.hierarchy_meta_path, current_meta)
-    run_context = open_run_context(experiment_context, run_dir, resume_enable=resume_enable)
+    run_context = open_run_context(experiment_context, resume_enable=resume_enable)
     try:
         run_context.write_log(
             f"[{train_task.level_name}] train={len(train_task.train_indices)} "
@@ -175,11 +164,12 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
             request,
             parent_labels,
         )
-        level_models[level_name] = _build_run_entry(experiment_context, run_context, result)
+        current_meta["trained"] = True
+        write_hierarchy_meta(experiment_context.hierarchy_meta_path, current_meta)
+        remove_training_checkpoint(result.checkpoint_path, run_context.write_log)
     finally:
         run_context.close()
 
-    write_hierarchy_meta(experiment_context.hierarchy_meta_path, current_meta)
     return current_meta
 
 
@@ -197,13 +187,10 @@ def build_train_artifacts(run_context: RunContext) -> TrainArtifacts:
 def _resolve_experiment_dir(request: TrainRequest, selection: DatasetSelection) -> Path:
     """解析当前训练使用的实验根目录，不写回配置。"""
     if request.resume_run_dir is not None:
-        snapshot = load_run_snapshot(request.resume_run_dir)
-        checkpoint = snapshot.run_dir / CHECKPOINT_FILE_NAME
-        if not checkpoint.is_file():
-            raise FileNotFoundError(f"恢复训练缺少 checkpoint：{checkpoint}")
-        if request.experiment_dir is not None and resolve_path(request.experiment_dir) != snapshot.experiment_dir:
-            raise ValueError("指定的实验目录与恢复槽位不一致")
-        return snapshot.experiment_dir
+        resume_dir = Path(request.resume_run_dir).resolve()
+        if request.experiment_dir is not None and resolve_path(request.experiment_dir) != resume_dir:
+            raise ValueError("指定的实验目录与恢复目录不一致")
+        return resume_dir
     if request.experiment_dir is not None:
         return resolve_path(request.experiment_dir)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -291,20 +278,6 @@ def _run_train_task(
         runtime_spec,
         build_train_artifacts(run_context),
         run_context.write_log,
+        input_spec=train_dataset.input_spec,
         parent_labels=parent_labels,
-    )
-
-
-def _build_run_entry(
-    experiment_context: ExperimentContext,
-    run_context: RunContext,
-    train_result: TrainResult,
-) -> dict[str, Any]:
-    """将单任务训练结果转换为可供后续读取的相对路径元数据条目。"""
-    experiment_dir = experiment_context.experiment_dir
-    return build_hierarchy_entry(
-        relpath(run_context.run_dir, experiment_dir),
-        relpath(train_result.model_path, experiment_dir),
-        log_path=relpath(run_context.log_path, experiment_dir),
-        trained_at=datetime.now().isoformat(timespec="seconds"),
     )

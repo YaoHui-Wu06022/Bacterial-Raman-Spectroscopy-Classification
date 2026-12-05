@@ -17,7 +17,7 @@ from ramanv2.inference.unlabeled_inference import (
 )
 from ramanv2.inference.predictor import load_predictor
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
-from ramanv2.experiments.run_manifest import find_experiment_dirs, resolve_global_level
+from ramanv2.experiments.run_manifest import find_experiment_dirs, load_hierarchy_meta, resolve_global_level
 from ramanv2.ui.formatting import relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_INFERENCE,
@@ -43,20 +43,16 @@ def render_sample_inference_page(context) -> None:
     selected_label = st.selectbox("选择实验目录", experiment_labels, key="inference_experiment")
     experiment_dir = experiment_dirs[experiment_labels.index(selected_label)]
     meta_path = experiment_dir / HIERARCHY_META_FILE_NAME
-    if not meta_path.is_file():
-        st.error("实验目录缺少 hierarchy_meta.json")
-        return
-    meta_stat = meta_path.stat()
-    meta = cached_json_file(str(meta_path.resolve()), meta_stat.st_mtime_ns, meta_stat.st_size)
-    if not isinstance(meta, dict):
-        st.error("实验目录缺少 hierarchy_meta.json")
+    try:
+        meta = load_hierarchy_meta(meta_path) or {}
+    except UI_ACTION_ERRORS as error:
+        render_action_error("读取实验清单", error)
         return
     level_name = resolve_global_level(meta)
     if level_name is None:
         st.error("没有训练完成的全局模型")
         return
-    level_display = _level_display_names(meta)
-    target_labels = _target_class_names(meta, level_name)
+    level_display = {item["name"]: item["display_name"] for item in meta["levels"]}
 
     inference_root = resolve_inference_data_root(context.dataset_spec.dataset_dir)
     date_dirs = list_inference_dates(context.dataset_spec.dataset_dir)
@@ -64,7 +60,7 @@ def render_sample_inference_page(context) -> None:
     metrics = st.columns(3)
     metrics[0].metric("数据集", context.dataset_id)
     metrics[1].metric("预测类别", level_display.get(level_name, "类别"))
-    metrics[2].metric("模型类别数", len(target_labels))
+    metrics[2].metric("模型类别数", len(meta["class_names"]))
     if not date_dirs:
         st.info(f"{inference_root} 下没有推理日期")
         return
@@ -111,21 +107,6 @@ def _get_cached_predictor(experiment_dir: Path, level_name: str):
     return _load_cached_predictor(str(experiment_dir.resolve()), level_name, meta_path.stat().st_mtime_ns)
 
 
-def _level_display_names(meta: dict[str, Any]) -> dict[str, str]:
-    """从实验清单读取类别字段的显示名。"""
-    mapping: dict[str, str] = {}
-    for item in (meta.get("hierarchy") or {}).get("levels") or []:
-        if isinstance(item, dict):
-            name = str(item.get("name", ""))
-            mapping[name] = str(item.get("display_name") or name)
-    return mapping
-
-
-def _target_class_names(meta: dict[str, Any], level_name: str) -> list[str]:
-    names = (meta.get("class_names_by_level") or {}).get(level_name, [])
-    return [str(name) for name in names]
-
-
 def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> None:
     """展示一个日期已有的无标签推理结果。"""
     result_dir = date_dir.parent / UNLABELED_RESULT_DIR_NAME / date_dir.name
@@ -158,16 +139,18 @@ def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> N
         st.info("该日期没有样本结果")
         return
     parent_enable = "mapped_parent_level" in payload
+    leaf_display = level_display.get(target_level, "类别")
+    parent_display = level_display.get(str(payload.get("mapped_parent_level", "")), "top")
     st.dataframe(
         [
             {
                 "文件夹": folder.get("folder", ""),
                 "状态": folder.get("status", ""),
-                ("种投票" if parent_enable else "预测"): folder.get("predicted_label", ""),
+                (f"{leaf_display}投票" if parent_enable else "预测"): folder.get("predicted_label", ""),
                 "票数": f"{int(folder.get('majority_count', 0))}/{int(folder.get('total_count', 0))}",
                 **({
-                    "属投票": folder["parent_vote"]["predicted_label"],
-                    "属票数": f"{folder['parent_vote']['majority_count']}/{folder['total_count']}",
+                    f"{parent_display}投票": folder["parent_vote"]["predicted_label"],
+                    f"{parent_display}票数": f"{folder['parent_vote']['majority_count']}/{folder['total_count']}",
                 } if parent_enable else {}),
                 "最高票占比": f"{float(folder.get('majority_ratio', 0.0)) * 100:.1f}%",
                 "平均置信度": f"{float(folder.get('mean_top1_probability', 0.0)) * 100:.1f}%",

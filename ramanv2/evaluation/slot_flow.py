@@ -122,7 +122,7 @@ def format_test_report(report: dict[str, Any], *, baseline_enable: bool = False)
             parent_metrics,
             parent_metrics["level_name"],
             "mapped_parent",
-            title="PCA-SVM 属级独立测试" if baseline_enable else "上层映射独立测试",
+            title="PCA-SVM 上层映射独立测试" if baseline_enable else "上层映射独立测试",
         ).rstrip()
     return output
 

@@ -333,7 +333,7 @@ def _render_restore_section(context: PageContext) -> None:
             st.session_state["restore_species_label"] = next_species
             st.info(f"「{current_species}」已无光谱，切换到「{next_species}」")
         
-        species_label = st.selectbox("选择物种", species_options, key="restore_species_label")
+        species_label = st.selectbox("选择类别", species_options, key="restore_species_label")
         _, selected_prefix, selected_folder = species_map[species_label]
         date_options = sorted(
             {item.date_name for item in records if item.prefix == selected_prefix and item.folder_name == selected_folder},

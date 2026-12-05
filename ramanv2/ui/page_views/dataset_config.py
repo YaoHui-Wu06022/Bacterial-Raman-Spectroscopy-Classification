@@ -9,6 +9,7 @@ import streamlit as st
 
 from ramanv2.data.datasets import write_dataset_config
 from ramanv2.data.folder_cosmic import build_folder_cosmic_payload
+from ramanv2.data.hierarchy_spec import default_level_display_names
 from ramanv2.ui.page_context import PageContext
 from ramanv2.ui.page_state import (
     INVALIDATE_ALL,
@@ -79,12 +80,31 @@ def render_dataset_config_page(context: PageContext) -> None:
     default_display_name = spec.display_name if configured else spec.directory.name
     default_dataset_id = spec.dataset_id if configured else spec.directory.name
     default_bands = _format_bad_bands(spec.bad_bands)
+    current_levels = spec.hierarchy.levels
+    fallback_names = default_level_display_names(len(current_levels))
     with st.form("dataset_config_form"):
         display_name = st.text_input("显示名", value=default_display_name)
         dataset_id = st.text_input(
             "数据集 ID（ASCII，用于命令与配置）",
             value=default_dataset_id,
         )
+        if len(current_levels) == 2:
+            level_columns = st.columns(2)
+            top_level_name = level_columns[0].text_input(
+                f"上层名称（留空默认「{fallback_names[0]}」）",
+                value=current_levels[0].display_name,
+            )
+            leaf_level_name = level_columns[1].text_input(
+                f"类别层名称（留空默认「{fallback_names[1]}」）",
+                value=current_levels[1].display_name,
+            )
+            level_name_inputs = (top_level_name, leaf_level_name)
+        else:
+            leaf_level_name = st.text_input(
+                f"类别层名称（留空默认「{fallback_names[0]}」）",
+                value=current_levels[0].display_name,
+            )
+            level_name_inputs = (leaf_level_name,)
         cosmic_enable = st.checkbox(
             "启用文件夹级去宇宙射线",
             value=spec.cosmic_removal.enable,
@@ -102,11 +122,21 @@ def render_dataset_config_page(context: PageContext) -> None:
             if not re.fullmatch(r"[A-Za-z0-9_-]+", dataset_id):
                 raise ValueError("数据集 ID 只能包含字母、数字、下划线或短横线")
             bands = _parse_bad_bands(bad_bands_text)
+            stripped_level_names = [value.strip() for value in level_name_inputs]
+            resolved_level_names = (
+                []
+                if not any(stripped_level_names)
+                else [
+                    value or fallback
+                    for value, fallback in zip(stripped_level_names, fallback_names)
+                ]
+            )
             write_dataset_config(
                 spec.dataset_dir,
                 display_name,
                 bands,
                 dataset_id=dataset_id,
+                level_names=resolved_level_names,
                 cosmic_removal=build_folder_cosmic_payload(
                     replace(spec.cosmic_removal, enable=bool(cosmic_enable))
                 ),

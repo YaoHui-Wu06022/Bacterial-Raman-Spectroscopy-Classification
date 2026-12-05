@@ -10,7 +10,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dataset", default=None, help="数据集标识；默认按 profile 归属解析")
     parser.add_argument("--profile", required=True, help="常规数据集 profile 标识")
     parser.add_argument("--experiment-dir", default=None, help="固定实验根目录")
-    parser.add_argument("--resume-run-dir", default=None, help="从指定模型槽位目录恢复训练")
+    parser.add_argument("--resume-run-dir", default=None, help="从指定实验根目录恢复训练")
     parser.add_argument("--parent-loss-weight", type=float, default=None, help="上层 Focal 辅助损失权重，省略时使用训练配置")
     parser.set_defaults(run_command=run_command)
 
@@ -32,11 +32,11 @@ def run_command(args: argparse.Namespace) -> int:
         "bad_bands": spec.bad_bands,
     }
     if args.resume_run_dir is not None:
-        snapshot = load_run_snapshot(args.resume_run_dir, experiment_dir)
-        if snapshot.config.dataset.dataset_id != spec.dataset_id:
+        saved_config = load_run_snapshot(args.resume_run_dir)
+        if saved_config.dataset.dataset_id != spec.dataset_id:
             raise ValueError("续训实验与所选数据集不一致")
-        experiment_dir = snapshot.experiment_dir
-        values = snapshot.config.to_dict()
+        experiment_dir = experiment_dir or args.resume_run_dir
+        values = saved_config.to_dict()
     if args.parent_loss_weight is not None:
         values["parent_loss_weight"] = args.parent_loss_weight
     request = TrainRequest(

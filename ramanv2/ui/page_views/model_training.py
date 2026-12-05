@@ -216,7 +216,14 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
             key="training_seed",
         ),
         "learning_rate": st.selectbox("学习率", (1e-5, 5e-5, 1e-4, 2e-4, 4e-4, 1e-3), index=4, key="training_lr"),
-        "weight_decay": st.selectbox("权重衰减", (0.0, 1e-5, 1e-4, 1e-3), index=2, key="training_decay"),
+        "weight_decay": st.selectbox(
+            "权重衰减",
+            (0.0, 1e-5, 1e-4, 1e-3, 3e-3),
+            index=(0.0, 1e-5, 1e-4, 1e-3, 3e-3).index(training.weight_decay)
+            if training.weight_decay in (0.0, 1e-5, 1e-4, 1e-3, 3e-3)
+            else 3,
+            key="training_decay",
+        ),
         "train_loader_num_workers": _select_loader_worker_count(
             "数据加载进程数", training.train_loader_num_workers, key="training_workers",
         ),
@@ -242,6 +249,8 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
         values["grad_clip_norm"] = st.select_slider("梯度裁剪", options=(0.0, 1.0, 2.0, 5.0, 10.0), value=training.grad_clip_norm, key="training_clip")
         values["scheduler_eta_min"] = st.select_slider("最低学习率", options=(0.0, 1e-6, 1e-5, 1e-4), value=training.scheduler_eta_min, key="training_eta")
         values["gamma"] = st.select_slider("Focal Loss 权重", options=(0.0, 0.5, 1.0, 1.2, 2.0), value=training.gamma, key="training_gamma")
+        values["head_dropout"] = st.select_slider("分类头特征 Dropout", options=(0.0, 0.1, 0.2, 0.3, 0.4), value=model.head_dropout, key="training_head_dropout")
+        values["cosine_head"] = st.checkbox("使用余弦分类头 (Cosine Head)", value=model.cosine_head, key="training_cosine_head")
         values["early_stop_w_f1"] = st.select_slider("早停 F1 权重", options=(0.0, 0.25, 0.5, 0.6, 0.75, 1.0), value=training.early_stop_w_f1, key="training_stop_f1")
         values["early_stop_w_acc"] = st.select_slider("早停准确率权重", options=(0.0, 0.25, 0.4, 0.5, 0.75, 1.0), value=training.early_stop_w_acc, key="training_stop_acc")
         values["se_use"] = st.checkbox("启用通道注意力", value=model.se_use, key="training_se")

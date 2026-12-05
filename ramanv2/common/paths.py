@@ -39,20 +39,6 @@ def safe_relative_to(path: Path | str, parent: Path | str) -> Path | None:
         return None
 
 
-def find_ancestor_dir(start_path: Path | str, marker_name: str) -> Path:
-    """从路径自身向上查找包含指定标记文件或目录的祖先目录。"""
-    start = Path(start_path).resolve()
-    candidates = (
-        (start, *start.parents)
-        if start.is_dir()
-        else (start.parent, *start.parent.parents)
-    )
-    for candidate in candidates:
-        if (candidate / marker_name).exists():
-            return candidate
-    raise FileNotFoundError(f"无法定位包含 {marker_name} 的目录：{start}")
-
-
 def relpath(path: Path | str, start: Path | str) -> str:
     """返回相对于 ``start`` 的可迁移路径。"""
     return normalize_relpath(os.path.relpath(path, start))

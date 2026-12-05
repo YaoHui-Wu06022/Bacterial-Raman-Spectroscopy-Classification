@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Any, Mapping
 
 from ramanv2.data.naming import parse_folder_prefix
-from ramanv2.data.hierarchy_spec import resolve_hierarchy_from_meta
+from ramanv2.data.hierarchy_spec import build_class_prefix_map
 from ramanv2.inference.votes import aggregate_top1_votes
 
 
@@ -17,27 +17,19 @@ def build_test_input_selection(
     class_names: list[str],
 ) -> tuple[set[str], list[dict[str, str | bool]]]:
     """按目标层标签空间筛选可推理的测试文件夹。"""
-    hierarchy = resolve_hierarchy_from_meta(meta)
+    labels_by_prefix = build_class_prefix_map(meta)
     model_labels = set(class_names)
     selected_names = set()
     rows = []
     for folder_name in folder_names:
         species_prefix = parse_folder_prefix(folder_name, uppercase_enable=True)
-        # 文件夹本身已是目标层类别名时直接采用，避免物种前缀被截断后冲突。
+        # 优先采用完整类名，日期和编号等后缀只通过精确前缀匹配处理。
         if folder_name in model_labels:
             expected_label = folder_name
         else:
-            try:
-                expected_label = hierarchy.expected_label(folder_name, level_name)
-            except ValueError:
-                expected_label = None
+            expected_label = labels_by_prefix.get(folder_name.upper()) or labels_by_prefix.get(species_prefix)
         expected_in_model = expected_label in model_labels
-        if expected_label is None:
-            reason = "unmapped_species_prefix"
-        elif not expected_in_model:
-            reason = "outside_model_label_space"
-        else:
-            reason = "selected"
+        if expected_in_model:
             selected_names.add(folder_name)
         rows.append(
             {
@@ -47,7 +39,7 @@ def build_test_input_selection(
                 "expected_label": expected_label or "",
                 "expected_in_model": expected_in_model,
                 "selected": folder_name in selected_names,
-                "reason": reason,
+                "reason": "selected" if expected_in_model else "unknown_label",
             }
         )
     return selected_names, rows

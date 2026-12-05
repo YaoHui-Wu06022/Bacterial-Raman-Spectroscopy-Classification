@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from ramanv2.core.config import DEFAULT_BAD_BANDS
 from ramanv2.common.file_ops import read_json, write_json
@@ -209,6 +210,7 @@ def write_dataset_config(
     *,
     dataset_id: str | None = None,
     taxonomy: str | None = None,
+    level_names: Sequence[str] | None = None,
     cosmic_removal: Mapping[str, Any] | None = None,
     is_default: bool = False,
 ) -> Path:
@@ -226,6 +228,13 @@ def write_dataset_config(
     if taxonomy is not None:
         resolve_taxonomy_path(taxonomy, directory)
         payload["taxonomy"] = taxonomy
+    if level_names is not None:
+        if len(level_names) == 0:
+            payload.pop("level_names", None)
+        else:
+            normalized = _read_level_names(list(level_names), len(level_names))
+            assert normalized is not None
+            payload["level_names"] = list(normalized)
     if cosmic_removal is not None:
         options = build_folder_cosmic_options(cosmic_removal)
         if options == FolderCosmicOptions():
@@ -268,16 +277,26 @@ def _build_spec(
     mapping = DatasetMapping.from_payload(read_json(taxonomy_path)) if taxonomy_path else None
     if mapping is not None and len(mapping.levels) > 2:
         raise ValueError(f"taxonomy 的 levels 最多支持两层：{taxonomy_path}")
-    hierarchy = (
-        build_projected_hierarchy(
+    expected_levels = len(mapping.levels) if mapping is not None else 1
+    configured_level_names = _read_level_names(config.get("level_names"), expected_levels)
+    if mapping is not None:
+        display_names = (
+            dict(zip(mapping.levels, configured_level_names))
+            if configured_level_names is not None
+            else mapping.labels
+        )
+        hierarchy = build_projected_hierarchy(
             mapping,
             mapping.levels,
             mapping.levels[:-1],
-            mapping.labels,
+            display_names,
         )
-        if mapping is not None
-        else HierarchySpec.flat()
-    )
+    else:
+        hierarchy = (
+            HierarchySpec.flat(configured_level_names[0])
+            if configured_level_names is not None
+            else HierarchySpec.flat()
+        )
     cosmic_removal = build_folder_cosmic_options(config.get("cosmic_removal"))
     default_test_folders = config.get("default_test_folders")
     if "default_test_folders" in config and (
@@ -299,6 +318,20 @@ def _build_spec(
         cosmic_removal=cosmic_removal,
         default_test_folders=None if default_test_folders is None else tuple(default_test_folders),
     )
+
+
+def _read_level_names(value: Any, expected_count: int) -> tuple[str, ...] | None:
+    """校验 dataset.json 中的自定义层级显示名。"""
+    if value is None:
+        return None
+    if expected_count not in (1, 2):
+        raise ValueError("dataset.json.level_names 仅支持 1 或 2 个层级名称")
+    if not isinstance(value, list) or len(value) != expected_count:
+        raise ValueError(f"dataset.json.level_names 必须包含 {expected_count} 个层级名称")
+    names = tuple(str(item).strip() for item in value if isinstance(item, str) and item.strip())
+    if len(names) != expected_count:
+        raise ValueError("dataset.json.level_names 的每一项都必须是非空字符串")
+    return names
 
 
 def _read_bad_bands(value: Any) -> tuple[tuple[float, float], ...]:

@@ -154,6 +154,24 @@ def augment_strong_baseline(values: np.ndarray) -> np.ndarray:
     return values + baseline
 
 
+def shift_raw_spectrum(
+    values: np.ndarray,
+    shift_cm: float,
+    step_cm: float,
+    segment_bounds: tuple[tuple[int, int], ...],
+) -> np.ndarray:
+    """对有效段施加确定的波数平移（单位 cm⁻¹），段内线性插值并沿用端点值。"""
+    values = np.asarray(values, dtype=np.float32)
+    if values.size < 2 or float(shift_cm) == 0.0:
+        return values.copy()
+    shift_points = float(shift_cm) / float(step_cm)
+    shifted = np.empty_like(values)
+    for start, stop in segment_bounds:
+        points = np.arange(stop - start, dtype=np.float32)
+        shifted[start:stop] = np.interp(points - shift_points, points, values[start:stop])
+    return shifted
+
+
 def augment_axis_shift(
     values: np.ndarray,
     step_cm: float,
@@ -161,13 +179,9 @@ def augment_axis_shift(
     *,
     max_shift_cm: float = AXIS_SHIFT_MAX_CM,
 ) -> np.ndarray:
-    """各有效段共享同一波数位移，段内插值并沿用本段端点值。"""
+    """各有效段共享同一随机波数位移，段内插值并沿用本段端点值。"""
     values = np.asarray(values, dtype=np.float32)
     if values.size < 2:
         return values.copy()
-    shift_points = np.random.uniform(-max_shift_cm, max_shift_cm) / step_cm
-    shifted = np.empty_like(values)
-    for start, stop in segment_bounds:
-        points = np.arange(stop - start)
-        shifted[start:stop] = np.interp(points - shift_points, points, values[start:stop])
-    return shifted
+    shift_cm = float(np.random.uniform(-max_shift_cm, max_shift_cm))
+    return shift_raw_spectrum(values, shift_cm, step_cm, segment_bounds)

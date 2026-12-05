@@ -13,6 +13,17 @@ from ramanv2.data.naming import parse_folder_prefix
 
 
 HIERARCHY_VERSION = 1
+DEFAULT_FLAT_LEVEL_NAMES = ("类别",)
+DEFAULT_HIERARCHY_LEVEL_NAMES = ("top", "类别")
+
+
+def default_level_display_names(level_count: int) -> tuple[str, ...]:
+    """返回单层或双层数据集的默认层级显示名。"""
+    if level_count == 1:
+        return DEFAULT_FLAT_LEVEL_NAMES
+    if level_count == 2:
+        return DEFAULT_HIERARCHY_LEVEL_NAMES
+    return tuple(f"level_{index + 1}" for index in range(level_count))
 
 
 @dataclass(frozen=True)
@@ -74,10 +85,11 @@ class HierarchySpec:
                     raise ValueError(f"映射前缀必须大写：{prefix!r}")
 
     @classmethod
-    def flat(cls) -> "HierarchySpec":
+    def flat(cls, display_name: str = DEFAULT_FLAT_LEVEL_NAMES[0]) -> "HierarchySpec":
         """无 taxonomy 时的默认单层：按来源前缀生成父目录。"""
+        label = str(display_name).strip() or DEFAULT_FLAT_LEVEL_NAMES[0]
         return cls(
-            levels=(HierarchyLevel("level_1", "类别", directory=True),),
+            levels=(HierarchyLevel("level_1", label, directory=True),),
             mappings={},
         )
 
@@ -199,10 +211,11 @@ def build_projected_hierarchy(
     if directories and keys[: len(directories)] != directories:
         raise ValueError(f"目录层级必须位于层级前缀：{directories} / {keys}")
     labels = dict(display_names or {})
+    defaults = default_level_display_names(len(keys))
     levels = tuple(
         HierarchyLevel(
             name=f"level_{index + 1}",
-            display_name=labels.get(key, key),
+            display_name=str(labels.get(key, "")).strip() or defaults[index],
             directory=index < len(directories),
         )
         for index, key in enumerate(keys)
@@ -219,9 +232,34 @@ def build_projected_hierarchy(
     )
 
 
+def build_class_prefix_map(meta: Mapping[str, Any]) -> dict[str, str]:
+    """从完整类别名重建唯一前缀，再应用训练时保存的别名。"""
+    classes: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for name in meta["class_names"]:
+        prefix = name.rsplit("/", 1)[-1].upper()
+        if prefix in classes:
+            ambiguous.add(prefix)
+        else:
+            classes[prefix] = name
+    for prefix in ambiguous:
+        del classes[prefix]
+    classes.update(meta.get("prefix_aliases", {}))
+    return classes
+
+
 def resolve_hierarchy_from_meta(meta: Mapping[str, Any]) -> HierarchySpec:
-    """读取实验显式层级；缺失说明实验产物过旧，需要重新训练。"""
-    payload = meta.get("hierarchy")
-    if not isinstance(payload, Mapping):
-        raise ValueError("实验缺少 hierarchy，请用当前版本重新训练")
-    return HierarchySpec.from_payload(payload)
+    """根据实验保存的层级、完整类别名及别名重建数据索引所需映射。"""
+    levels = tuple(HierarchyLevel.from_payload(item) for item in meta["levels"])
+    mappings: dict[str, dict[str, str]] = {}
+    if meta["label_schema"] == HIERARCHY_LABEL_SCHEMA or meta.get("prefix_aliases"):
+        labels = {prefix: name.split("/") for prefix, name in build_class_prefix_map(meta).items()}
+        mappings = {
+            level.name: {prefix: parts[index] for prefix, parts in labels.items()}
+            for index, level in enumerate(levels)
+        }
+    return HierarchySpec(
+        levels=levels,
+        mappings=mappings,
+        explicit=meta["label_schema"] == HIERARCHY_LABEL_SCHEMA,
+    )

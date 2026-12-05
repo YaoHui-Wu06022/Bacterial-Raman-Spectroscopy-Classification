@@ -45,6 +45,7 @@ class RamanClassifier1D(nn.Module):
         self.build_backbone(model_spec)
         self.build_sequence_encoder(model_spec)
         self.build_pooling()
+        self.head_dropout = nn.Dropout(model_spec.head_dropout)
         self.build_classifier_head(model_spec.cosine_scale)
 
     def build_backbone(self, model_spec: ModelSpec) -> None:
@@ -200,5 +201,5 @@ class RamanClassifier1D(nn.Module):
     def forward(self, values: torch.Tensor, return_embedding_enable: bool = False):
         """执行特征提取、序列编码、池化和分类。"""
         features = self.pool_features(self.forward_sequence(self.forward_features(values).permute(0, 2, 1)))
-        logits = self.head(features)
+        logits = self.head(self.head_dropout(features))
         return (logits, features) if return_embedding_enable else logits

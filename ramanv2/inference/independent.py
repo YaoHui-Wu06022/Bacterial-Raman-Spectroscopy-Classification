@@ -94,7 +94,7 @@ def run_independent_inference(
     if not selected_names:
         raise FileNotFoundError(f"没有属于当前模型标签空间的推理文件夹：{test_dir}")
     if seed is None:
-        seed = load_run_snapshot(predictor.experiment_dir).config.execution.seed
+        seed = load_run_snapshot(predictor.experiment_dir).execution.seed
     expected_by_folder = {
         str(row["folder"]): (str(row["expected_label"]) if row.get("expected_label") else None)
         for row in selection_rows

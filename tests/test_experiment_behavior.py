@@ -1,19 +1,16 @@
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
 
 from ramanv2.data.arc_data import write_arc_data
-from ramanv2.experiments.run_manifest import build_hierarchy_entry, build_hierarchy_meta, write_hierarchy_meta
 from ramanv2.core.config import build_config
 from ramanv2.core.input_spec import build_input_spec
-from ramanv2.experiments.run_context import CHECKPOINT_FILE_NAME, open_experiment_context, resolve_run_dir
+from ramanv2.experiments.run_context import open_experiment_context
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
 from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.data_context import load_experiment_data_context
-from ramanv2.experiments.run_manifest import find_experiment_dirs, resolve_slot_level
+from ramanv2.experiments.run_manifest import build_hierarchy_meta, resolve_slot_level, write_hierarchy_meta
 from ramanv2.modeling.factory import build_model
 from ramanv2.modeling.model_spec import build_model_spec
 from ramanv2.inference.predictor import load_predictor
@@ -42,7 +39,8 @@ def build_experiment_fixture(tmp_path, hierarchical):
     index = DatasetIndex(train_dir, hierarchy=hierarchy)
     config = build_config(
         dict(label_schema=hierarchy.label_schema, target_points=32, bad_bands=[],
-             smooth_use=False, backbone_type="direct", encoder_type="none", transformer_dim=8)
+             smooth_use=False, d1_use=False,
+             backbone_type="direct", encoder_type="none", transformer_dim=8)
     )
     spec = build_model_spec(config.model, build_input_spec(config.input))
     open_experiment_context(experiment_dir, config)
@@ -50,20 +48,13 @@ def build_experiment_fixture(tmp_path, hierarchical):
     save_split_files(index, train, validation, experiment_dir)
 
     level = index.level_names[-1]
-    run_dir = experiment_dir / level
-    run_dir.mkdir(parents=True)
     model = build_model(3, spec)
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.zero_()
         model.head.bias[-1] = 1
-    torch.save(model.state_dict(), run_dir / "model.pt")
-    meta = build_hierarchy_meta(
-        **index.hierarchy_metadata,
-        level_models={level: build_hierarchy_entry(level, f"{level}/model.pt")},
-        label_schema=hierarchy.label_schema,
-        hierarchy=index.hierarchy.to_payload(),
-    )
+    torch.save(model.state_dict(), experiment_dir / "model.pt")
+    meta = build_hierarchy_meta(hierarchy, index.get_class_names(level), trained=True)
     write_hierarchy_meta(experiment_dir / "hierarchy_meta.json", meta)
     return experiment_dir, train_dir, intensity, train, validation
 
@@ -83,90 +74,15 @@ def test_saved_hierarchical_experiment_and_predictor(tmp_path):
     assert predictor.predict_tensor(inputs, top_k=1)[0].class_id == 2
     assert predictor.parent_labels.child_to_parent == (0, 0, 1)
     run_dir = experiment / "level_2"
-    assert resolve_slot_level(run_dir) == "level_2"
+    with pytest.raises(FileNotFoundError, match="缺少实验清单"):
+        resolve_slot_level(run_dir)
     assert resolve_slot_level(experiment) == "level_2"
     assert predictor.predict_batch_class_ids(inputs) == [2]
-    slot_context = load_experiment_data_context(run_dir, train_dir)
-    task = build_slot_task(slot_context, "level_2")
+    task = build_slot_task(context, "level_2")
     assert task.class_ids == (0, 1, 2)
     assert len(task.train_indices) == len(task.validation_indices) == 6
     with pytest.raises(ValueError, match="末层模型位于 level_2"):
         load_predictor(experiment, "cpu", "level_1")
-
-
-def test_independent_baseline_reuses_validation_fit_and_samples(tmp_path, monkeypatch):
-    from csv import DictReader
-
-    from ramanv2.common.file_ops import read_json
-    from ramanv2.evaluation import pca_svm
-    from ramanv2.evaluation.independent_test import evaluate_test_set
-    from ramanv2.evaluation import slot_flow
-
-    experiment, train_dir, intensity, _, _ = build_experiment_fixture(tmp_path, True)
-    run_dir = experiment / "level_2"
-    test_dir = tmp_path / "test"
-    axis = np.linspace(400, 1800, 32)
-    for index, path in enumerate(sorted(train_dir.rglob("*.arc_data")), start=1):
-        write_arc_data(path, axis, intensity + index * np.sin(intensity / (index + 2)))
-    for folder in ("AA", "AB", "BA"):
-        for cell in (1, 2):
-            write_arc_data(test_dir / folder / f"cell{cell}.arc_data", axis, intensity + cell)
-
-    spec = pca_svm.BaselineSpec()
-    bundle = slot_flow.evaluate_slot_bundle(run_dir, device="cpu", baseline_spec=spec, train_dir=train_dir)
-    assert bundle.model_metrics["summary"]["support"] == bundle.baseline_metrics["summary"]["support"]
-    baseline_model = run_dir / "pca_svm.joblib"
-    baseline_metadata = bundle.baseline_metrics["baseline"]
-    assert baseline_metadata["spec"]["pca_components"] == 10
-    assert baseline_metadata["pca_components"] == 6
-    assert bundle.baseline_mapped_parent_result_dir == bundle.baseline_result_dir / "mapped_parent"
-    assert (bundle.baseline_mapped_parent_result_dir / "val_eval_results.csv").is_file()
-    assert bundle.baseline_mapped_parent_metrics["baseline"] == baseline_metadata
-    assert bundle.baseline_mapped_parent_metrics["summary"]["support"] == 6
-
-    def fail_if_fitted(*args, **kwargs):
-        pytest.fail("Independent test should reuse the validation baseline")
-
-    monkeypatch.setattr(pca_svm, "_fit_baseline", fail_if_fitted)
-    report = evaluate_test_set(run_dir, "cpu", test_dir, 1, train_dir, baseline_spec=spec)
-    assert report["sample_count"] == report["covered_class_count"] == 3
-    assert report["class_count"] == 3
-    assert report["macro_f1"] == pytest.approx(1 / 6)
-    model_dir = Path(report["result_dir"])
-    baseline_dir = Path(report["baseline_result_dir"])
-    sample_lists = []
-    for result_dir in (model_dir, baseline_dir):
-        with (result_dir / "test_eval_results.csv").open(encoding="utf-8", newline="") as stream:
-            sample_lists.append([(row["path"], row["label_true"]) for row in DictReader(stream)])
-        metrics = read_json(result_dir / "metrics.json")
-        assert metrics["summary"]["support"] == 3
-        assert metrics["folder"]["folder_count"] == 3
-        assert (result_dir / "confusion_matrix.png").is_file()
-    assert sample_lists[0] == sample_lists[1]
-    assert "PCA-SVM" in slot_flow.format_test_report(report, baseline_enable=True)
-    assert "PCA-SVM 属级独立测试" in slot_flow.format_test_report(report, baseline_enable=True)
-    with (baseline_dir / "test_eval_results.csv").open(encoding="utf-8", newline="") as stream:
-        leaf_rows = list(DictReader(stream))
-    mapped_dir = baseline_dir / "mapped_parent"
-    with (mapped_dir / "test_eval_results.csv").open(encoding="utf-8", newline="") as stream:
-        mapped_rows = list(DictReader(stream))
-    assert mapped_rows == [
-        {
-            "path": row["path"],
-            "label_true": str(int(row["label_true"] == "2")),
-            "label_pred": str(int(row["label_pred"] == "2")),
-        }
-        for row in leaf_rows
-    ]
-    assert read_json(mapped_dir / "metrics.json")["folder"]["folder_count"] == 3
-    assert metrics["baseline"] == baseline_metadata
-    assert baseline_metadata["fit_key"][:12] in (baseline_dir / "summary.txt").read_text(encoding="utf-8")
-
-    published_files = [baseline_model, baseline_dir / "metrics.json"]
-    previous_bytes = [path.read_bytes() for path in published_files]
-    with pytest.raises(ValueError, match="PCA-SVM"):
-        evaluate_test_set(run_dir, "cpu", test_dir, 1, train_dir, baseline_spec=pca_svm.BaselineSpec(pca_components=20))
-    assert [path.read_bytes() for path in published_files] == previous_bytes
 
 
 def test_independent_inference_maps_parent_from_global_model(tmp_path):
@@ -178,7 +94,7 @@ def test_independent_inference_maps_parent_from_global_model(tmp_path):
     for prefix in ("AA", "AB", "BA"):
         write_arc_data(test_dir / prefix / "cell1.arc_data", np.linspace(400, 1800, 32), intensity)
     result = run_independent_inference(experiment, device="cpu", input_dir=test_dir)
-    assert result == experiment / "level_2/test_result/inference_result"
+    assert result == experiment / "test_result/inference_result"
     summary = read_json(result / "summary.json")
     assert summary["folder_correct_count"] == summary["mapped_parent"]["folder_correct_count"] == 1
     for folder in summary["rows"]:
@@ -187,30 +103,49 @@ def test_independent_inference_maps_parent_from_global_model(tmp_path):
         assert folder["file_predictions"][0]["parent_label"] == "B"
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_find_nested_result_only_archive(tmp_path, legacy):
-    experiment = tmp_path / "20261204" / "experiment"
-    run_dir = experiment / "level_2" if legacy else experiment
-    report = run_dir / "test_result"
-    report.mkdir(parents=True)
-    (report / "metrics.json").write_text("{}", encoding="utf-8")
-    write_hierarchy_meta(experiment / "hierarchy_meta.json", {"label_schema": "hierarchy_v1"})
-    assert find_experiment_dirs(tmp_path, for_results=True) == (experiment,)
-    assert not find_experiment_dirs(tmp_path)
+@pytest.mark.parametrize(("hierarchical", "relative_dir"), [(False, "AA/batch"), (True, "A"), (True, "A/AA/batch")])
+def test_dataset_index_rejects_non_class_directories(tmp_path, hierarchical, relative_dir):
+    hierarchy = HierarchySpec.flat()
+    if hierarchical:
+        hierarchy = HierarchySpec(
+            (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
+            {},
+            explicit=True,
+        )
+    invalid_dir = tmp_path / relative_dir
+    write_arc_data(invalid_dir / "cell1.arc_data", np.arange(4), np.arange(4))
+    with pytest.raises(ValueError, match="训练目录层级不符") as error:
+        DatasetIndex(tmp_path, hierarchy, load_intensity_enable=False)
+    assert str(invalid_dir) in str(error.value)
 
 
-def test_legacy_checkpoint_keeps_model_directory(tmp_path):
-    legacy_dir = tmp_path / "level_2"
-    legacy_dir.mkdir()
-    (legacy_dir / CHECKPOINT_FILE_NAME).touch()
-    assert resolve_run_dir(tmp_path, "level_2") == tmp_path
-    assert resolve_run_dir(tmp_path, "level_2", resume_enable=True) == legacy_dir
-    assert resolve_run_dir(tmp_path, "level_2", resume_run_dir=legacy_dir) == legacy_dir
-    assert resolve_run_dir(tmp_path, "level_2", registered_run_dir=legacy_dir) == legacy_dir
+def test_compact_manifest_resolves_only_exact_prefixes(tmp_path):
+    from ramanv2.experiments.run_manifest import load_hierarchy_meta
+    from ramanv2.inference.folder_labels import build_test_folder_labels
+
+    hierarchy = HierarchySpec(
+        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
+        {"level_1": {"COLI": "Escherichia", "ECL": "Enterobacter"},
+         "level_2": {"COLI": "EC", "ECL": "ECL"}},
+        explicit=True,
+    )
+    class_names = ["Escherichia/EC"]
+    meta = build_hierarchy_meta(hierarchy, class_names, trained=True)
+    assert meta["prefix_aliases"] == {"COLI": "Escherichia/EC"}
+    labels, rows = build_test_folder_labels(
+        ["EC20240511_01", "COLI01", "ECL01"], meta, "level_2", class_names,
+    )
+    assert labels == {"EC20240511_01": 0, "COLI01": 0, "ECL01": -1}
+    assert rows[-1]["reason"] == "unknown_label"
+    path = tmp_path / "hierarchy_meta.json"
+    write_hierarchy_meta(path, {**meta, "prefix_aliases": {"ECL": "Enterobacter/ECL"}})
+    with pytest.raises(ValueError, match="前缀别名"):
+        load_hierarchy_meta(path)
 
 
 def test_training_checkpoint_round_trip(tmp_path):
-    from ramanv2.training.checkpoint import restore_training_checkpoint, write_training_checkpoint
+    from ramanv2.training.checkpoint import TrainingState, restore_training_checkpoint
+    from ramanv2.training.loop import TrainArtifacts, _save_epoch_artifacts
 
     model = torch.nn.Linear(2, 2)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
@@ -219,15 +154,50 @@ def test_training_checkpoint_round_trip(tmp_path):
     optimizer.step()
     scheduler.step()
     checkpoint = tmp_path / "checkpoint.pt"
-    write_training_checkpoint(checkpoint, 3, model, optimizer, scheduler, 0.75, 2, 1, torch.ones(2))
+    best_path = tmp_path / "model.pt"
+    paths = TrainArtifacts(best_path, tmp_path / "se_stats.pt", checkpoint, tmp_path / "diagnostic.json")
+    state = TrainingState(best_score=0.5, best_epoch=1, ema_class_ce=torch.ones(2))
+    _save_epoch_artifacts(
+        paths, state, 1, model, optimizer, scheduler, None, improved_enable=True, checkpoint_due=True,
+    )
+    first_checkpoint = checkpoint.read_bytes()
+    with torch.no_grad():
+        model.weight.add_(1.0)
+    best_weight = model.weight.detach().clone()
+    state.best_score, state.best_epoch = 0.75, 2
+    _save_epoch_artifacts(
+        paths, state, 2, model, optimizer, scheduler, None, improved_enable=True, checkpoint_due=False,
+    )
+    assert checkpoint.read_bytes() == first_checkpoint
+    torch.testing.assert_close(torch.load(best_path, weights_only=True)["weight"], best_weight)
+    with torch.no_grad():
+        model.weight.add_(1.0)
+    checkpoint_weight = model.weight.detach().clone()
+    state.patience_counter = 1
+    _save_epoch_artifacts(
+        paths, state, 3, model, optimizer, scheduler, None, improved_enable=False, checkpoint_due=True,
+    )
+    periodic_checkpoint = checkpoint.read_bytes()
+    assert periodic_checkpoint != first_checkpoint
+    with torch.no_grad():
+        model.weight.add_(1.0)
+    state.best_score, state.best_epoch, state.patience_counter = 0.8, 4, 0
+    _save_epoch_artifacts(
+        paths, state, 4, model, optimizer, scheduler, None, improved_enable=True, checkpoint_due=False,
+    )
+    assert checkpoint.read_bytes() == periodic_checkpoint
+    torch.testing.assert_close(torch.load(best_path, weights_only=True)["weight"], model.weight)
+
     restored = torch.nn.Linear(2, 2)
     restored_optimizer = torch.optim.AdamW(restored.parameters())
     restored_scheduler = torch.optim.lr_scheduler.StepLR(restored_optimizer, 1)
     result = restore_training_checkpoint(
-        checkpoint, restored, restored_optimizer, restored_scheduler, torch.device("cpu"), lambda _: None
+        checkpoint, restored, restored_optimizer, restored_scheduler, torch.device("cpu"), lambda _: None,
+        best_model_path=best_path,
     )
     assert result[:4] == (4, 0.75, 2, 1)
     torch.testing.assert_close(result[4], torch.ones(2))
-    torch.testing.assert_close(restored.weight, model.weight)
+    torch.testing.assert_close(restored.weight, checkpoint_weight)
+    torch.testing.assert_close(torch.load(best_path, weights_only=True)["weight"], best_weight)
     assert restored_scheduler.state_dict() == scheduler.state_dict()
     assert restored_optimizer.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"]

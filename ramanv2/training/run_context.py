@@ -50,12 +50,11 @@ class RunContext:
 
 def open_run_context(
     experiment_context: ExperimentContext,
-    run_dir: Path | str,
     *,
     resume_enable: bool,
 ) -> RunContext:
     """打开单个模型槽位，清理旧派生结果并写入追加日志。"""
-    target_dir = Path(run_dir).resolve()
+    target_dir = experiment_context.experiment_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     if not resume_enable:
         _clear_derived_results(target_dir)
@@ -64,7 +63,8 @@ def open_run_context(
     if not resume_enable:
         for name in (METRICS_LOG_FILE_NAME, DIAGNOSTIC_FILE_NAME):
             (log_dir / name).unlink(missing_ok=True)
-        (target_dir / CHECKPOINT_FILE_NAME).unlink(missing_ok=True)
+        for name in (CHECKPOINT_FILE_NAME, SE_STATS_FILE_NAME):
+            (target_dir / name).unlink(missing_ok=True)
     log_path = log_dir / RUN_LOG_FILE_NAME
     log_mode = "a" if resume_enable and log_path.is_file() else "w"
     return RunContext(

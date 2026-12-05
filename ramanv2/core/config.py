@@ -37,7 +37,7 @@ class InputConfig:
     # 模型输入通道：原谱始终保留，平滑谱和一阶导由开关额外叠加。
     norm_method: str = "snv"
     smooth_use: bool = True
-    d1_use: bool = False
+    d1_use: bool = True
     win_smooth: int = 11
     win1: int = 11
 
@@ -68,11 +68,16 @@ class ModelConfig:
     lstm_bidirectional: bool = False
     # 聚合方式与分类头形式。
     pooling_type: str = "attn"
+    head_dropout: float = 0.2
     cosine_head: bool = False
     cosine_scale: float = 25.0
     stem_kernel_sizes: tuple[int, ...] = (3, 7, 15)
     # 四个卷积 stage 是否在开头做 2 倍下采样；默认与历史结构一致。
     backbone_pool_stages: tuple[bool, ...] = (False, True, True, False)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.head_dropout) or not 0.0 <= self.head_dropout < 1.0:
+            raise ValueError("head_dropout 必须落在 [0, 1) 区间")
 
 
 @dataclass(frozen=True)
@@ -93,7 +98,7 @@ class TrainingConfig:
     loader_prefetch_factor: int = 2
     # 优化器、梯度裁剪与余弦退火调度器。
     learning_rate: float = 4e-4
-    weight_decay: float = 1e-4
+    weight_decay: float = 1e-3
     grad_clip_norm: float = 5.0
     scheduler_t_max: int | None = None
     scheduler_eta_min: float = 1e-5
@@ -110,7 +115,7 @@ class TrainingConfig:
     decay_start_ratio: float = 0.6
     # Focal 损失、类别难度 EMA 与早停评分。
     gamma: float = 1.2
-    parent_loss_weight: float = 0.1
+    parent_loss_weight: float = 0.1 # 上层级辅助loss
     use_ema: bool = True
     ema_alpha: float = 0.9
     ema_start_epoch: int = 1
@@ -144,7 +149,7 @@ class ExecutionConfig:
     checkpoint_interval: int = 20
     use_gpu: bool = True
     use_amp: bool = True
-    deterministic: bool = True
+    deterministic: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,7 +207,7 @@ def _build_group(group_type, values: Mapping[str, Any]):
 
 def _coerce_field_value(name: str, value: Any) -> Any:
     """恢复 YAML 中列表表示的固定元组字段。"""
-    if name == "parent_loss_weight":
+    if name in {"parent_loss_weight", "head_dropout"}:
         return float(value)
     if name == "bad_bands":
         return tuple((float(start), float(end)) for start, end in value)

@@ -14,13 +14,15 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from ramanv2.common.file_ops import append_json_line, publish_files, write_json, write_text_atomic
+from ramanv2.core.input_spec import InputSpec
 from ramanv2.data.labels import select_level_targets
+from ramanv2.data.naming import parse_training_source
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.run_manifest import ParentLabels
 from ramanv2.training.train_spec import ExecutionSpec, MixupSpec, TrainingSpec
 from ramanv2.common.device import resolve_device
 from ramanv2.training.checkpoint import (
     TrainingState,
-    remove_training_checkpoint,
     restore_training_checkpoint,
     write_training_checkpoint,
 )
@@ -36,7 +38,7 @@ from ramanv2.training.losses import (
 from ramanv2.training.optimizer import build_optimizer, build_scheduler
 from ramanv2.training.sampler import SourceBalancedBatchSampler
 from ramanv2.training.split import TrainTask
-from ramanv2.training.validation import evaluate_validation_loader
+from ramanv2.training.validation import evaluate_validation_loader, save_best_model_se_stats
 
 
 @dataclass(frozen=True)
@@ -71,11 +73,13 @@ def run_train_loop(
     train_artifacts: TrainArtifacts,
     log_message: Callable[[str], None],
     *,
+    input_spec: InputSpec,
     parent_labels: ParentLabels | None = None,
 ) -> TrainResult:
     """执行末层模型的完整 epoch 训练与验证。"""
     device = resolve_device(use_gpu_enable=runtime_spec.use_gpu_enable)
     model = model.to(device)
+    preprocessor = InputPreprocessor(input_spec, device)
     optimizer = build_optimizer(model, train_spec.optimizer)
     scheduler = build_scheduler(optimizer, train_spec.optimizer)
     criterion, train_state = _build_training_loss(train_task, train_spec, device)
@@ -104,16 +108,6 @@ def run_train_loop(
     )
     if runtime_spec.resume_enable and train_artifacts.metrics_path is not None:
         _trim_training_metrics(train_artifacts.metrics_path, start_epoch)
-    if start_epoch > train_spec.epochs:
-        remove_training_checkpoint(train_artifacts.checkpoint_path, log_message)
-        return TrainResult(
-            train_artifacts.model_path,
-            train_artifacts.se_stats_path,
-            train_artifacts.checkpoint_path,
-            train_state.best_epoch,
-            train_state.best_score,
-        )
-
     diagnostic_written_enable = False
     for epoch in range(start_epoch, train_spec.epochs + 1):
         if isinstance(train_loader.batch_sampler, SourceBalancedBatchSampler):
@@ -131,7 +125,7 @@ def run_train_loop(
             train_task,
             train_spec,
             runtime_spec,
-            device,
+            preprocessor,
             epoch,
             align_weight,
             supcon_weight,
@@ -141,10 +135,10 @@ def run_train_loop(
             diagnostic_written_enable,
         )
         _raise_if_model_parameters_are_nonfinite(model, epoch)
-        val_loss, val_accuracy, val_metrics, se_stats = evaluate_validation_loader(
+        val_loss, val_accuracy, val_metrics = evaluate_validation_loader(
             model,
             val_loader,
-            device,
+            preprocessor,
             train_task.level_index,
             amp_enable=amp_enable,
         )
@@ -185,10 +179,11 @@ def run_train_loop(
             train_state.patience_counter = 0
         else:
             train_state.patience_counter += 1
-        if improved_enable or epoch % runtime_spec.checkpoint_interval == 0:
+        checkpoint_due = epoch == 1 or epoch % runtime_spec.checkpoint_interval == 0
+        if improved_enable or checkpoint_due:
             _save_epoch_artifacts(
                 train_artifacts, train_state, epoch, model, optimizer, scheduler, scaler,
-                se_stats, improved_enable,
+                improved_enable=improved_enable, checkpoint_due=checkpoint_due,
             )
         if improved_enable:
             log_message("  --> Best model updated! (EarlyStop score improved)")
@@ -200,7 +195,10 @@ def run_train_loop(
         if train_state.patience_counter >= train_spec.patience:
             log_message("EarlyStopping Triggered by weighted score!")
             break
-    remove_training_checkpoint(train_artifacts.checkpoint_path, log_message)
+    save_best_model_se_stats(
+        model, val_loader, preprocessor, train_task.level_index,
+        train_artifacts.model_path, train_artifacts.se_stats_path, amp_enable=amp_enable,
+    )
     log_message(f"=== Best model epoch: {train_state.best_epoch} ===")
     return TrainResult(
         train_artifacts.model_path,
@@ -260,6 +258,7 @@ def _restore_train_state(
         device,
         log_message,
         scaler,
+        best_model_path=train_artifacts.model_path,
     )
     if ema_class_ce is not None:
         train_state.ema_class_ce = ema_class_ce
@@ -319,13 +318,40 @@ def _compute_auxiliary_weights(train_spec: TrainingSpec, epoch: int) -> tuple[fl
     return align_weight * decay, supcon_weight * decay
 
 
+def _select_mixup_partners(
+    group: torch.Tensor,
+    positions: torch.Tensor,
+    sample_paths: Sequence[str],
+) -> torch.Tensor:
+    """优先从同类别不同采集来源中抽取 Mixup 配对；无跨来源候选时回退同类别其他样本。"""
+    group_indices = group.tolist()
+    sources = [parse_training_source(sample_paths[index])[0] for index in group_indices]
+    partner_indices: list[int] = []
+    for position in positions.tolist():
+        current_source = sources[position]
+        cross_candidates = [
+            group_indices[offset]
+            for offset, source in enumerate(sources)
+            if source != current_source
+        ]
+        candidates = cross_candidates or [
+            group_indices[offset]
+            for offset in range(len(group_indices))
+            if offset != position
+        ]
+        pick = int(torch.randint(0, len(candidates), (1,), device=group.device).item())
+        partner_indices.append(candidates[pick])
+    return torch.tensor(partner_indices, dtype=group.dtype, device=group.device)
+
+
 def _apply_same_class_mixup(
     inputs: torch.Tensor,
-    labels: torch.Tensor,
+    labels_cpu: torch.Tensor,
     train_task: TrainTask,
     mixup: MixupSpec,
+    sample_paths: Sequence[str],
 ) -> torch.Tensor:
-    """在当前 batch 内按当前层标签做同类别 mixup，标签保持不变。"""
+    """在 CPU 标签上找同类配对，再整批把索引及混合系数送到输入设备。"""
     if (
         not mixup.enable
         or mixup.probability <= 0
@@ -333,31 +359,34 @@ def _apply_same_class_mixup(
         or inputs.size(0) < 2
     ):
         return inputs
-    level_labels = select_level_targets(labels, train_task.level_index)
+    level_labels = select_level_targets(labels_cpu, train_task.level_index)
     if level_labels.ndim != 1:
         return inputs
 
-    mixed = None
+    selected_groups = []
+    partner_groups = []
     for class_id in level_labels[level_labels >= 0].unique():
         group = torch.nonzero(level_labels == class_id, as_tuple=False).flatten()
         if group.numel() < 2:
             continue
         positions = torch.nonzero(
-            torch.rand(group.numel(), device=inputs.device) < mixup.probability, as_tuple=True,
+            torch.rand(group.numel(), device=group.device) < mixup.probability, as_tuple=True,
         )[0]
         if positions.numel() == 0:
             continue
-        selected = group[positions]
-        offsets = torch.randint(1, group.numel(), positions.shape, device=inputs.device)
-        partners = group[(positions + offsets) % group.numel()]
-        lam = torch.distributions.Beta(mixup.alpha, mixup.alpha).sample(
-            (selected.numel(),)
-        ).to(inputs.device)
-        lam = lam.view((selected.numel(),) + (1,) * (inputs.dim() - 1))
-        if mixed is None:
-            mixed = inputs.clone()
-        mixed[selected] = lam * inputs[selected] + (1.0 - lam) * inputs[partners]
-    return inputs if mixed is None else mixed
+        selected_groups.append(group[positions])
+        partner_groups.append(_select_mixup_partners(group, positions, sample_paths))
+    if not selected_groups:
+        return inputs
+
+    indices = torch.stack((torch.cat(selected_groups), torch.cat(partner_groups)))
+    selected, partners = indices.to(inputs.device, non_blocking=True)
+    alpha = torch.tensor(mixup.alpha, device=labels_cpu.device)
+    lam = torch.distributions.Beta(alpha, alpha).sample((selected.numel(),))
+    lam = lam.to(inputs.device, non_blocking=True).view(-1, 1, 1)
+    mixed = inputs.clone()
+    mixed[selected] = lam * inputs[selected] + (1.0 - lam) * inputs[partners]
+    return mixed
 
 
 def _run_train_epoch(
@@ -370,7 +399,7 @@ def _run_train_epoch(
     train_task: TrainTask,
     train_spec: TrainingSpec,
     runtime_spec: ExecutionSpec,
-    device: torch.device,
+    preprocessor: InputPreprocessor,
     epoch: int,
     align_weight: float,
     supcon_weight: float,
@@ -380,6 +409,7 @@ def _run_train_epoch(
     diagnostic_written_enable: bool,
 ) -> tuple[dict[str, float], bool]:
     """训练一个 epoch；数值异常由梯度检查兜底，指标在 epoch 末统一回传。"""
+    device = preprocessor.device
     running_classification = torch.zeros((), device=device)
     running_align = torch.zeros((), device=device)
     running_supcon = torch.zeros((), device=device)
@@ -391,10 +421,12 @@ def _run_train_epoch(
     supcon_criterion = SupConLoss(train_spec.loss.supcon_tau).to(device)
     loader_iter = tqdm(train_loader, desc=f"Epoch {epoch}/{train_spec.epochs}")
     processed_batches = 0
-    for batch_index, (inputs, labels, sample_paths) in enumerate(loader_iter):
-        inputs = inputs.to(device, non_blocking=amp_enable)
-        labels = labels.to(device)
-        inputs = _apply_same_class_mixup(inputs, labels, train_task, train_spec.mixup)
+    for batch_index, (intensities, labels_cpu, sample_paths) in enumerate(loader_iter):
+        inputs = preprocessor.preprocess_batch(intensities)
+        inputs = _apply_same_class_mixup(
+            inputs, labels_cpu, train_task, train_spec.mixup, sample_paths=sample_paths
+        )
+        labels = labels_cpu.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, enabled=amp_enable):
             logits, embeddings = model(inputs, return_embedding_enable=True)
@@ -486,7 +518,7 @@ def _compute_batch_losses(
         valid_targets = level_targets[:0]
         classification_loss = _zero_loss(embeddings)
     align_loss = (
-        compute_align_loss(embeddings, level_targets)
+        compute_align_loss(embeddings, level_targets, train_task.num_classes)
         if align_weight > 0
         else _zero_loss(embeddings)
     )
@@ -591,28 +623,30 @@ def _save_epoch_artifacts(
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     scaler: torch.amp.GradScaler | None,
-    se_stats: dict[str, dict[str, int | torch.Tensor]],
+    *,
     improved_enable: bool,
+    checkpoint_due: bool,
 ) -> None:
-    """最佳模型、SE 统计和同轮恢复状态先写齐，再一并发布。"""
+    """分开保存最佳权重和周期恢复点，同轮产物一并发布。"""
     with TemporaryDirectory(dir=train_artifacts.checkpoint_path.parent) as temporary:
         staged = Path(temporary)
-        checkpoint = staged / train_artifacts.checkpoint_path.name
-        write_training_checkpoint(
-            checkpoint, epoch, model, optimizer, scheduler, train_state.best_score,
-            train_state.best_epoch, train_state.patience_counter, train_state.ema_class_ce, scaler,
-        )
-        files = {train_artifacts.checkpoint_path: checkpoint}
-        if not improved_enable:
-            publish_files(files)
-            return
-        weights = staged / train_artifacts.model_path.name
-        torch.save(model.state_dict(), weights)
-        files[train_artifacts.model_path] = weights
-        if se_stats:
-            stats = staged / train_artifacts.se_stats_path.name
-            torch.save(se_stats, stats)
-            files[train_artifacts.se_stats_path] = stats
+        files = {}
+        if improved_enable:
+            weights = staged / train_artifacts.model_path.name
+            torch.save(model.state_dict(), weights)
+            files[train_artifacts.model_path] = weights
+        if checkpoint_due:
+            # 最佳模型早于恢复点时保留独立副本，续训可回到一致的最佳权重和指标。
+            best_model_state = None
+            if not improved_enable:
+                best_model_state = torch.load(train_artifacts.model_path, map_location="cpu", weights_only=True)
+            checkpoint = staged / train_artifacts.checkpoint_path.name
+            write_training_checkpoint(
+                checkpoint, epoch, model, optimizer, scheduler, train_state.best_score,
+                train_state.best_epoch, train_state.patience_counter, train_state.ema_class_ce, scaler,
+                best_model_state=best_model_state,
+            )
+            files[train_artifacts.checkpoint_path] = checkpoint
         publish_files(files)
 
 

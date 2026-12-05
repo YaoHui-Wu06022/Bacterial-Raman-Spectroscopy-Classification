@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import numpy as np
 import torch
+from torch.utils.data import DataLoader
 
+from ramanv2.common.file_ops import publish_file
 from ramanv2.common.metrics import compute_classification_metrics
 from ramanv2.data.labels import select_level_targets
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.training.se_stats import (
     accumulate_se_stats,
     build_se_stats_accumulator,
@@ -19,58 +23,84 @@ from ramanv2.training.se_stats import (
 
 def evaluate_validation_loader(
     model: torch.nn.Module,
-    loader: Any,
-    device: torch.device,
+    loader: DataLoader,
+    preprocessor: InputPreprocessor,
     level_index: int,
     amp_enable: bool = False,
-) -> tuple[float, float, dict[str, float], dict[str, dict[str, int | torch.Tensor]]]:
-    """验证末层模型，汇总分类指标与 SE 统计。"""
-    model.eval()
-    criterion = torch.nn.CrossEntropyLoss()
-    total_loss = 0.0
-    total_samples = 0
-    targets: list[np.ndarray] = []
-    predictions: list[np.ndarray] = []
-    num_classes: int | None = None
-    se_accumulators = build_se_stats_accumulator(model)
-    batch_scales: dict[str, torch.Tensor] = {}
-    se_hooks = register_se_scale_hooks(model, batch_scales)
+) -> tuple[float, float, dict[str, float]]:
+    """在设备上累计损失和分类结果，整轮验证结束后统一回传。"""
+    total_loss = torch.zeros((), device=preprocessor.device)
+    targets = []
+    predictions = []
+    num_classes = 0
 
-    try:
-        with torch.no_grad():
-            for inputs, labels, _ in loader:
-                inputs = inputs.to(device)
-                labels = labels.to(device)
-                batch_scales.clear()
-                with torch.autocast(device_type=device.type, enabled=amp_enable):
-                    logits = model(inputs)
-                level_targets = select_level_targets(labels, level_index)
-                valid_mask = level_targets >= 0
-                accumulate_se_stats(se_accumulators, batch_scales, valid_mask)
-                if not valid_mask.any():
-                    continue
+    for logits, labels in _iter_validation_batches(model, loader, preprocessor, level_index, amp_enable):
+        num_classes = logits.size(1)
+        labels_for_loss = labels.to(preprocessor.device, non_blocking=True).clamp_min(-1)
+        total_loss += torch.nn.functional.cross_entropy(
+            logits.float(), labels_for_loss, ignore_index=-1, reduction="sum",
+        )
+        predictions.append(logits.argmax(dim=1))
+        targets.append(labels)
 
-                valid_logits = logits[valid_mask]
-                valid_targets = level_targets[valid_mask]
-                if num_classes is None:
-                    num_classes = valid_logits.size(1)
-                loss = criterion(valid_logits.float(), valid_targets)
-                batch_size = valid_targets.size(0)
-                total_loss += loss.item() * batch_size
-                total_samples += batch_size
-                predictions.append(valid_logits.argmax(1).detach().cpu().numpy())
-                targets.append(valid_targets.detach().cpu().numpy())
-    finally:
-        for hook in se_hooks:
-            hook.remove()
+    targets_cpu = torch.cat(targets) if targets else torch.empty(0, dtype=torch.long)
+    valid_mask = targets_cpu >= 0
+    if not valid_mask.any():
+        return 0.0, 0.0, {"accuracy": 0.0, "macro_f1": 0.0, "macro_recall": 0.0}
 
-    se_stats = finalize_se_stats(se_accumulators)
-    if num_classes is None or not targets:
-        metrics = {"accuracy": 0.0, "macro_f1": 0.0, "macro_recall": 0.0}
-        return 0.0, 0.0, metrics, se_stats
     metrics = compute_classification_metrics(
-        np.concatenate(targets, axis=0),
-        np.concatenate(predictions, axis=0),
+        targets_cpu[valid_mask].numpy(),
+        torch.cat(predictions).cpu()[valid_mask].numpy(),
         range(num_classes),
     )
-    return total_loss / max(total_samples, 1), metrics["accuracy"], metrics, se_stats
+    return total_loss.item() / int(valid_mask.sum()), metrics["accuracy"], metrics
+
+
+def save_best_model_se_stats(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    preprocessor: InputPreprocessor,
+    level_index: int,
+    model_path: Path,
+    result_path: Path,
+    *,
+    amp_enable: bool,
+) -> None:
+    """训练结束后用最佳权重采集一次 SE 统计并原子发布。"""
+    accumulators = build_se_stats_accumulator(model)
+    if not accumulators:
+        return
+    model.load_state_dict(torch.load(model_path, map_location="cpu", weights_only=True))
+    batch_scales: dict[str, torch.Tensor] = {}
+    hooks = register_se_scale_hooks(model, batch_scales)
+    try:
+        for _, labels in _iter_validation_batches(model, loader, preprocessor, level_index, amp_enable):
+            valid_mask = (labels >= 0).to(preprocessor.device, non_blocking=True)
+            accumulate_se_stats(accumulators, batch_scales, valid_mask)
+            batch_scales.clear()
+    finally:
+        for hook in hooks:
+            hook.remove()
+    se_stats = finalize_se_stats(accumulators)
+    if se_stats:
+        with TemporaryDirectory(dir=result_path.parent) as temporary:
+            staged = Path(temporary) / result_path.name
+            torch.save(se_stats, staged)
+            publish_file(staged, result_path)
+
+
+def _iter_validation_batches(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    preprocessor: InputPreprocessor,
+    level_index: int,
+    amp_enable: bool,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """共用验证前向，保留 CPU 标签供指标汇总和 SE 样本筛选。"""
+    model.eval()
+    with torch.no_grad():
+        for intensities, labels, _ in loader:
+            inputs = preprocessor.preprocess_batch(intensities)
+            with torch.autocast(device_type=preprocessor.device.type, enabled=amp_enable):
+                logits = model(inputs)
+            yield logits, select_level_targets(labels, level_index)

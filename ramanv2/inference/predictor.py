@@ -9,7 +9,6 @@ from typing import Any
 
 import torch
 
-from ramanv2.common.paths import find_ancestor_dir
 from ramanv2.core.config import InputConfig
 from ramanv2.core.input_spec import InputSpec, build_input_spec
 from ramanv2.data.labels import normalize_level_name
@@ -18,7 +17,6 @@ from ramanv2.experiments.run_manifest import (
     ParentLabels,
     find_run_entry,
     load_hierarchy_meta,
-    resolve_entry_path,
     resolve_parent_labels,
 )
 from ramanv2.experiments.snapshot import load_run_snapshot
@@ -52,7 +50,7 @@ class Predictor:
     predict_level: str
 
     def resolve_target_class_names(self) -> list[str]:
-        return self.meta["class_names_by_level"][self.predict_level]
+        return self.meta["class_names"]
 
     @cached_property
     def parent_labels(self) -> ParentLabels | None:
@@ -98,31 +96,30 @@ def load_predictor(
     device: torch.device | str,
     predict_level: int | str | None = None,
 ) -> Predictor:
-    """从已登记的模型槽位或实验根加载末层全局模型。"""
-    source = Path(source_dir).resolve()
-    experiment = find_ancestor_dir(source, HIERARCHY_META_FILE_NAME)
+    """从实验根目录加载训练完成的末层模型。"""
+    experiment = Path(source_dir).resolve()
     meta = load_hierarchy_meta(experiment / HIERARCHY_META_FILE_NAME)
     if meta is None:
         raise FileNotFoundError(f"缺少 hierarchy_meta.json：{experiment}")
 
     requested = normalize_level_name(predict_level) if predict_level is not None else None
-    run = find_run_entry(experiment, meta, source)
-    level, entry, run_dir = run.level_name, run.values, run.run_dir
+    run = find_run_entry(experiment, meta)
+    level = run.level_name
     if requested is not None and requested != level:
         raise ValueError(f"末层模型位于 {level}，请求的是 {requested}")
 
-    snapshot = load_run_snapshot(run_dir, experiment)
-    input_spec = build_input_spec(snapshot.config.input)
+    config = load_run_snapshot(experiment)
+    input_spec = build_input_spec(config.input)
     return Predictor(
         experiment_dir=experiment,
-        run_dir=run_dir,
+        run_dir=run.run_dir,
         meta=meta,
-        profile_id=snapshot.config.dataset.profile_id,
-        dataset_id=snapshot.config.dataset.dataset_id,
-        input_config=snapshot.config.input,
+        profile_id=config.dataset.profile_id,
+        dataset_id=config.dataset.dataset_id,
+        input_config=config.input,
         input_spec=input_spec,
-        model_spec=build_model_spec(snapshot.config.model, input_spec),
-        model_path=resolve_entry_path(experiment, entry, "model_path"),
+        model_spec=build_model_spec(config.model, input_spec),
+        model_path=run.model_path,
         device=torch.device(device),
         predict_level=level,
     )

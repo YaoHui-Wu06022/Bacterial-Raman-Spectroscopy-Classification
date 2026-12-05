@@ -141,7 +141,7 @@ def _compute_fit_key(
     """对训练划分、类别顺序和原始强度做指纹，识别同路径下改过的光谱。"""
     train_indices = context.train_indices
     class_ids = tuple(range(context.dataset_index.num_classes_by_level[level_name]))
-    settings = (sklearn_version, context.input_spec, level_name, class_ids, spec)
+    settings = (sklearn_version, "batched_sg", context.input_spec, level_name, class_ids, spec)
     digest = sha256(repr(settings).encode("utf-8"))
     level_index = context.dataset_index.head_name_to_idx[level_name]
     digest.update(train_indices.tobytes())
