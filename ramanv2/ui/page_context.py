@@ -36,7 +36,7 @@ class PageContext:
     init_root: Path
     init_test_root: Path
     fig_root: Path
-    supplement_root: Path
+    supplement_root: Path | None
     metadata_dir: Path
     state_file: Path
     output_root: Path
@@ -103,7 +103,7 @@ def build_page_context(
         init_root=spec.init_dir,
         init_test_root=spec.init_test_dir,
         fig_root=spec.fig_dir,
-        supplement_root=spec.supplement_path or spec.dataset_dir / "extra_data",
+        supplement_root=spec.supplement_path,
         metadata_dir=spec.metadata_dir,
         state_file=pipeline_state_path_for_spec(spec),
         output_root=root / "output",

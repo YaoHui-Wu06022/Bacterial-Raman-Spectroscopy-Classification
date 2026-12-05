@@ -34,6 +34,13 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     init.add_argument("--shift-root")
     init.add_argument("--init-root")
     init.add_argument("--test-folder", dest="test_folders", action="append", default=[])
+    init.add_argument(
+        "--supplement-dir",
+        dest="supplement_dirs",
+        action="append",
+        default=[],
+        help="可选补充目录（可重复指定）；不传则仅使用 shift_data",
+    )
     init.set_defaults(run_command=run_command)
 
     plots = commands.add_parser("plot-prefix", help="生成指定 init 目录的 prefix-plot")
@@ -181,6 +188,7 @@ def run_command(args: argparse.Namespace) -> int:
             shift_root=args.shift_root,
             init_root=args.init_root,
             selected_test_folders=args.test_folders,
+            supplement_roots=args.supplement_dirs or None,
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

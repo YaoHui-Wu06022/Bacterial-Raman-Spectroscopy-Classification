@@ -1,7 +1,7 @@
 """init 生成前的全库异质性分析。
 
 只识别一种可自动剔除的情形：来源文件夹内部存在一个可分的少数样本子簇。
-同时读取 ``shift_data``（cosmic 来源）与 ``extra_data``（补充来源），用与训练一致的
+同时读取 ``shift_data``（cosmic 来源）及可选补充目录，用与训练一致的
 单谱预处理链得到 SNV 特征，对每个文件夹做 average-linkage 二聚类；只保留
 “少数簇占比 ≤ 20% 或去除最远 10% 后离散度比 ≤ 0.70，且两簇质心分离度 ≥ 0.05”
 的文件夹。本模块只做数值分析，不移动文件、不写流水线状态。
@@ -201,17 +201,17 @@ def _collect_arc_files(folder: Path) -> tuple[str, ...]:
 
 def scan_analysis_folders(
     shift_root: Path | str,
-    supplement_root: Path | str,
+    supplement_root: Path | str | None,
     mapping: DatasetMapping,
     date_names: tuple[str, ...] | list[str] | set[str] | None = None,
     cosmic_folder_keys: set[str] | None = None,
 ) -> list[AnalysisFolder]:
-    """扫描 shift_data 与 extra_data，生成待分析文件夹清单。
+    """扫描 shift_data 及可选补充目录，生成待分析文件夹清单。
 
     ``cosmic_folder_keys`` 用于排除 shift_data 中残留的、cosmic 已不存在的文件夹。
     """
     shift = Path(shift_root).resolve()
-    supplement = Path(supplement_root).resolve()
+    supplement = None if supplement_root is None else Path(supplement_root).resolve()
     prefix_to_genus = mapping.prefix_to_group()
     selected_dates = None if date_names is None else {str(name) for name in date_names}
     folders: list[AnalysisFolder] = []
@@ -256,7 +256,7 @@ def scan_analysis_folders(
                     )
                 )
 
-    if supplement.is_dir():
+    if supplement is not None and supplement.is_dir():
         for folder_dir in sorted(
             (
                 path
@@ -537,7 +537,7 @@ def _analyze_folder_structure(
 
 def analyze_library(
     shift_root: Path | str,
-    supplement_root: Path | str,
+    supplement_root: Path | str | None,
     mapping: DatasetMapping,
     *,
     date_names: tuple[str, ...] | list[str] | set[str] | None = None,

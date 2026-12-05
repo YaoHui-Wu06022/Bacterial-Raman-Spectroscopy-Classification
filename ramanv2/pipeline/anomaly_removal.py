@@ -80,7 +80,7 @@ def _arc_data_names(folder: Path) -> set[str]:
 def check_analysis_gate(
     data_root: Path | str,
     shift_root: Path | str,
-    supplement_root: Path | str,
+    supplement_root: Path | str | None,
     init_root: Path | str,
     mapping: DatasetMapping,
     folder_catalog: dict[str, set[str]],
@@ -140,13 +140,15 @@ def check_analysis_gate(
                     f"（cosmic {len(cosmic_names)} / shift {len(shift_names)}）"
                 )
 
-    try:
-        plan = scan_supplement_plan(supplement_root, init_root, mapping, hierarchy=hierarchy)
-    except (OSError, ValueError, TypeError) as error:
-        issues.append(f"补充数据扫描失败：{error}")
-        plan = None
-    if plan is not None:
-        issues.extend(plan.errors)
+    plan = None
+    if supplement_root is not None:
+        try:
+            plan = scan_supplement_plan(supplement_root, init_root, mapping, hierarchy=hierarchy)
+        except (OSError, ValueError, TypeError) as error:
+            issues.append(f"补充数据扫描失败：{error}")
+            plan = None
+        if plan is not None:
+            issues.extend(plan.errors)
 
     if not dates_with_folders and not (plan is not None and plan.groups):
         issues.append("没有可分析的光谱来源")
@@ -161,14 +163,14 @@ def check_analysis_gate(
 def build_removal_targets(
     data_root: Path | str,
     shift_root: Path | str,
-    supplement_root: Path | str,
+    supplement_root: Path | str | None,
     report: HeterogeneityReport,
     sample_ids: list[str] | tuple[str, ...] | set[str],
 ) -> list[RemovalTarget]:
     """校验选中样本并生成归档路径；任何冲突都在移动前报错。"""
     root = Path(data_root).resolve()
     shift = Path(shift_root).resolve()
-    supplement = Path(supplement_root).resolve()
+    supplement = None if supplement_root is None else Path(supplement_root).resolve()
     dataset_root = root.parent
     archive_root = dataset_root / ANALYSIS_DELETE_RELATIVE
     samples = report.samples_by_id
@@ -190,6 +192,8 @@ def build_removal_targets(
             / sample.file_name
         )
         if sample.source_kind == EXTRA_SOURCE:
+            if supplement is None:
+                raise ValueError(f"缺少补充目录，无法定位样本：{sample_id}")
             source = supplement / sample.folder_name / sample.file_name
             targets.append(
                 RemovalTarget(
@@ -307,7 +311,7 @@ def _plot_evidence(
 def execute_analysis_removal(
     data_root: Path | str,
     shift_root: Path | str,
-    supplement_root: Path | str,
+    supplement_root: Path | str | None,
     state: PipelineState,
     state_path: Path | str,
     report: HeterogeneityReport,
@@ -318,7 +322,7 @@ def execute_analysis_removal(
     """归档选中样本并更新派生记录；失败时恢复已移动文件。"""
     root = Path(data_root).resolve()
     shift = Path(shift_root).resolve()
-    supplement = Path(supplement_root).resolve()
+    supplement = None if supplement_root is None else Path(supplement_root).resolve()
     state_file = Path(state_path)
     metadata_dir = state_file.parent
     targets = build_removal_targets(root, shift, supplement, report, sample_ids)
@@ -400,8 +404,9 @@ def execute_analysis_removal(
             remove_empty_parent_directories(folder, root)
         for folder in sorted(shift_folders, key=str):
             remove_empty_parent_directories(folder, shift)
-        for folder in sorted(extra_folders, key=str):
-            remove_empty_parent_directories(folder, supplement)
+        if supplement is not None:
+            for folder in sorted(extra_folders, key=str):
+                remove_empty_parent_directories(folder, supplement)
 
         timestamp = datetime.now().astimezone().isoformat()
         commit_paths = sorted(cosmic_removed)

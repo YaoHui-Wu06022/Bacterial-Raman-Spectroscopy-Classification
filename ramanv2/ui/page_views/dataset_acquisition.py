@@ -24,6 +24,7 @@ from ramanv2.pipeline.dataset_sync import (
 )
 from ramanv2.pipeline.supplement import (
     SupplementPlan,
+    list_supplement_candidate_dirs,
     resolve_default_test_sources,
     run_full_init,
     prepare_supplement_plan,
@@ -53,9 +54,8 @@ from ramanv2.ui.page_state import (
 
 # 候选源文件夹：流水线保留目录与校准球都不作为普通来源。
 SOURCE_RESERVED_NAMES = SPECIAL_FOLDER_NAMES
-SUPPLEMENT_PREVIEW_KEY = "full_init_supplement_preview"
-SUPPLEMENT_CONFIRM_KEY = "full_init_supplement_confirm"
-SUPPLEMENT_RECONFIRM_KEY = "full_init_supplement_reconfirm"
+SUPPLEMENT_DIRS_KEY = "full_init_supplement_dirs"
+SUPPLEMENT_DIRS_SCOPE_KEY = "full_init_supplement_dirs_scope"
 
 
 def _render_taxon_counts(init_root: Path, hierarchy) -> None:
@@ -183,30 +183,30 @@ def _render_prefix_plot_section(
             st.image(str(selected), caption=caption, width="stretch")
 
 
-def _render_supplement_plan(plan: SupplementPlan | None, supplement_root: Path) -> None:
-    """展示补充数据预检表；计划缺失或出错时由上游禁用重建。"""
-    if plan is None:
+def _render_supplement_plan(plan: SupplementPlan | None, selected_dirs: tuple[Path, ...]) -> None:
+    """展示已选补充目录的文件夹清单与异常信息。"""
+    if plan is None or not selected_dirs:
         return
-    st.markdown("**补充数据**")
-    st.caption(f"来源目录：{supplement_root}；重建写入 dataset/init")
+    names = "、".join(path.name for path in selected_dirs)
+    st.caption(f"已选补充目录：{names}；重建时一并写入 init")
     if plan.groups:
         st.dataframe(
             [
-                {"文件夹": group.folder_name, "分组": group.genus, "光谱数": group.file_count}
+                {
+                    "目录": group.source_dir.parent.name,
+                    "文件夹": group.folder_name,
+                    "分组": group.genus,
+                    "光谱数": group.file_count,
+                }
                 for group in plan.groups
             ],
             hide_index=True,
             width="stretch",
         )
     elif not plan.errors:
-        st.info("没有可写入的补充文件夹")
+        st.info("所选目录中没有可写入的补充文件夹")
     for error in plan.errors:
         st.error(error)
-    if plan.unbacked_init_folders:
-        st.warning(
-            "以下 init 直放组无补充来源，重建后会被移除："
-            + "、".join(plan.unbacked_init_folders)
-        )
 
 
 def _report_cache_key(state) -> str:
@@ -574,34 +574,46 @@ def _build_report_stale(context: PageContext, report: object) -> bool:
     return signature is not None and signature != context.dataset_spec.hierarchy_signature()
 
 
-def _render_supplement_preflight(
-    context: PageContext, catalog: DatasetMapping | None,
-) -> tuple[tuple[str, str, str], SupplementPlan | None, bool]:
-    """保留本数据集的预检结果，只有显式操作才读取目录。"""
-    scope = (str(context.init_root), str(context.supplement_root), context.hierarchy.signature())
-    preview_scope, plan = st.session_state.get(SUPPLEMENT_PREVIEW_KEY, (None, None))
-    if st.session_state.pop(SUPPLEMENT_RECONFIRM_KEY, False) or preview_scope != scope:
-        st.session_state.pop(SUPPLEMENT_CONFIRM_KEY, None)
-    if preview_scope != scope:
-        plan = None
-    if st.button("检查补充数据", disabled=catalog is None, key="check_supplement_plan"):
-        st.session_state.pop(SUPPLEMENT_CONFIRM_KEY, None)
-        try:
-            plan = prepare_supplement_plan(context.supplement_root, context.init_root, catalog, context.hierarchy)
-        except UI_ACTION_ERRORS as error:
-            plan = None
-            render_action_error("补充数据预检", error)
-        st.session_state[SUPPLEMENT_PREVIEW_KEY] = (scope, plan)
-    if plan is None:
-        st.caption("全量重建前，请先检查并确认补充数据。")
+def _render_supplement_selector(
+    context: PageContext,
+    catalog: DatasetMapping | None,
+    existing_supplement: object,
+) -> tuple[tuple[Path, ...], SupplementPlan | None]:
+    """按数据集根目录动态列出可选补充目录；未选择时不加入补充数据。"""
+    candidates = list_supplement_candidate_dirs(context.dataset_spec.dataset_dir)
+    if not candidates:
+        return (), None
+    candidate_map = {path.name: path for path in candidates}
+    candidate_names = list(candidate_map)
+    scope = str(context.init_root.resolve())
+    if st.session_state.get(SUPPLEMENT_DIRS_SCOPE_KEY) != scope:
+        st.session_state[SUPPLEMENT_DIRS_KEY] = []
+        st.session_state[SUPPLEMENT_DIRS_SCOPE_KEY] = scope
     else:
-        _render_supplement_plan(plan, context.supplement_root)
-    confirmed = st.checkbox(
-        "我确认按上述补充数据重建全量 init",
-        key=SUPPLEMENT_CONFIRM_KEY,
-        disabled=catalog is None or plan is None or bool(plan.errors),
+        st.session_state[SUPPLEMENT_DIRS_KEY] = [
+            name for name in st.session_state.get(SUPPLEMENT_DIRS_KEY, []) if name in candidate_map
+        ]
+    selected_names = st.multiselect(
+        "可选：重建时并入补充目录",
+        candidate_names,
+        key=SUPPLEMENT_DIRS_KEY,
+        disabled=catalog is None,
     )
-    return scope, plan, confirmed
+    selected_dirs = tuple(candidate_map[name] for name in selected_names)
+    if not selected_dirs:
+        if isinstance(existing_supplement, dict) and existing_supplement.get("folder_count", 0) > 0:
+            st.caption(
+                f"当前未选择补充目录；重建后仅保留 shift_data，并移除 init 中原有的 "
+                f"{existing_supplement['folder_count']} 个补充文件夹（{existing_supplement['file_count']} 条光谱）。"
+            )
+        return (), None
+    try:
+        plan = prepare_supplement_plan(selected_dirs, context.init_root, catalog, context.hierarchy)
+    except UI_ACTION_ERRORS as error:
+        render_action_error("读取补充目录", error)
+        return selected_dirs, SupplementPlan(groups=(), errors=(str(error),), unbacked_init_folders=())
+    _render_supplement_plan(plan, selected_dirs)
+    return selected_dirs, plan
 
 
 def _render_processed_dataset_build(context: PageContext, train_source_count: int, test_source_count: int) -> None:
@@ -693,7 +705,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         if published != supplement["file_count"]:
             st.warning(
                 f"已发布的补充光谱有 {published} 条，构建记录为 {supplement['file_count']} 条。"
-                "可用「检查补充数据」核对。"
+                "如需同步请重建全量 init。"
             )
     if isinstance(full_report, dict) and not full_init_ready:
         if pending_dates:
@@ -708,13 +720,13 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             + "；".join(f"{level['name']} {level['count']} 个" for level in hierarchy_levels)
         )
     _render_taxon_counts(context.init_root, context.hierarchy)
-    supplement_plan = None
-    supplement_ready = context.hierarchy.is_flat
-    if not context.hierarchy.is_flat:
-        scope, supplement_plan, confirmed = _render_supplement_preflight(context, catalog)
-        supplement_ready = (
-            catalog is not None and supplement_plan is not None and not supplement_plan.errors and confirmed
-        )
+    selected_supplement_dirs, supplement_plan = _render_supplement_selector(
+        context, catalog, supplement,
+    )
+    rebuild_ready = (
+        catalog is not None
+        and (supplement_plan is None or not supplement_plan.errors)
+    )
     eligible_dates = sorted(state.affine_completed_dates, key=build_natural_key)
     test_candidates = _list_test_sources(context, eligible_dates)
     test_selection_key = "full_init_test_selection"
@@ -730,20 +742,11 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     )
     if st.button(
         "从 shift_data 重建全量 init",
-        disabled=not supplement_ready,
+        disabled=not rebuild_ready,
         width="stretch",
         key="rebuild_full_init",
     ):
         try:
-            if supplement_plan is not None:
-                current_plan = prepare_supplement_plan(
-                    context.supplement_root, context.init_root, catalog, context.hierarchy,
-                )
-                if current_plan != supplement_plan:
-                    st.session_state[SUPPLEMENT_PREVIEW_KEY] = (scope, current_plan)
-                    st.session_state[SUPPLEMENT_RECONFIRM_KEY] = True
-                    set_flash("dataset", "补充数据计划已变化，请核对后重新确认。", kind="warning")
-                    st.rerun()
             with st.status("正在重建全量 init…", expanded=True) as status:
                 progress = st.progress(0.0, text="正在校验日期门禁并收集来源文件夹…")
 
@@ -760,31 +763,23 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
                     context.state_file,
                     catalog,
                     selected_test_folders=selected_test,
-                    plan=supplement_plan,
+                    supplement_roots=selected_supplement_dirs or None,
                     progress_callback=report_copy_progress,
                 )
                 progress.progress(1.0, text="全量 init 写入完成")
                 status.update(label="全量 init 重建完成", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_DATASET)
-            st.session_state.pop(SUPPLEMENT_PREVIEW_KEY, None)
-            st.session_state.pop(SUPPLEMENT_CONFIRM_KEY, None)
-            if context.hierarchy.is_flat:
-                set_flash(
-                    "dataset",
-                    f"init 生成完成：{report['count']['file_count']} 条光谱，"
-                    f"{report['test_folder_count']} 个测试组",
-                )
-            else:
-                supplement = report["supplement"]
-                supplement_note = (
-                    f"已写入 {supplement['folder_count']} 个补充文件夹（{supplement['file_count']} 条光谱）"
-                    if supplement["folder_count"]
-                    else "未写入补充数据"
-                )
-                set_flash(
-                    "dataset",
-                    f"init 生成完成，{supplement_note}",
-                )
+            supplement = report["supplement"]
+            supplement_note = (
+                f"已写入 {supplement['folder_count']} 个补充文件夹（{supplement['file_count']} 条光谱）"
+                if supplement["folder_count"]
+                else "仅使用 shift_data"
+            )
+            set_flash(
+                "dataset",
+                f"init 生成完成，共 {report['count']['file_count']} 条光谱，"
+                f"{report['test_folder_count']} 个测试组。{supplement_note}",
+            )
             st.rerun()
         except UI_ACTION_ERRORS as error:
             render_action_error("全量 init 生成", error)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -15,7 +16,7 @@ from ramanv2.data.arc_data import (
     list_arc_data_paths,
     parse_raw_arc_data,
 )
-from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, DATE_PATTERN, SPECIAL_FOLDER_NAMES, parse_folder_prefix
+from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, DATE_PATTERN, SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, publish_directory, read_json
 from ramanv2.data.count import summarize_dataset
@@ -234,6 +235,12 @@ def build_init_datasets(
                 )
             )
     _validate_test_group_targets(groups)
+    if supplement_groups:
+        # 测试组写在另一棵目录中，必须在复制前单独核对组名。
+        test_names = {group.target_name.casefold() for group in groups if group.is_test}
+        overlaps = sorted({relative.name for _, relative in supplement_groups if relative.name.casefold() in test_names})
+        if overlaps:
+            raise ValueError("补充组与 init_test 来源组同名：" + "、".join(overlaps))
     temporary_roots = _create_temporary_roots(destination_roots)
     date_stats: dict[str, dict[str, int]] = {
         date_name: {"source_files": 0, "output_files": 0, "folder_count": 0, "test_files": 0}
@@ -407,6 +414,18 @@ def _keep_target_names(groups: list[_SourceGroup], previous: Mapping[str, str]) 
     return result
 
 
+_SOURCE_SUFFIX_PATTERN = re.compile(r"^[A-Za-z]+(\d+)$")
+
+
+def _parse_source_suffix_index(folder_name: str) -> int | None:
+    """提取源目录末尾的正整数编号（如 EC02 -> 2）；无纯数字后缀时返回 None。"""
+    match = _SOURCE_SUFFIX_PATTERN.fullmatch(str(folder_name))
+    if match is None:
+        return None
+    index = int(match.group(1))
+    return index if index > 0 else None
+
+
 def _collect_source_groups(
     date_dir: Path,
     hierarchy: HierarchySpec,
@@ -414,9 +433,9 @@ def _collect_source_groups(
     *,
     cosmic_date: Path | None = None,
 ) -> list[_SourceGroup]:
-    # 统一计数器：按来源前缀在日期内递增，先编号再分流到 init 或 init_test。
-    prefix_counts: dict[str, int] = {}
-    groups: list[_SourceGroup] = []
+    """收集日期下活动来源组；优先使用源目录数字后缀生成派生编号，无后缀时顺序回退。"""
+    entries: list[tuple[Path, tuple[Path, ...], dict[str, str], str, int | None]] = []
+    used_indices: dict[str, set[int]] = {}
     for source_dir in sorted(date_dir.iterdir(), key=lambda path: build_natural_key(path.name)):
         if not source_dir.is_dir() or source_dir.name in SPECIAL_FOLDER_NAMES or source_dir.name.startswith("."):
             continue
@@ -427,16 +446,37 @@ def _collect_source_groups(
         if not files:
             continue
         source_key = f"{date_dir.name}/{source_dir.name}"
-        prefix = parse_folder_prefix(source_dir.name, uppercase_enable=True)
         try:
             level_values = hierarchy.resolve_values(source_dir.name)
         except ValueError as error:
             raise ValueError(f"{error}（{source_key}）") from error
         if not level_values.get("level_1"):
             raise ValueError(f"层级未解析来源：{source_key}")
-        prefix_counts[prefix] = prefix_counts.get(prefix, 0) + 1
         target_prefix = level_values[hierarchy.level_names[-1]]
-        target_name = f"{target_prefix}{date_dir.name}_{prefix_counts[prefix]:02d}"
+        suffix_index = _parse_source_suffix_index(source_dir.name)
+        if suffix_index is not None:
+            occupied = used_indices.setdefault(target_prefix, set())
+            if suffix_index in occupied:
+                raise ValueError(
+                    f"同日同种源目录后缀重复：{source_key}（派生编号 _{suffix_index:02d} 冲突）"
+                )
+            occupied.add(suffix_index)
+        entries.append((source_dir, files, level_values, target_prefix, suffix_index))
+
+    fallback_cursor: dict[str, int] = {}
+    groups: list[_SourceGroup] = []
+    for source_dir, files, level_values, target_prefix, suffix_index in entries:
+        source_key = f"{date_dir.name}/{source_dir.name}"
+        if suffix_index is None:
+            occupied = used_indices.setdefault(target_prefix, set())
+            index = fallback_cursor.get(target_prefix, 0) + 1
+            while index in occupied:
+                index += 1
+            occupied.add(index)
+            fallback_cursor[target_prefix] = index
+        else:
+            index = suffix_index
+        target_name = f"{target_prefix}{date_dir.name}_{index:02d}"
         groups.append(_SourceGroup(
             date_name=date_dir.name,
             source_dir=source_dir,

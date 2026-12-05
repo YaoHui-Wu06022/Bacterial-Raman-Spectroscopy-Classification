@@ -599,7 +599,7 @@ def _run_analysis_removal_analysis(context: PageContext, mapping, gate) -> None:
             progress = st.progress(0.0, text="扫描来源文件夹")
             report = analyze_library(
                 context.shift_root,
-                context.supplement_root,
+                None,
                 mapping,
                 cosmic_folder_keys=set(gate.cosmic_folder_keys),
                 progress_callback=update,
@@ -644,7 +644,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
     gate = check_analysis_gate(
         context.data_root,
         context.shift_root,
-        context.supplement_root,
+        None,
         context.init_root,
         mapping,
         state.cleaning.folder_catalog,
@@ -798,7 +798,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                     result = execute_analysis_removal(
                         context.data_root,
                         context.shift_root,
-                        context.supplement_root,
+                        None,
                         state,
                         context.state_file,
                         report,
@@ -806,10 +806,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                         progress_callback=update_removal,
                     )
                     status.update(
-                        label=(
-                            f"剔除完成：{result['sample_count']} 条光谱"
-                            f"（cosmic {result['cosmic_count']} / extra {result['extra_count']}）"
-                        ),
+                        label=f"剔除完成：{result['sample_count']} 条光谱（shift_data / cosmic_data）",
                         state="complete",
                         expanded=False,
                     )

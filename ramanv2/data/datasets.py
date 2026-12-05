@@ -27,6 +27,23 @@ from ramanv2.data.hierarchy_spec import HierarchySpec, build_projected_hierarchy
 
 DATASET_CONFIG_FILE_NAME = "dataset.json"
 DATASET_RAW_DIR_NAME = "raw_data"
+# 数据集根目录下由流水线、训练与推理管理的保留子目录，不作为可选补充目录列出。
+DATASET_RESERVED_SUBDIR_NAMES = frozenset(
+    {
+        DATASET_RAW_DIR_NAME,
+        "cosmic_data",
+        "shift_data",
+        "init",
+        "init_test",
+        "train",
+        "test",
+        "fig_init",
+        "fig_train",
+        "inference_data",
+        "analysis_delete",
+        PIPELINE_DIR_NAME,
+    }
+)
 @dataclass(frozen=True)
 class DatasetSpec:
     """一个可独立维护的数据集及其目录布局。"""
@@ -304,6 +321,12 @@ def _build_spec(
         or any(not isinstance(source, str) or not source.strip() for source in default_test_folders)
     ):
         raise ValueError(f"dataset.json.default_test_folders 必须是来源文件夹字符串列表：{directory}")
+    configured_supplement = config.get("supplement_dir")
+    supplement_dir = (
+        str(configured_supplement).strip() or None
+        if isinstance(configured_supplement, str)
+        else None
+    )
     return DatasetSpec(
         dataset_id=dataset_id,
         display_name=str(config.get("display_name", "")).strip() or dataset_id,
@@ -312,7 +335,7 @@ def _build_spec(
         bad_bands=bad_bands,
         hierarchy=hierarchy,
         is_default=bool(config.get("default", False)),
-        supplement_dir="extra_data" if (directory / "extra_data").is_dir() else None,
+        supplement_dir=supplement_dir,
         taxonomy_path=taxonomy_path,
         taxonomy_mapping=mapping,
         cosmic_removal=cosmic_removal,
