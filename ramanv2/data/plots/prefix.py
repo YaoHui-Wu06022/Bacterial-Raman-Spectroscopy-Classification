@@ -6,7 +6,6 @@ import csv
 import hashlib
 import os
 import shutil
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -202,6 +201,15 @@ def _scatter_valid_segment(
     return curve
 
 
+def _column_nanmedian(matrix: np.ndarray) -> np.ndarray:
+    """逐列取中位数；整列无有效值时保留 NaN，避免 nanmedian 的全 NaN 警告。"""
+    medians = np.full(matrix.shape[1], np.nan, dtype=np.float32)
+    valid_columns = ~np.isnan(matrix).all(axis=0)
+    if valid_columns.any():
+        medians[valid_columns] = np.nanmedian(matrix[:, valid_columns], axis=0)
+    return medians
+
+
 def build_folder_median_curves(
     folder_dir: Path,
     axis: np.ndarray,
@@ -274,12 +282,10 @@ def build_folder_median_curves(
         )
     if not raw_curves:
         return None
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        curves = tuple(
-            np.nanmedian(np.vstack(curves), axis=0).astype(np.float32, copy=False)
-            for curves in (raw_curves, norm_curves, minmax_curves)
-        )
+    curves = tuple(
+        _column_nanmedian(np.vstack(curves))
+        for curves in (raw_curves, norm_curves, minmax_curves)
+    )
     if cache_path is not None:
         _write_folder_median_cache(cache_path, curves)
     return curves
