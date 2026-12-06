@@ -156,7 +156,7 @@ def write_band_heatmap(
     wavenumbers: np.ndarray,
 ) -> None:
     """以类别为行、波数为列的归因热图，便于横向比较各类关注的波段。"""
-    figure, axis = plt.subplots(figsize=(12, max(2.4, len(class_names) * 0.6)))
+    figure, axis = plt.subplots(figsize=(8, max(2.4, 0.24 * (len(class_names) + 1))))
     image = axis.imshow(
         values,
         aspect="auto",
@@ -177,7 +177,7 @@ def write_band_heatmap(
     colorbar.set_label("Importance (normalized)")
     colorbar.ax.tick_params(labelsize=8)
     figure.tight_layout()
-    figure.savefig(output_path, dpi=300)
+    figure.savefig(output_path, dpi=450)
     plt.close(figure)
 
 
