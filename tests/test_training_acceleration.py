@@ -18,7 +18,6 @@ from ramanv2.common import device as device_module
 from ramanv2.common.device import resolve_amp_dtype
 from ramanv2.core.config import build_config
 from ramanv2.core.input_spec import build_input_spec
-from ramanv2.experiments.snapshot import assert_shared_compatible, load_run_snapshot, write_yaml_dict
 from ramanv2.modeling.factory import build_model
 from ramanv2.modeling.model_spec import build_model_spec
 from ramanv2.training.checkpoint import TrainingState
@@ -129,15 +128,9 @@ def test_zero_sync_losses_and_ema_match_legacy_path() -> None:
     assert float(state.ema_class_ce[0]) != 1.0
 
 
-def test_compile_use_config_snapshot_and_routing(tmp_path: Path, monkeypatch) -> None:
-    """compile_use 全局默认关闭、仅 BID ref 开启、旧快照兼容，且双塔编译不污染权重键名。"""
-    default_config = build_config({})
-    assert default_config.execution.compile_use is False
-    assert build_execution_spec(default_config.execution).compile_enable is False
-
-    enabled_config = build_config({"compile_use": True})
-    assert enabled_config.execution.compile_use is True
-    assert build_execution_spec(enabled_config.execution).compile_enable is True
+def test_compile_defaults_and_routing(monkeypatch) -> None:
+    """compile_use 全局默认关闭、仅 BID ref 开启，且双塔编译保留原权重键名。"""
+    assert build_execution_spec(build_config().execution).compile_enable is False
 
     bid_ref = build_bid_config("ref")
     bid_finetune = build_bid_config("finetune")
@@ -148,18 +141,9 @@ def test_compile_use_config_snapshot_and_routing(tmp_path: Path, monkeypatch) ->
         assert (bid_config.training.align_start, bid_config.training.align_end) == (6, 18)
         assert (bid_config.training.supcon_start, bid_config.training.supcon_end) == (10, 22)
 
-    # 模拟不含训练编译和 IG 精度开关的旧快照。
-    legacy_values = default_config.to_dict()
-    legacy_values.pop("compile_use")
-    legacy_values.pop("ig_amp_use")
-    write_yaml_dict(tmp_path / "shared_config.yaml", legacy_values)
-    loaded = load_run_snapshot(tmp_path)
-    assert loaded.execution.compile_use is False
-    assert loaded.analysis.ig_amp_use is False
-    assert_shared_compatible(default_config, legacy_values)
-
     # 双塔与单塔编译路由：CPU 自动跳过，CUDA+Triton 编译目标正确且原始模型无 _orig_mod 污染。
     dual_config = build_config({"dual_view_use": True, "compile_use": True})
+    assert build_execution_spec(dual_config.execution).compile_enable is True
     dual_model = build_model(3, build_model_spec(dual_config.model, build_input_spec(dual_config.input)))
     single_config = build_config({"dual_view_use": False, "compile_use": True})
     single_model = build_model(3, build_model_spec(single_config.model, build_input_spec(single_config.input)))

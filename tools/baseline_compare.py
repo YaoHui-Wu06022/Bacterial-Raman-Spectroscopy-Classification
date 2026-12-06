@@ -1,9 +1,10 @@
-"""从病原菌 init 数据随机抽 10 条光谱，分别用多项式、AsLS、SNIP、滚动球估计基线。"""
+"""生成 PPT 用的多方法基线对比图和多谱 AsLS 拟合图。"""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import matplotlib
 
@@ -15,15 +16,23 @@ from scipy.ndimage import grey_dilation, grey_erosion
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from ramanv2.data.arc_data import read_arc_data  # noqa: E402
+from ramanv2.common.file_ops import publish_files  # noqa: E402
 from ramanv2.common.plotting import save_figure  # noqa: E402
+from ramanv2.core.config import resolve_build_config  # noqa: E402
+from ramanv2.data.arc_data import read_arc_data  # noqa: E402
 from ramanv2.spectra.bad_bands import build_valid_mask  # noqa: E402
-from ramanv2.spectra.preprocess import estimate_baseline  # noqa: E402
+from ramanv2.spectra.preprocess import estimate_baseline, fit_baseline_spectrum  # noqa: E402
 
 DATASET_DIR = REPO_ROOT / "dataset" / "病原菌" / "init"
-OUTPUT_DIR = REPO_ROOT / "output" / "baseline_inspection" / "random10"
-SAMPLE_COUNT = 10
-SAMPLE_SEED = 42
+# 这条谱同时呈现低波数段的宽背景与中高波数的峰群，适合比较拟合差异。
+SAMPLE_PATH = DATASET_DIR / "Escherichia" / "EC20240511_01" / "cell19_Area01_000.arc_data"
+OUTPUT_PATH = REPO_ROOT / "output" / "ppt_fig" / "基线对比" / "baseline_comparison.png"
+ASLS_OUTPUT_PATH = OUTPUT_PATH.with_name("asls_baseline_examples.png")
+ASLS_SAMPLE_PATHS = (
+    SAMPLE_PATH,
+    DATASET_DIR / "Klebsiella" / "KP20240511_01" / "cell8_Area01_000.arc_data",
+    DATASET_DIR / "Staphylococcus" / "SCA20240108_01" / "cell13_Area01_000.arc_data",
+)
 
 BAD_BANDS = ((900.0, 940.0),)
 BASELINE_LAMBDA = 1e5
@@ -95,16 +104,6 @@ def bridge_bad_bands(values, valid_mask):
     return fitted
 
 
-def sample_spectra(count, seed):
-    """在所有 init 光谱中按固定种子均匀抽样，返回排序后的路径列表。"""
-    paths = sorted(DATASET_DIR.rglob("*.arc_data"))
-    if len(paths) < count:
-        raise ValueError(f"init 光谱数 {len(paths)} 少于抽样数 {count}")
-    rng = np.random.default_rng(seed)
-    picked = rng.choice(len(paths), size=count, replace=False)
-    return [paths[index] for index in sorted(picked)]
-
-
 def compute_baseline(method, fit_input, valid_mask):
     """按方法名计算基线：前三种走包内 estimate_baseline，几何类走本脚本实现。"""
     if method in {"poly", "asls", "airpls"}:
@@ -124,7 +123,7 @@ def compute_baseline(method, fit_input, valid_mask):
 
 
 def build_figure(sample_path, output_path):
-    """绘制单条光谱与各方法的拟合基线；图例只保留方法名。"""
+    """在同一坐标轴叠绘原谱与各方法的拟合基线。"""
     wavenumbers, intensity = read_arc_data(sample_path)
     values = intensity.astype(np.float64)
     valid_mask = build_valid_mask(wavenumbers, BAD_BANDS)
@@ -132,7 +131,7 @@ def build_figure(sample_path, output_path):
 
     figure, panel = plt.subplots(figsize=FIGURE_SIZE)
     spectrum_display = np.where(valid_mask, values, np.nan)
-    panel.plot(wavenumbers, spectrum_display, color=RAW_COLOR, linewidth=RAW_WIDTH)
+    panel.plot(wavenumbers, spectrum_display, color=RAW_COLOR, linewidth=RAW_WIDTH, label="Raw spectrum")
     for label, method, color in METHODS:
         baseline = compute_baseline(method, fit_input, valid_mask)
         display = np.where(valid_mask, baseline, np.nan)
@@ -144,8 +143,11 @@ def build_figure(sample_path, output_path):
         min(X_LIMITS[1], float(wavenumbers.max())),
     )
     panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=LABEL_SIZE)
-    panel.set_ylabel("intensity", fontsize=LABEL_SIZE)
-    panel.legend(fontsize=TICK_SIZE, frameon=False)
+    panel.set_ylabel("Intensity", fontsize=LABEL_SIZE)
+    panel.legend(
+        loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=6,
+        columnspacing=1.1, fontsize=TICK_SIZE, frameon=False,
+    )
     panel.grid(True, color=GRID_COLOR, linewidth=0.8)
     panel.tick_params(labelsize=TICK_SIZE)
     for spine in panel.spines.values():
@@ -156,14 +158,47 @@ def build_figure(sample_path, output_path):
     return output_path
 
 
+def build_asls_examples_figure(output_path):
+    """并排展示不同实测谱的原始强度与 AsLS 拟合基线。"""
+    config = resolve_build_config()
+    fit_min, fit_max = config.baseline_fit_min, config.baseline_fit_max
+    figure, panels = plt.subplots(1, len(ASLS_SAMPLE_PATHS), sharex=True, figsize=(13.0, 4.5))
+    for panel, sample_path in zip(panels, ASLS_SAMPLE_PATHS):
+        wavenumbers, intensity = read_arc_data(sample_path)
+        axis, _, baseline = fit_baseline_spectrum(
+            wavenumbers,
+            intensity,
+            bad_bands=(),
+            baseline_fit_min=fit_min,
+            baseline_fit_max=fit_max,
+            baseline_lam=config.baseline_lam,
+            baseline_asls_p=config.baseline_asls_p,
+            baseline_max_iter=config.baseline_max_iter,
+            baseline_method="AsLS",
+        )
+        fit_mask = (wavenumbers >= fit_min) & (wavenumbers <= fit_max)
+        panel.plot(axis, intensity[fit_mask], color=RAW_COLOR, linewidth=RAW_WIDTH)
+        panel.plot(axis, baseline, color="#E08214", linewidth=METHOD_WIDTH)
+        panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=LABEL_SIZE)
+        panel.set_xlim(fit_min, fit_max)
+        panel.grid(True, color=GRID_COLOR, linewidth=0.8)
+        panel.tick_params(labelsize=TICK_SIZE)
+    panels[0].set_ylabel("Intensity", fontsize=LABEL_SIZE)
+    save_figure(figure, output_path, dpi=FIGURE_DPI)
+    return output_path
+
+
 def main():
-    samples = sample_spectra(SAMPLE_COUNT, SAMPLE_SEED)
-    print(f"seed={SAMPLE_SEED} count={SAMPLE_COUNT} dataset={DATASET_DIR}")
-    for index, sample_path in enumerate(samples, start=1):
-        genus, folder = sample_path.relative_to(DATASET_DIR).parts[:2]
-        name = f"{index:02d}_{genus}_{folder}_{sample_path.stem}.png"
-        target = build_figure(sample_path, OUTPUT_DIR / name)
-        print(f"{index:02d} {sample_path.relative_to(DATASET_DIR)} -> {target}")
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=OUTPUT_PATH.parent) as temporary:
+        staging = Path(temporary)
+        outputs = {
+            OUTPUT_PATH: build_figure(SAMPLE_PATH, staging / OUTPUT_PATH.name),
+            ASLS_OUTPUT_PATH: build_asls_examples_figure(staging / ASLS_OUTPUT_PATH.name),
+        }
+        publish_files(outputs)
+    for output in outputs:
+        print(output)
 
 
 if __name__ == "__main__":

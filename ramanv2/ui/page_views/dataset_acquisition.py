@@ -623,7 +623,8 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
     input_config = InputConfig(bad_bands=context.bad_bands)
     st.subheader("生成训练集与独立测试集")
     st.caption(
-        f"{profile.root_init} → {profile.root_train_clean}，{profile.root_init_test} → {profile.root_test}。"
+        f"{profile.root_init} → {profile.root_train_clean}（同步更新 {profile.root_train_fig}），"
+        f"{profile.root_init_test} → {profile.root_test}。"
         f"预处理区间 {input_config.cut_min:g}–{input_config.cut_max:g} cm⁻¹，"
         f"插值网格 {input_config.target_points} 点。"
     )
@@ -639,7 +640,8 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
                 builder(profile, base_dir, input_config=input_config, hierarchy=context.hierarchy)
             invalidate_ui_cache(*INVALIDATE_TRAINING)
             count = count_arc_data(base_dir / target, recursive=True)
-            st.success(f"已写入 {target}，共 {count} 条光谱。")
+            extra = f"，已同步更新 {profile.root_train_fig}" if target == profile.root_train_clean else ""
+            st.success(f"已写入 {target}，共 {count} 条光谱{extra}。")
         except UI_ACTION_ERRORS as error:
             render_action_error(label, error)
 

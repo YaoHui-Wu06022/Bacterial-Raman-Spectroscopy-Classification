@@ -113,7 +113,7 @@ def test_full_init_failure_keeps_previous_directories_and_database(init_paths, m
 
 
 def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
-    spec, state, state_path, plan, selection = init_paths
+    spec, state, state_path, _, selection = init_paths
     mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"A": {"genus": "G", "prefix": "A"}, "B": {"genus": "G", "prefix": "B"}})
     axis = np.linspace(400, 1800, 16)
     custom_root = spec.dataset_dir / "custom_batch"
@@ -125,18 +125,18 @@ def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
     candidates = supplement.list_supplement_candidate_dirs(spec.dataset_dir)
     assert candidates == (custom_root.resolve(),)
 
-    # 先带计划写入补充目录，再默认不选补充目录重建，验证不报错且旧补充目录被移除。
     report_with = supplement.run_full_init(
-        spec, state, state_path, mapping, selected_test_folders=selection, plan=plan,
+        spec, state, state_path, mapping, selected_test_folders=selection, supplement_roots=[custom_root],
     )
-    old_extra = spec.init_dir / "G" / "A20230101_01"
-    assert old_extra.is_dir()
-    assert report_with["supplement"]["file_count"] == 1
+    published = spec.init_dir / "G" / "A20230101_02"
+    assert (published / "cell1.arc_data").is_file()
+    assert report_with["supplement"]["folder_count"] == report_with["supplement"]["file_count"] == 1
+    assert report_with["count"]["file_count"] == 2
 
     report_default = supplement.run_full_init(
         spec, state, state_path, mapping, selected_test_folders=selection,
     )
-    assert not old_extra.exists()
+    assert not published.exists()
     assert report_default["supplement"] == {
         "status": "ready",
         "folder_count": 0,
@@ -145,15 +145,6 @@ def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
     }
     assert report_default["count"]["file_count"] == 1
     assert report_default["test_files"] == 1
-
-    # 显式传入任意自定义补充目录时正常并入。
-    report_custom = supplement.run_full_init(
-        spec, state, state_path, mapping, selected_test_folders=selection, supplement_roots=[custom_root],
-    )
-    assert (spec.init_dir / "G" / "A20230101_02").is_dir()
-    assert report_custom["supplement"]["folder_count"] == 1
-    assert report_custom["supplement"]["file_count"] == 1
-    assert report_custom["count"]["file_count"] == 2
 
 
 def test_flat_init_accepts_selected_supplement_and_defaults_to_shift_only(init_paths):
@@ -257,3 +248,122 @@ def test_source_suffix_numbering_stays_stable_after_deleting_01(tmp_path):
     assert not (spec.init_dir / "G" / "A20240101_01").exists()
     assert (spec.init_dir / "G" / "A20240101_02").is_dir()
     assert (spec.init_dir / "G" / "A20240102_01").is_dir()
+
+
+def test_build_train_and_standalone_plot_use_summary_layout(tmp_path, monkeypatch):
+    from ramanv2.core.config import DataBuildConfig, InputConfig
+    from ramanv2.data.builders import train_test
+    from ramanv2.data.plots.train import plot_train
+    from ramanv2.data.profiles import DatasetProfile
+
+    axis = np.linspace(380.0, 1820.0, 64)
+    profile = DatasetProfile("SAMPLE", "SAMPLE", "SAMPLE", "sample")
+    build_cfg = DataBuildConfig(min_samples_per_class=2)
+    input_cfg = InputConfig(target_points=32, bad_bands=())
+    monkeypatch.setattr(train_test, "_resolve_build_worker_count", lambda: 1)
+
+    # 1) 双层数据集：build_train 自动生成 fig_train 及 _summary/{parent,parent_summary,class_summary}
+    hier_root = tmp_path / "hier"
+    hierarchy = HierarchySpec(
+        (HierarchyLevel("level_1", "属", True), HierarchyLevel("level_2", "种", False)),
+        {"level_1": {"AA": "G1", "BB": "G2"}, "level_2": {"AA": "AA", "BB": "BB"}},
+        explicit=True,
+    )
+    for rel in ("G1/AA20240101_01", "G2/BB20240101_01"):
+        for index in range(2):
+            write_arc_data(
+                hier_root / "init" / rel / f"cell{index}.arc_data",
+                axis,
+                100.0 + 10.0 * np.sin(axis / 120.0 + index),
+            )
+    train_test.build_train(profile, hier_root, build_cfg, input_cfg, hierarchy=hierarchy)
+    fig_dir = hier_root / "fig_train"
+    assert {path.relative_to(fig_dir).as_posix() for path in fig_dir.rglob("*.png")} == {
+        "G1/AA.png", "G2/BB.png", "_summary/parent/G1.png", "_summary/parent/G2.png",
+        "_summary/parent_summary.png", "_summary/class_summary.png",
+    }
+
+    # 2) 单层数据集：仅生成类别图和 _summary/class_summary.png，无 parent 目录
+    flat_root = tmp_path / "flat"
+    for rel in ("AA/AA20240101_01", "BB/BB20240101_01"):
+        for index in range(2):
+            write_arc_data(
+                flat_root / "init" / rel / f"cell{index}.arc_data",
+                axis,
+                100.0 + 10.0 * np.cos(axis / 120.0 + index),
+            )
+    flat = HierarchySpec.flat()
+    train_test.build_train(profile, flat_root, build_cfg, input_cfg, hierarchy=flat, plot_enable=False)
+    assert not (flat_root / profile.root_train_fig).exists()
+    flat_fig = plot_train(profile, flat_root, input_cfg, hierarchy=flat)
+    assert {path.relative_to(flat_fig).as_posix() for path in flat_fig.rglob("*.png")} == {
+        "AA.png", "BB.png", "_summary/class_summary.png",
+    }
+
+
+def test_train_plot_canvas_includes_quantiles_after_reuse(tmp_path):
+    from matplotlib import pyplot as plt
+    from ramanv2.data.plots import train
+
+    axis = np.linspace(400.0, 1800.0, 32)
+    values = np.sin(axis / 120)
+    config = train.TrainPlotConfig(norm_method="none", bad_bands=((900.0, 940.0),))
+    canvas = train._create_mean_plot_canvas(config)
+    try:
+        for index, amplitude in enumerate((100.0, 1.0)):
+            spectra = amplitude * np.stack((values, -values))
+            _, _, _, lower, upper = train._prepare_plot_data(axis, spectra, config)
+            train._render_mean_plot_canvas(canvas, tmp_path / f"{index}.png", axis, spectra, "AA", config)
+            y_min, y_max = canvas["axis"].get_ylim()
+            assert y_min <= np.nanmin(lower) and np.nanmax(upper) <= y_max
+            assert y_max - y_min < 3 * amplitude
+    finally:
+        plt.close(canvas["figure"])
+
+
+@pytest.mark.parametrize("failure", ["draw", "publish"])
+def test_train_and_figures_keep_previous_version_on_failure(tmp_path, monkeypatch, failure):
+    from ramanv2.common import file_ops
+    from ramanv2.core.config import DataBuildConfig, InputConfig
+    from ramanv2.data.builders import train_test
+    from ramanv2.data.plots import train
+    from ramanv2.data.profiles import DatasetProfile
+
+    profile = DatasetProfile("SAMPLE", "Sample")
+    train_dir = tmp_path / profile.root_train_clean
+    fig_dir = tmp_path / profile.root_train_fig
+    for directory in (train_dir, fig_dir):
+        directory.mkdir()
+        (directory / "previous.txt").write_text(directory.name, encoding="utf-8")
+    axis = np.linspace(380.0, 1820.0, 64)
+    write_arc_data(
+        tmp_path / "init" / "AA" / "AA20240101_01" / "cell1.arc_data",
+        axis,
+        100.0 + 10.0 * np.sin(axis / 120.0),
+    )
+    monkeypatch.setattr(train_test, "_resolve_build_worker_count", lambda: 1)
+    if failure == "draw":
+        def fail_drawing(*args, **kwargs):
+            raise OSError("forced drawing failure")
+
+        monkeypatch.setattr(train, "_render_mean_plot_canvas", fail_drawing)
+    else:
+        rename_directory = file_ops.rename_directory
+
+        def fail_publishing(source, target):
+            if target == fig_dir and (source / "_summary").is_dir():
+                raise OSError("forced publication failure")
+            return rename_directory(source, target)
+
+        monkeypatch.setattr(file_ops, "rename_directory", fail_publishing)
+
+    with pytest.raises(OSError, match="forced"):
+        train_test.build_train(
+            profile, tmp_path, DataBuildConfig(min_samples_per_class=1),
+            InputConfig(target_points=32, bad_bands=()), hierarchy=HierarchySpec.flat(),
+        )
+
+    for directory in (train_dir, fig_dir):
+        assert (directory / "previous.txt").read_text(encoding="utf-8") == directory.name
+        assert [path.name for path in directory.iterdir()] == ["previous.txt"]
+    assert not list(tmp_path.glob(".*.tmp"))

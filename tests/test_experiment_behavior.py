@@ -18,21 +18,21 @@ from ramanv2.experiments.split import save_split_files
 from ramanv2.training.split import build_split_indices
 
 
-def build_experiment_fixture(tmp_path, hierarchical):
+def test_saved_hierarchical_experiment_predicts_and_writes_report(tmp_path):
+    from ramanv2.analysis.interpret import build_slot_task
+    from ramanv2.common.file_ops import read_json
+    from ramanv2.inference.independent import run_independent_inference
+
     train_dir = tmp_path / "\u5149\u8c31"
-    experiment_dir = tmp_path / "experiment"
-    hierarchy = HierarchySpec.flat()
-    groups = ("A", "B", "C")
-    if hierarchical:
-        hierarchy = HierarchySpec(
-            (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
-            {},
-            explicit=True,
-        )
-        groups = ("A/AA", "A/AB", "B/BA")
+    experiment = tmp_path / "experiment"
+    hierarchy = HierarchySpec(
+        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
+        {},
+        explicit=True,
+    )
     axis = np.linspace(400, 1800, 32)
     intensity = np.arange(32, dtype=np.float32)
-    for group in groups:
+    for group in ("A/AA", "A/AB", "B/BA"):
         for number in range(1, 5):
             write_arc_data(train_dir / group / f"cell{number}.arc_data", axis, intensity + number)
 
@@ -43,9 +43,9 @@ def build_experiment_fixture(tmp_path, hierarchical):
              backbone_type="direct", encoder_type="none", transformer_dim=8)
     )
     spec = build_model_spec(config.model, build_input_spec(config.input))
-    open_experiment_context(experiment_dir, config)
+    open_experiment_context(experiment, config)
     train, validation = build_split_indices(index, 0.5, 42)
-    save_split_files(index, train, validation, experiment_dir)
+    save_split_files(index, train, validation, experiment)
 
     level = index.level_names[-1]
     model = build_model(3, spec)
@@ -53,16 +53,9 @@ def build_experiment_fixture(tmp_path, hierarchical):
         for parameter in model.parameters():
             parameter.zero_()
         model.head.bias[-1] = 1
-    torch.save(model.state_dict(), experiment_dir / "model.pt")
+    torch.save(model.state_dict(), experiment / "model.pt")
     meta = build_hierarchy_meta(hierarchy, index.get_class_names(level), trained=True)
-    write_hierarchy_meta(experiment_dir / "hierarchy_meta.json", meta)
-    return experiment_dir, train_dir, intensity, train, validation
-
-
-def test_saved_hierarchical_experiment_and_predictor(tmp_path):
-    from ramanv2.analysis.interpret import build_slot_task
-
-    experiment, train_dir, intensity, train, validation = build_experiment_fixture(tmp_path, True)
+    write_hierarchy_meta(experiment / "hierarchy_meta.json", meta)
     context = load_experiment_data_context(experiment, train_dir)
     assert context.dataset_index.get_class_names("level_1") == ["A", "B"]
     np.testing.assert_array_equal(context.train_indices, train)
@@ -82,16 +75,9 @@ def test_saved_hierarchical_experiment_and_predictor(tmp_path):
     assert task.level_name == "level_2"
     assert task.class_ids == (0, 1, 2)
     assert len(task.train_indices) == len(task.validation_indices) == 6
-
-
-def test_independent_inference_maps_parent_from_global_model(tmp_path):
-    from ramanv2.common.file_ops import read_json
-    from ramanv2.inference.independent import run_independent_inference
-
-    experiment, _, intensity, _, _ = build_experiment_fixture(tmp_path, True)
     test_dir = tmp_path / "test"
     for prefix in ("AA", "AB", "BA"):
-        write_arc_data(test_dir / prefix / "cell1.arc_data", np.linspace(400, 1800, 32), intensity)
+        write_arc_data(test_dir / prefix / "cell1.arc_data", axis, intensity)
     result = run_independent_inference(experiment, device="cpu", input_dir=test_dir)
     assert result == experiment / "test_result/inference_result"
     summary = read_json(result / "summary.json")

@@ -14,13 +14,14 @@ import numpy as np
 from ramanv2.common.paths import resolve_path
 from ramanv2.core.config import InputConfig
 from ramanv2.data.hierarchy_spec import HierarchySpec
+from ramanv2.data.plots.train import render_train_plots
 from ramanv2.spectra.axis import build_wn_ref
 from ramanv2.spectra.preprocess import preprocess_single_spectrum
 
 from ramanv2.core.config import DataBuildConfig, resolve_build_config
 from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.data.arc_data import iter_arc_dirs, read_arc_data, write_arc_data
-from ramanv2.common.file_ops import create_temporary_path, publish_directory
+from ramanv2.common.file_ops import create_temporary_path, publish_directories, publish_directory
 
 
 
@@ -171,8 +172,9 @@ def build_train(
     reference_wavenumbers: np.ndarray | None = None,
     *,
     hierarchy: HierarchySpec,
+    plot_enable: bool = True,
 ):
-    """从 init 构建 train；hierarchy 存在时按显式层级合并类别。"""
+    """从 init 构建训练集，默认将 train 和 fig_train 一并发布。"""
     config = resolve_build_config(config)
     base_dir = Path(base_dir)
     input_path = resolve_path(profile.root_init, base_dir)
@@ -183,6 +185,7 @@ def build_train(
     if temp_output.exists():
         raise FileExistsError("随机生成的临时构建路径已存在，请重试")
     temp_output.mkdir(parents=True)
+    staged_dirs = {output_path: temp_output}
     merged = {}
     try:
         worker_count = _resolve_build_worker_count()
@@ -199,22 +202,37 @@ def build_train(
             merged.setdefault(target_relative.as_posix(), []).extend(renamed_samples)
 
         built_groups = 0
+        plot_groups: list[tuple[tuple[str, ...], np.ndarray, np.ndarray]] = []
         for relative_text, samples in sorted(merged.items()):
             if len(samples) < config.min_samples_per_class:
                 continue
             _write_group(temp_output, Path(relative_text), samples)
+            if plot_enable:
+                parts = tuple(Path(relative_text).parts)
+                wavenumbers = np.asarray(samples[0][1], dtype=np.float64)
+                spectra = np.vstack([np.asarray(intensities, dtype=np.float64) for _, _, intensities in samples])
+                plot_groups.append((parts, wavenumbers, spectra))
             built_groups += 1
 
         if built_groups == 0:
             raise RuntimeError("训练集构建未生成任何类别，拒绝发布空产物")
-        publish_directory(temp_output, output_path)
-    except Exception:
-        shutil.rmtree(temp_output, ignore_errors=True)
-        raise
+        if plot_enable:
+            figure_path = resolve_path(profile.root_train_fig, base_dir)
+            temp_figure = create_temporary_path(figure_path)
+            temp_figure.mkdir(parents=True, exist_ok=False)
+            staged_dirs[figure_path] = temp_figure
+            render_train_plots(plot_groups, temp_figure, input_config, hierarchy=hierarchy)
+        with publish_directories(staged_dirs):
+            pass
+    finally:
+        for staged_dir in staged_dirs.values():
+            shutil.rmtree(staged_dir, ignore_errors=True)
 
     print("\nTraining dataset preprocessing finished:")
     print(f"- Final train spectra: {output_path}")
     print(f"- Groups built: {built_groups}")
+    if plot_enable:
+        print(f"训练审图已生成：{figure_path}")
 
 
 def build_test(

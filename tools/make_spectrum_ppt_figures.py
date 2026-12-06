@@ -20,7 +20,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from ramanv2.data.arc_data import read_arc_data  # noqa: E402
-from ramanv2.data.datasets import load_dataset_config  # noqa: E402
 from ramanv2.core.config import build_config, resolve_build_config  # noqa: E402
 from ramanv2.core.input_spec import build_input_spec  # noqa: E402
 from ramanv2.common.plotting import (  # noqa: E402
@@ -45,7 +44,7 @@ from ramanv2.data.runtime.augmentation import (  # noqa: E402
 
 DEFAULT_DATASET_DIR = REPO_ROOT / "dataset" / "病原菌"
 DEFAULT_SAMPLE = "Klebsiella/KP20240511_01/cell8_Area01_000.arc_data"
-DEFAULT_OUT_DIR = REPO_ROOT / "output" / "ppt_fig"
+DEFAULT_OUT_DIR = REPO_ROOT / "output" / "ppt_fig" / "光谱预处理"
 LEGACY_FIGURE_NAMES = ("05_normalized.png", "06_model_input.png")
 
 # 本套 PPT 光谱图配色：主线跟模板蓝，基线与增强线用非主色对比。
@@ -62,7 +61,7 @@ PLOT_AUG_GAIN_COLOR = "#B84A62"
 PLOT_ZERO_COLOR = "#91979E"
 PLOT_FAINT_COLOR = "#A8B0BA"
 
-CHANNEL_OFFSET = 4.0
+CHANNEL_OFFSETS = (0.0, 4.0, 11.0)
 # 示意图为看清差异放大了增强幅度；训练仍使用模块默认参数。
 SCHEMATIC_GAIN_STD = 0.30
 SCHEMATIC_SHIFT_MAX_CM = 18.0
@@ -100,10 +99,9 @@ def _load_date_affine(dataset_dir: Path, sample_id: str) -> tuple[float, float]:
 
 
 def build_stage_figures(dataset_dir: Path, sample_id: str, out_dir: Path) -> list[Path]:
-    """按当前数据集与训练配置生成 PPT 各阶段的图。"""
+    """按默认预处理参数生成 PPT 各阶段的图，演示时视为无坏段。"""
     wavenumbers, raw = read_arc_data(dataset_dir / "init" / sample_id)
-    dataset_config = load_dataset_config(dataset_dir)
-    input_config = build_config({"bad_bands": dataset_config.get("bad_bands", ())}).input
+    input_config = build_config({"bad_bands": ()}).input
     build_settings = resolve_build_config(None)
     input_spec = build_input_spec(input_config)
     bad_bands = input_config.bad_bands
@@ -236,8 +234,8 @@ def build_stage_figures(dataset_dir: Path, sample_id: str, out_dir: Path) -> lis
 
     fig, ax = _new_figure()
     colors = (PLOT_INPUT_RAW_COLOR, PLOT_INPUT_SMOOTH_COLOR, PLOT_INPUT_D1_COLOR)
-    for index, (values, color) in enumerate(zip(channels, colors)):
-        plot_with_bad_band_breaks(ax, axis, values + index * CHANNEL_OFFSET, bad_bands, color=color, linewidth=2)
+    for values, color, offset in zip(channels, colors, CHANNEL_OFFSETS):
+        plot_with_bad_band_breaks(ax, axis, values + offset, bad_bands, color=color, linewidth=2)
     ax.set_xlim(cut_min, cut_max)
     path = out_dir / "07_model_input.png"
     _save(fig, path)

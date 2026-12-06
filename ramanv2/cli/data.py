@@ -95,6 +95,6 @@ def run_command(args: argparse.Namespace) -> int:
     if args.command == "plot":
         from ramanv2.data.plots.train import plot_train
 
-        plot_train(profile, dataset_dir, InputConfig(bad_bands=spec.bad_bands))
+        plot_train(profile, dataset_dir, InputConfig(bad_bands=spec.bad_bands), hierarchy=selection.hierarchy)
         return 0
     raise RuntimeError(f"未知 data 命令：{args.command}")

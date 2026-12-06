@@ -58,16 +58,18 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     validate_model_input(dual_model_spec, dual_input_spec)
     assert isinstance(build_model(4, dual_model_spec), DualViewRamanClassifier)
 
-    # 旧快照缺少 head_dropout 与 dual_view_use 时按历史默认（0.0 / False）恢复并兼容校验。
+    # 一份旧快照覆盖训练、模型和归因新增配置的默认值。
     legacy_values = build_config({"dual_view_use": False}).to_dict()
-    legacy_values.pop("head_dropout")
-    legacy_values.pop("dual_view_use")
+    for key in ("head_dropout", "dual_view_use", "compile_use", "ig_amp_use"):
+        legacy_values.pop(key)
     legacy_values["source_balanced_sampling_use"] = True
     legacy_values["parent_loss_weight"] = 0.0
     write_yaml_dict(tmp_path / SHARED_CONFIG_NAME, legacy_values)
     restored = load_run_snapshot(tmp_path)
     assert restored.model.head_dropout == 0.0
     assert restored.input.dual_view_use is False
+    assert restored.execution.compile_use is False
+    assert restored.analysis.ig_amp_use is False
     assert_shared_compatible(restored, legacy_values)
 
 
@@ -180,6 +182,7 @@ def test_dual_view_end_to_end_training_eval_inference_and_analysis(tmp_path):
     ig_result = compute_integrated_gradients(model, dummy_inputs, dummy_labels, 6, 4, 2, 3)
     assert ig_result.channel_importance.shape == (3,)
     assert np.isfinite(ig_result.channel_importance).all()
+    assert all(parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
     layer_scores = compute_layer_attribution(model, dummy_inputs, dummy_labels)
     merged = merge_layer_attribution_scores(layer_scores)
     assert "intensity.stem" in merged and "derivative.stem" in merged
@@ -197,8 +200,4 @@ def test_dual_view_end_to_end_training_eval_inference_and_analysis(tmp_path):
     ref_attr = (dummy_inputs - baseline) * ref_grad / 4.0
     ref_channel = ref_attr.abs().mean(dim=2).mean(dim=0).numpy()
     ref_channel /= ref_channel.sum() + 1e-8
-    model.zero_grad(set_to_none=True)
-    fast_ig = compute_integrated_gradients(model, dummy_inputs, dummy_labels, 6, 4, 2, 3)
-    np.testing.assert_allclose(fast_ig.channel_importance, ref_channel, rtol=1e-4, atol=1e-5)
-    assert all(parameter.requires_grad for parameter in model.parameters())
-    assert all(parameter.grad is None for parameter in model.parameters())
+    np.testing.assert_allclose(ig_result.channel_importance, ref_channel, rtol=1e-4, atol=1e-5)
