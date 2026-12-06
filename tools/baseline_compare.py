@@ -45,6 +45,9 @@ BALL_VERTICAL_FRACTION = 0.5
 X_LIMITS = (200.0, 2000.0)
 FIGURE_SIZE = (11.0, 6.0)
 FIGURE_DPI = 140
+ASLS_FIGURE_SIZE = (13.5, 4.2)
+ASLS_FIGURE_DPI = 130
+ASLS_TEXT_SIZE = 10
 RAW_COLOR = "#4C72B0"
 RAW_WIDTH = 1.0
 METHODS = (
@@ -162,7 +165,7 @@ def build_asls_examples_figure(output_path):
     """并排展示不同实测谱的原始强度与 AsLS 拟合基线。"""
     config = resolve_build_config()
     fit_min, fit_max = config.baseline_fit_min, config.baseline_fit_max
-    figure, panels = plt.subplots(1, len(ASLS_SAMPLE_PATHS), sharex=True, figsize=(13.0, 4.5))
+    figure, panels = plt.subplots(1, len(ASLS_SAMPLE_PATHS), sharex=True, figsize=ASLS_FIGURE_SIZE)
     for panel, sample_path in zip(panels, ASLS_SAMPLE_PATHS):
         wavenumbers, intensity = read_arc_data(sample_path)
         axis, _, baseline = fit_baseline_spectrum(
@@ -179,12 +182,12 @@ def build_asls_examples_figure(output_path):
         fit_mask = (wavenumbers >= fit_min) & (wavenumbers <= fit_max)
         panel.plot(axis, intensity[fit_mask], color=RAW_COLOR, linewidth=RAW_WIDTH)
         panel.plot(axis, baseline, color="#E08214", linewidth=METHOD_WIDTH)
-        panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=LABEL_SIZE)
+        panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=ASLS_TEXT_SIZE)
         panel.set_xlim(fit_min, fit_max)
         panel.grid(True, color=GRID_COLOR, linewidth=0.8)
-        panel.tick_params(labelsize=TICK_SIZE)
-    panels[0].set_ylabel("Intensity", fontsize=LABEL_SIZE)
-    save_figure(figure, output_path, dpi=FIGURE_DPI)
+        panel.tick_params(labelsize=ASLS_TEXT_SIZE)
+    panels[0].set_ylabel("Intensity", fontsize=ASLS_TEXT_SIZE)
+    save_figure(figure, output_path, dpi=ASLS_FIGURE_DPI)
     return output_path
 
 
