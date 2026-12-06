@@ -1,4 +1,4 @@
-"""生成 PPT 用的多方法基线对比图和多谱 AsLS 拟合图。"""
+"""生成 PPT 用的多方法基线对比图和多谱基线拟合图。"""
 
 from __future__ import annotations
 
@@ -27,8 +27,7 @@ DATASET_DIR = REPO_ROOT / "dataset" / "病原菌" / "init"
 # 这条谱同时呈现低波数段的宽背景与中高波数的峰群，适合比较拟合差异。
 SAMPLE_PATH = DATASET_DIR / "Escherichia" / "EC20240511_01" / "cell19_Area01_000.arc_data"
 OUTPUT_PATH = REPO_ROOT / "output" / "ppt_fig" / "基线对比" / "baseline_comparison.png"
-ASLS_OUTPUT_PATH = OUTPUT_PATH.with_name("asls_baseline_examples.png")
-ASLS_SAMPLE_PATHS = (
+FIT_SAMPLE_PATHS = (
     SAMPLE_PATH,
     DATASET_DIR / "Klebsiella" / "KP20240511_01" / "cell8_Area01_000.arc_data",
     DATASET_DIR / "Staphylococcus" / "SCA20240108_01" / "cell13_Area01_000.arc_data",
@@ -45,9 +44,9 @@ BALL_VERTICAL_FRACTION = 0.5
 X_LIMITS = (200.0, 2000.0)
 FIGURE_SIZE = (11.0, 6.0)
 FIGURE_DPI = 140
-ASLS_FIGURE_SIZE = (13.5, 4.2)
-ASLS_FIGURE_DPI = 130
-ASLS_TEXT_SIZE = 10
+FIT_FIGURE_SIZE = (13.5, 4.2)
+FIT_FIGURE_DPI = 130
+FIT_TEXT_SIZE = 10
 RAW_COLOR = "#4C72B0"
 RAW_WIDTH = 1.0
 METHODS = (
@@ -108,7 +107,7 @@ def bridge_bad_bands(values, valid_mask):
 
 
 def compute_baseline(method, fit_input, valid_mask):
-    """按方法名计算基线：前三种走包内 estimate_baseline，几何类走本脚本实现。"""
+    """使用多方法对比图的参数拟合一条基线。"""
     if method in {"poly", "asls", "airpls"}:
         return estimate_baseline(
             fit_input,
@@ -161,12 +160,11 @@ def build_figure(sample_path, output_path):
     return output_path
 
 
-def build_asls_examples_figure(output_path):
-    """并排展示不同实测谱的原始强度与 AsLS 拟合基线。"""
-    config = resolve_build_config()
+def build_fit_examples_figure(output_path, config):
+    """并排展示不同实测谱及用当前配置拟合的基线。"""
     fit_min, fit_max = config.baseline_fit_min, config.baseline_fit_max
-    figure, panels = plt.subplots(1, len(ASLS_SAMPLE_PATHS), sharex=True, figsize=ASLS_FIGURE_SIZE)
-    for panel, sample_path in zip(panels, ASLS_SAMPLE_PATHS):
+    figure, panels = plt.subplots(1, len(FIT_SAMPLE_PATHS), sharex=True, figsize=FIT_FIGURE_SIZE)
+    for panel, sample_path in zip(panels, FIT_SAMPLE_PATHS):
         wavenumbers, intensity = read_arc_data(sample_path)
         axis, _, baseline = fit_baseline_spectrum(
             wavenumbers,
@@ -177,27 +175,29 @@ def build_asls_examples_figure(output_path):
             baseline_lam=config.baseline_lam,
             baseline_asls_p=config.baseline_asls_p,
             baseline_max_iter=config.baseline_max_iter,
-            baseline_method="AsLS",
+            baseline_method=config.baseline_method,
         )
         fit_mask = (wavenumbers >= fit_min) & (wavenumbers <= fit_max)
         panel.plot(axis, intensity[fit_mask], color=RAW_COLOR, linewidth=RAW_WIDTH)
         panel.plot(axis, baseline, color="#E08214", linewidth=METHOD_WIDTH)
-        panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=ASLS_TEXT_SIZE)
+        panel.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=FIT_TEXT_SIZE)
         panel.set_xlim(fit_min, fit_max)
         panel.grid(True, color=GRID_COLOR, linewidth=0.8)
-        panel.tick_params(labelsize=ASLS_TEXT_SIZE)
-    panels[0].set_ylabel("Intensity", fontsize=ASLS_TEXT_SIZE)
-    save_figure(figure, output_path, dpi=ASLS_FIGURE_DPI)
+        panel.tick_params(labelsize=FIT_TEXT_SIZE)
+    panels[0].set_ylabel("Intensity", fontsize=FIT_TEXT_SIZE)
+    save_figure(figure, output_path, dpi=FIT_FIGURE_DPI)
     return output_path
 
 
 def main():
+    config = resolve_build_config()
+    fit_output_path = OUTPUT_PATH.with_name(f"{config.baseline_method.lower()}_baseline_examples.png")
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=OUTPUT_PATH.parent) as temporary:
         staging = Path(temporary)
         outputs = {
             OUTPUT_PATH: build_figure(SAMPLE_PATH, staging / OUTPUT_PATH.name),
-            ASLS_OUTPUT_PATH: build_asls_examples_figure(staging / ASLS_OUTPUT_PATH.name),
+            fit_output_path: build_fit_examples_figure(staging / fit_output_path.name, config),
         }
         publish_files(outputs)
     for output in outputs:

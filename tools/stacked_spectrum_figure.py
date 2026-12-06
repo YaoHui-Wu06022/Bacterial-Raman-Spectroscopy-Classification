@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-import time
 from pathlib import Path
 
 import matplotlib
@@ -23,7 +22,7 @@ from ramanv2.core.config import resolve_build_config  # noqa: E402
 from ramanv2.spectra.preprocess import fit_baseline_spectrum  # noqa: E402
 
 DEFAULT_DATA_DIR = REPO_ROOT / "dataset" / "病原菌" / "init" / "Klebsiella"
-DEFAULT_OUTPUT_ROOT = REPO_ROOT / "output" / "ppt_fig"
+DEFAULT_OUT_DIR = REPO_ROOT / "output" / "ppt_fig" / "模型图"
 FOLDER_PREFIX = "KOX"
 DISPLAY_MIN, DISPLAY_MAX = 300.0, 2000.0
 CURVE_COLORS = ("#D62728", "#E08214", "#2E9E8F", "#1C60CD")
@@ -167,10 +166,9 @@ def build_figure(data_dir: Path, out_dir: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description="同属四色堆叠光谱示意")
     parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="包含同属批次文件夹的目录")
-    parser.add_argument("--out-dir", default=None, help="输出目录；默认写入时间戳目录")
+    parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="输出目录；默认写入 output/ppt_fig/模型图")
     args = parser.parse_args()
-    out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_OUTPUT_ROOT / time.strftime("%Y%m%d_%H%M%S")
-    output_path = build_figure(Path(args.data_dir), out_dir)
+    output_path = build_figure(Path(args.data_dir), Path(args.out_dir))
     print("saved", output_path)
 
 

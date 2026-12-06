@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import matplotlib
 
@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from ramanv2.data.arc_data import read_arc_data  # noqa: E402
+from ramanv2.common.file_ops import publish_files  # noqa: E402
 from ramanv2.common.plotting import (  # noqa: E402
     add_bad_band_spans,
     apply_canvas,
@@ -36,7 +37,7 @@ from ramanv2.spectra.preprocess import preprocess_single_spectrum  # noqa: E402
 
 DEFAULT_DATASET_DIR = REPO_ROOT / "dataset" / "病原菌"
 DEFAULT_SAMPLE = "Acinetobacter/AB20240426_01/cell10_Area01_000.arc_data"
-DEFAULT_OUT_ROOT = REPO_ROOT / "output" / "augmentation_study"
+DEFAULT_OUT_DIR = REPO_ROOT / "output" / "ppt_fig" / "数据增强"
 
 BAD_BAND = (900.0, 940.0)
 INPUT_CONFIG = InputConfig(bad_bands=(BAD_BAND,))
@@ -186,14 +187,18 @@ def build_mixup_figure(dataset_dir: Path, sample_id: str, out_dir: Path) -> Path
 def main() -> None:
     parser = argparse.ArgumentParser(description="重建单谱增强效果审图")
     parser.add_argument("--sample-id", default=DEFAULT_SAMPLE, help="init 下的光谱相对路径")
-    parser.add_argument("--out-dir", default=None, help="输出目录；默认写入时间戳目录")
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="输出目录")
     args = parser.parse_args()
-    out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_OUT_ROOT / time.strftime("%Y%m%d_%H%M%S")
-    paths = (
-        build_perturbation_figure(DEFAULT_DATASET_DIR, args.sample_id, out_dir),
-        build_mixup_figure(DEFAULT_DATASET_DIR, args.sample_id, out_dir),
-    )
-    for path in paths:
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.out_dir) as temporary:
+        staging = Path(temporary)
+        paths = (
+            build_perturbation_figure(DEFAULT_DATASET_DIR, args.sample_id, staging),
+            build_mixup_figure(DEFAULT_DATASET_DIR, args.sample_id, staging),
+        )
+        outputs = {args.out_dir / path.name: path for path in paths}
+        publish_files(outputs)
+    for path in outputs:
         print("saved", path)
 
 
