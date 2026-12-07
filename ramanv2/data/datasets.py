@@ -10,11 +10,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ramanv2.core.config import DEFAULT_BAD_BANDS
-from ramanv2.common.file_ops import read_json, write_json
-from ramanv2.data.naming import PIPELINE_DIR_NAME, is_date_name
+from ramanv2.common.file_ops import publish_files, read_json, write_json
+from ramanv2.data.naming import PIPELINE_DIR_NAME
 from ramanv2.common.paths import DATASET_ROOT
 from ramanv2.data.dataset_mapping import DatasetMapping, from_folder_prefix, resolve_taxonomy_path
 from ramanv2.spectra.cosmic import FolderCosmicOptions
@@ -125,19 +126,6 @@ class DatasetSpec:
         return from_folder_prefix(source, "class", label_root=self.init_dir)
 
 
-def _has_raw_batches(directory: Path) -> bool:
-    """判断 raw_data 下是否至少有一个日期批次，避免空脚手架被识别。"""
-    raw_dir = directory / DATASET_RAW_DIR_NAME
-    if not raw_dir.is_dir():
-        return False
-    for date_dir in raw_dir.iterdir():
-        if not date_dir.is_dir() or not is_date_name(date_dir.name):
-            continue
-        if any(child.is_dir() and not child.name.startswith(".") for child in date_dir.iterdir()):
-            return True
-    return False
-
-
 @dataclass(frozen=True)
 class DatasetRegistry:
     """扫描 ``dataset`` 目录得到的数据集集合。"""
@@ -156,10 +144,10 @@ class DatasetRegistry:
             for directory in sorted(root.iterdir(), key=lambda path: path.name):
                 if not directory.is_dir():
                     continue
-                # 本地数据集以 cosmic_data 或 raw_data 为锚；远程训练包只有配置与 init/init_test。
+                # 源目录存在即可先配置，远程训练包可直接用 dataset.json 注册。
                 if (
                     (directory / "cosmic_data").is_dir()
-                    or _has_raw_batches(directory)
+                    or (directory / DATASET_RAW_DIR_NAME).is_dir()
                     or (directory / DATASET_CONFIG_FILE_NAME).is_file()
                 ):
                     specs.append(_build_spec(directory, root))
@@ -227,10 +215,12 @@ def write_dataset_config(
     *,
     dataset_id: str | None = None,
     taxonomy: str | None = None,
+    taxonomy_mapping: DatasetMapping | None = None,
     level_names: Sequence[str] | None = None,
     cosmic_removal: Mapping[str, Any] | None = None,
     is_default: bool = False,
 ) -> Path:
+    """保存数据集配置；传入分类映射时一并发布，空路径解除分类表关联。"""
     directory = Path(dataset_dir).resolve()
     payload = load_dataset_config(directory)
     payload.update({
@@ -242,7 +232,10 @@ def write_dataset_config(
         payload["default"] = True
     else:
         payload.pop("default", None)
-    if taxonomy is not None:
+    if taxonomy == "":
+        payload.pop("taxonomy", None)
+        payload.pop("level_names", None)
+    elif taxonomy is not None:
         resolve_taxonomy_path(taxonomy, directory)
         payload["taxonomy"] = taxonomy
     if level_names is not None:
@@ -260,7 +253,21 @@ def write_dataset_config(
             payload["cosmic_removal"] = build_folder_cosmic_payload(options)
     _validate_bad_bands(payload["bad_bands"])
     path = directory / DATASET_CONFIG_FILE_NAME
-    write_json(path, payload)
+    if taxonomy_mapping is None:
+        write_json(path, payload)
+    else:
+        taxonomy_path = resolve_taxonomy_path(payload.get("taxonomy"), directory)
+        if taxonomy_path is None or taxonomy_path == path:
+            raise ValueError("保存分类表需要独立的 taxonomy JSON 文件路径")
+        if len(taxonomy_mapping.levels) > 2:
+            raise ValueError("分类表最多支持两层")
+        _read_level_names(payload.get("level_names"), len(taxonomy_mapping.levels))
+        directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory) as temporary:
+            staging = Path(temporary)
+            staged_taxonomy = write_json(staging / "taxonomy.json", taxonomy_mapping.to_payload())
+            staged_config = write_json(staging / DATASET_CONFIG_FILE_NAME, payload)
+            publish_files({taxonomy_path: staged_taxonomy, path: staged_config})
     return path
 
 

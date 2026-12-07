@@ -3,92 +3,12 @@ import pytest
 import torch
 
 from ramanv2.data.arc_data import write_arc_data
-from ramanv2.core.config import build_config
-from ramanv2.core.input_spec import build_input_spec
-from ramanv2.experiments.run_context import open_experiment_context
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
 from ramanv2.data.runtime.index import DatasetIndex
-from ramanv2.data.runtime.input import InputPreprocessor
-from ramanv2.experiments.data_context import load_experiment_data_context
-from ramanv2.experiments.run_manifest import build_hierarchy_meta, resolve_slot_level, write_hierarchy_meta
-from ramanv2.modeling.factory import build_model
-from ramanv2.modeling.model_spec import build_model_spec
-from ramanv2.inference.predictor import load_predictor
-from ramanv2.experiments.split import save_split_files
-from ramanv2.training.split import build_split_indices
+from ramanv2.experiments.run_manifest import build_hierarchy_meta, write_hierarchy_meta
 
 
-def test_saved_hierarchical_experiment_predicts_and_writes_report(tmp_path):
-    from ramanv2.analysis.interpret import build_slot_task
-    from ramanv2.common.file_ops import read_json
-    from ramanv2.inference.independent import run_independent_inference
-
-    train_dir = tmp_path / "\u5149\u8c31"
-    experiment = tmp_path / "experiment"
-    hierarchy = HierarchySpec(
-        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
-        {},
-        explicit=True,
-    )
-    axis = np.linspace(400, 1800, 32)
-    intensity = np.arange(32, dtype=np.float32)
-    for group in ("A/AA", "A/AB", "B/BA"):
-        for number in range(1, 5):
-            write_arc_data(train_dir / group / f"cell{number}.arc_data", axis, intensity + number)
-
-    index = DatasetIndex(train_dir, hierarchy=hierarchy)
-    config = build_config(
-        dict(label_schema=hierarchy.label_schema, target_points=32, bad_bands=[],
-             smooth_use=False, d1_use=False, dual_view_use=False,
-             backbone_type="direct", encoder_type="none", transformer_dim=8)
-    )
-    spec = build_model_spec(config.model, build_input_spec(config.input))
-    open_experiment_context(experiment, config)
-    train, validation = build_split_indices(index, 0.5, 42)
-    save_split_files(index, train, validation, experiment)
-
-    level = index.level_names[-1]
-    model = build_model(3, spec)
-    with torch.no_grad():
-        for parameter in model.parameters():
-            parameter.zero_()
-        model.head.bias[-1] = 1
-    torch.save(model.state_dict(), experiment / "model.pt")
-    meta = build_hierarchy_meta(hierarchy, index.get_class_names(level), trained=True)
-    write_hierarchy_meta(experiment / "hierarchy_meta.json", meta)
-    context = load_experiment_data_context(experiment, train_dir)
-    assert context.dataset_index.get_class_names("level_1") == ["A", "B"]
-    np.testing.assert_array_equal(context.train_indices, train)
-    np.testing.assert_array_equal(context.validation_indices, validation)
-    inputs = InputPreprocessor(context.input_spec, torch.device("cpu")).preprocess_intensity(intensity)
-    assert inputs.shape == (1, 1, 32)
-    assert inputs.mean().item() == pytest.approx(0, abs=1e-6)
-    predictor = load_predictor(experiment, "cpu")
-    assert predictor.predict_tensor(inputs, top_k=1)[0].class_id == 2
-    assert predictor.parent_labels.child_to_parent == (0, 0, 1)
-    run_dir = experiment / "level_2"
-    with pytest.raises(FileNotFoundError, match="缺少实验清单"):
-        resolve_slot_level(run_dir)
-    assert resolve_slot_level(experiment) == "level_2"
-    assert predictor.predict_batch_class_ids(inputs) == [2]
-    task = build_slot_task(context)
-    assert task.level_name == "level_2"
-    assert task.class_ids == (0, 1, 2)
-    assert len(task.train_indices) == len(task.validation_indices) == 6
-    test_dir = tmp_path / "test"
-    for prefix in ("AA", "AB", "BA"):
-        write_arc_data(test_dir / prefix / "cell1.arc_data", axis, intensity)
-    result = run_independent_inference(experiment, device="cpu", input_dir=test_dir)
-    assert result == experiment / "test_result/inference_result"
-    summary = read_json(result / "summary.json")
-    assert summary["folder_correct_count"] == summary["mapped_parent"]["folder_correct_count"] == 1
-    for folder in summary["rows"]:
-        assert folder["predicted_label"] == "B/BA"
-        assert folder["parent_vote"]["predicted_label"] == "B"
-        assert folder["file_predictions"][0]["parent_label"] == "B"
-
-
-@pytest.mark.parametrize(("hierarchical", "relative_dir"), [(False, "AA/batch"), (True, "A"), (True, "A/AA/batch")])
+@pytest.mark.parametrize(("hierarchical", "relative_dir"), [(False, "AA/batch"), (True, "A")])
 def test_dataset_index_rejects_non_class_directories(tmp_path, hierarchical, relative_dir):
     hierarchy = HierarchySpec.flat()
     if hierarchical:

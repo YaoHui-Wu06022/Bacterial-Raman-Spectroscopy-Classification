@@ -1,29 +1,13 @@
-import json
-from dataclasses import replace
-from pathlib import Path
-
-import numpy as np
-import pytest
 import torch
 
-from ramanv2.analysis.integrated_gradients import compute_integrated_gradients
-from ramanv2.analysis.layer_attribution import compute_layer_attribution, merge_layer_attribution_scores
-from ramanv2.common.file_ops import write_json
 from ramanv2.core.config import build_config
 from ramanv2.core.input_spec import build_input_spec
-from ramanv2.data.arc_data import write_arc_data
-from ramanv2.data.dataset_mapping import DatasetMapping
-from ramanv2.data.datasets import write_dataset_config
-from ramanv2.data.profiles import resolve_selection
-from ramanv2.evaluation.independent_test import evaluate_test_set
-from ramanv2.evaluation.model_eval import evaluate_model_run
 from ramanv2.experiments.snapshot import (
     SHARED_CONFIG_NAME,
     assert_shared_compatible,
     load_run_snapshot,
     write_yaml_dict,
 )
-from ramanv2.inference.predictor import load_predictor
 from ramanv2.modeling.classifier import DualViewRamanClassifier, RamanClassifier1D
 from ramanv2.modeling.factory import build_model, validate_model_input
 from ramanv2.modeling.model_spec import build_model_spec
@@ -33,7 +17,6 @@ from ramanv2.training.optimizer import (
     build_optimizer,
 )
 from ramanv2.training.train_spec import OptimizerSpec
-from ramanv2.training.workflow import TrainRequest, run_training
 
 
 def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
@@ -115,89 +98,3 @@ def test_dual_view_probability_fusion_gradient_isolation_and_optimizer_groups():
     logits_int.sum().backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.intensity_branch.parameters())
     assert all(p.grad is None for p in model.derivative_branch.parameters())
-
-
-def test_dual_view_end_to_end_training_eval_inference_and_analysis(tmp_path):
-    dataset_dir = tmp_path / "dataset" / "PB"
-    taxonomy = "taxonomy.json"
-    mapping = DatasetMapping(
-        ("genus", "species"), "species", "genus",
-        {
-            "AAA": {"genus": "First", "species": "AAA"},
-            "BBB": {"genus": "First", "species": "BBB"},
-            "CCC": {"genus": "Second", "species": "CCC"},
-        },
-    )
-    write_json(dataset_dir / taxonomy, mapping.to_payload())
-    write_dataset_config(dataset_dir, "PB", [], dataset_id="PB", taxonomy=taxonomy)
-    selection = resolve_selection("PB", project_root=tmp_path)
-    train_dir = dataset_dir / selection.profile.root_train_clean
-    test_dir = dataset_dir / selection.profile.root_test
-    axis = np.linspace(400.0, 1800.0, 32, dtype=np.float32)
-    for index, (genus, sp) in enumerate((("First", "AAA"), ("First", "BBB"), ("Second", "CCC"))):
-        for cell in range(4):
-            waveform = np.sin(axis / (25 + index * 12) + cell * 0.1).astype(np.float32)
-            write_arc_data(train_dir / genus / sp / f"{sp}2024010{cell % 2 + 1}_01_cell{cell}.arc_data", axis, waveform)
-        write_arc_data(test_dir / sp / f"{sp}20240201_01_cell0.arc_data", axis, np.sin(axis / (25 + index * 12)).astype(np.float32))
-
-    config = build_config({
-        "dataset_id": "PB",
-        "profile_id": "PB",
-        "label_schema": selection.hierarchy.label_schema,
-        "target_points": len(axis),
-        "dual_view_use": True,
-        "backbone_type": "cnn",
-        "encoder_type": "none",
-        "pooling_type": "stat",
-        "se_use": True,
-        "epochs": 2,
-        "batch_size": 4,
-        "train_loader_num_workers": 0,
-        "val_loader_num_workers": 0,
-        "use_gpu": False,
-        "use_amp": False,
-        "parent_loss_weight": 0.1,
-    })
-    experiment_dir = tmp_path / "dual_exp"
-    meta = run_training(TrainRequest(config, selection=selection, experiment_dir=experiment_dir))
-    assert meta["trained"] is True
-    assert (experiment_dir / "model.pt").is_file()
-    se_stats = torch.load(experiment_dir / "se_stats.pt", weights_only=True)
-    assert any(name.startswith("intensity_branch.") for name in se_stats)
-    assert any(name.startswith("derivative_branch.") for name in se_stats)
-
-    # 验证集与独立测试集均可直接加载单 .pt 双塔预测。
-    val_dir = evaluate_model_run(experiment_dir, device="cpu", train_dir=train_dir)
-    assert (val_dir / "mapped_parent" / "metrics.json").is_file()
-    test_report = evaluate_test_set(experiment_dir, device="cpu", test_dir=test_dir, train_dir=train_dir)
-    assert test_report["support"] == 3
-    assert "mapped_parent_result_dir" in test_report
-
-    # 验证 IG 与 Layer Attribution 均可正常分析双塔模型。
-    predictor = load_predictor(experiment_dir, "cpu")
-    model = predictor.model
-    assert isinstance(model, DualViewRamanClassifier)
-    dummy_inputs = torch.randn(6, 3, len(axis))
-    dummy_labels = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.long)
-    ig_result = compute_integrated_gradients(model, dummy_inputs, dummy_labels, 6, 4, 2, 3)
-    assert ig_result.channel_importance.shape == (3,)
-    assert np.isfinite(ig_result.channel_importance).all()
-    assert all(parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
-    layer_scores = compute_layer_attribution(model, dummy_inputs, dummy_labels)
-    merged = merge_layer_attribution_scores(layer_scores)
-    assert "intensity.stem" in merged and "derivative.stem" in merged
-    assert "intensity.layer1" in merged and "derivative.layer1" in merged
-
-    # 验证快速 IG（参数冻结 + autograd.grad + alpha 打包）与逐 step 基准数值一致且不污染权重梯度。
-    baseline = dummy_inputs.mean(dim=0, keepdim=True)
-    ref_grad = torch.zeros_like(dummy_inputs)
-    for step in range(4):
-        alpha = (step + 0.5) / 4.0
-        point = (baseline + alpha * (dummy_inputs - baseline)).detach().requires_grad_(True)
-        model.zero_grad(set_to_none=True)
-        model(point).gather(1, dummy_labels[:, None]).sum().backward()
-        ref_grad += point.grad.detach()
-    ref_attr = (dummy_inputs - baseline) * ref_grad / 4.0
-    ref_channel = ref_attr.abs().mean(dim=2).mean(dim=0).numpy()
-    ref_channel /= ref_channel.sum() + 1e-8
-    np.testing.assert_allclose(ig_result.channel_importance, ref_channel, rtol=1e-4, atol=1e-5)

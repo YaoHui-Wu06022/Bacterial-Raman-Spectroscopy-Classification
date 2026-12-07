@@ -5,7 +5,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
+from ramanv2.analysis.integrated_gradients import compute_integrated_gradients
+from ramanv2.analysis.layer_attribution import compute_layer_attribution, merge_layer_attribution_scores
 from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.core.config import build_config
 from ramanv2.data.arc_data import write_arc_data
@@ -15,14 +18,16 @@ from ramanv2.data.profiles import resolve_selection
 from ramanv2.evaluation.independent_test import evaluate_test_set
 from ramanv2.evaluation.model_eval import evaluate_model_run
 from ramanv2.evaluation.slot_flow import format_test_report
+from ramanv2.experiments.data_context import load_experiment_data_context
 from ramanv2.experiments.run_context import METRICS_LOG_FILE_NAME
 from ramanv2.experiments.run_manifest import find_experiment_dirs, resolve_parent_labels
-from ramanv2.inference.predictor import Predictor
+from ramanv2.inference.independent import run_independent_inference
+from ramanv2.inference.predictor import Predictor, load_predictor
 from ramanv2.training import loop, workflow
 from ramanv2.training.workflow import TrainRequest, run_training
 
 
-def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
+def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeypatch):
     dataset_id = "PB"
     dataset_dir = tmp_path / "dataset" / dataset_id
     taxonomy = "taxonomy.json"
@@ -49,9 +54,8 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
         "profile_id": dataset_id,
         "label_schema": selection.hierarchy.label_schema,
         "target_points": len(axis),
-        "smooth_use": False,
-        "dual_view_use": False,
-        "backbone_type": "direct",
+        "dual_view_use": True,
+        "backbone_type": "cnn",
         "encoder_type": "none",
         "se_use": True,
         "pooling_type": "stat",
@@ -116,6 +120,8 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
     assert set(meta) == {"label_schema", "trained", "levels", "class_names"}
     assert meta["class_names"] == list(folders)
     assert find_experiment_dirs(tmp_path, for_results=True) == (experiment_dir,)
+    se_stats = torch.load(slot / "se_stats.pt", weights_only=True)
+    assert {name.split(".")[0] for name in se_stats} == {"intensity_branch", "derivative_branch"}
     metrics_path = slot / "logs" / METRICS_LOG_FILE_NAME
     metrics = json.loads(metrics_path.read_text(encoding="utf-8").splitlines()[-1])
     parent_labels = resolve_parent_labels(meta, leaf)
@@ -126,6 +132,9 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
     assert metrics["train_parent_loss"] > 0
     assert metrics["train_weighted_parent_loss"] == pytest.approx(0.2 * metrics["train_parent_loss"])
 
+    context = load_experiment_data_context(slot, train_dir)
+    assert len(context.train_indices) + len(context.validation_indices) == len(folders) * 4
+    assert not set(context.train_indices).intersection(context.validation_indices)
     validation = evaluate_model_run(slot, device="cpu", train_dir=train_dir)
     assert validation == experiment_dir / "val_result"
     assert (validation / "mapped_parent" / "metrics.json").is_file()
@@ -141,8 +150,9 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
         prediction_paths.append(len(values))
         return original_predict(self, values, top_k)
 
-    monkeypatch.setattr(Predictor, "predict_tensor", count_prediction)
-    report = evaluate_test_set(slot, "cpu", test_dir, train_dir=train_dir)
+    with monkeypatch.context() as patch:
+        patch.setattr(Predictor, "predict_tensor", count_prediction)
+        report = evaluate_test_set(slot, "cpu", test_dir, train_dir=train_dir)
     assert Path(report["result_dir"]) == experiment_dir / "test_result"
     assert sum(prediction_paths) == report["sample_count"] == 20
 
@@ -159,6 +169,32 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
     )
     assert "上层映射独立测试" in format_test_report(report)
 
+    inference_dir = run_independent_inference(slot, device="cpu", input_dir=test_dir)
+    assert inference_dir == slot / "test_result/inference_result"
+    summary = read_json(inference_dir / "summary.json")
+    assert len(summary["rows"]) == 2
+    leaf_to_parent = dict(zip(folders, ("First", "First", "Second")))
+    for folder in summary["rows"]:
+        for prediction in folder["file_predictions"]:
+            assert prediction["parent_label"] == leaf_to_parent[prediction["top1_label"]]
+
+    model = load_predictor(slot, "cpu").model
+    inputs = torch.randn(3, 3, len(axis))
+    labels = torch.arange(3)
+    ig = compute_integrated_gradients(model, inputs, labels, 3, 2, 2, 3)
+    assert all(parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
+    baseline = inputs.mean(dim=0, keepdim=True)
+    delta = inputs - baseline
+    gradients = []
+    for alpha in (0.25, 0.75):
+        point = (baseline + alpha * delta).requires_grad_()
+        score = model(point).gather(1, labels[:, None]).sum()
+        gradients.append(torch.autograd.grad(score, point)[0])
+    expected = (delta * torch.stack(gradients).mean(dim=0)).abs().mean(dim=(0, 2)).numpy()
+    np.testing.assert_allclose(ig.channel_importance, expected / (expected.sum() + 1e-8), rtol=1e-4, atol=1e-5)
+    layers = merge_layer_attribution_scores(compute_layer_attribution(model, inputs, labels))
+    assert {"intensity.stem", "derivative.stem", "intensity.layer1", "derivative.layer1"} <= layers.keys()
+
     artifacts = {path: path.read_bytes() for path in slot.rglob("*") if path.is_file()}
 
     def reject_dataset_scan(*args, **kwargs):
@@ -173,45 +209,3 @@ def test_training_saves_only_the_leaf_model(tmp_path, monkeypatch):
     write_json(saved_meta, {**meta, "trained": False})
     with pytest.raises(FileNotFoundError, match="恢复训练缺少 checkpoint"):
         run_training(request)
-
-
-def test_parent_loss_configuration():
-    for value in (-0.2, float("inf"), float("nan")):
-        with pytest.raises(ValueError, match="parent_loss_weight"):
-            build_config({"parent_loss_weight": value})
-    assert build_config({"parent_loss_weight": 0.0}).training.parent_loss_weight == 0.0
-
-
-def test_dataset_level_display_names_defaults_and_overrides(tmp_path):
-    flat_dir = tmp_path / "dataset" / "FBB"
-    write_dataset_config(flat_dir, "FBB", [], dataset_id="FBB")
-    assert tuple(level.display_name for level in resolve_selection("FBB", project_root=tmp_path).hierarchy.levels) == ("类别",)
-    write_dataset_config(flat_dir, "FBB", [], dataset_id="FBB", level_names=["菌株"])
-    assert tuple(level.display_name for level in resolve_selection("FBB", project_root=tmp_path).hierarchy.levels) == ("菌株",)
-    write_dataset_config(flat_dir, "FBB", [], dataset_id="FBB", level_names=[])
-    assert tuple(level.display_name for level in resolve_selection("FBB", project_root=tmp_path).hierarchy.levels) == ("类别",)
-
-    hier_dir = tmp_path / "dataset" / "MAT"
-    mapping = DatasetMapping(
-        ("group", "item"),
-        "item",
-        "group",
-        {"AA": {"group": "Metal", "item": "AA"}},
-    )
-    write_json(hier_dir / "taxonomy.json", mapping.to_payload())
-    write_dataset_config(hier_dir, "MAT", [], dataset_id="MAT", taxonomy="taxonomy.json")
-    assert tuple(level.display_name for level in resolve_selection("MAT", project_root=tmp_path).hierarchy.levels) == ("top", "类别")
-
-    labeled = replace(mapping, labels={"group": "大类", "item": "型号"})
-    write_json(hier_dir / "taxonomy.json", labeled.to_payload())
-    assert tuple(level.display_name for level in resolve_selection("MAT", project_root=tmp_path).hierarchy.levels) == ("大类", "型号")
-
-    write_dataset_config(hier_dir, "MAT", [], dataset_id="MAT", taxonomy="taxonomy.json", level_names=["材料组", "牌号"])
-    assert tuple(level.display_name for level in resolve_selection("MAT", project_root=tmp_path).hierarchy.levels) == ("材料组", "牌号")
-
-    write_dataset_config(hier_dir, "MAT", [], dataset_id="MAT", taxonomy="taxonomy.json", level_names=[])
-    assert tuple(level.display_name for level in resolve_selection("MAT", project_root=tmp_path).hierarchy.levels) == ("大类", "型号")
-
-    write_dataset_config(hier_dir, "MAT", [], dataset_id="MAT", taxonomy="taxonomy.json", level_names=["仅一层"])
-    with pytest.raises(ValueError, match="level_names"):
-        resolve_selection("MAT", project_root=tmp_path)

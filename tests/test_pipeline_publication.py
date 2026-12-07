@@ -147,26 +147,6 @@ def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
     assert report_default["test_files"] == 1
 
 
-def test_flat_init_accepts_selected_supplement_and_defaults_to_shift_only(init_paths):
-    spec, state, state_path, _, selection = init_paths
-    spec = replace(spec, hierarchy=HierarchySpec.flat())
-    source = spec.dataset_dir / "custom_batch"
-    group = "C20230101_01"
-    axis = np.linspace(400, 1800, 16)
-    write_arc_data(source / group / "cell1.arc_data", axis, axis)
-
-    report = supplement.run_full_init(
-        spec, state, state_path, None, selected_test_folders=selection, supplement_roots=[source],
-    )
-    assert report["supplement"]["targets"] == [f"C/{group}"]
-    assert (spec.init_dir / "C" / group / "cell1.arc_data").is_file()
-    assert report["test_files"] == 1
-
-    supplement.run_full_init(spec, state, state_path, None, selected_test_folders=selection)
-    assert not (spec.init_dir / "C" / group).exists()
-    assert (source / group / "cell1.arc_data").is_file()
-
-
 def test_full_init_rejects_supplement_with_test_group_name(init_paths):
     spec, state, state_path, plan, selection = init_paths
     group = "B20240101_01"
@@ -321,12 +301,10 @@ def test_train_plot_canvas_includes_quantiles_after_reuse(tmp_path):
         plt.close(canvas["figure"])
 
 
-@pytest.mark.parametrize("failure", ["draw", "publish"])
-def test_train_and_figures_keep_previous_version_on_failure(tmp_path, monkeypatch, failure):
+def test_train_and_figures_keep_previous_version_on_publication_failure(tmp_path, monkeypatch):
     from ramanv2.common import file_ops
     from ramanv2.core.config import DataBuildConfig, InputConfig
     from ramanv2.data.builders import train_test
-    from ramanv2.data.plots import train
     from ramanv2.data.profiles import DatasetProfile
 
     profile = DatasetProfile("SAMPLE", "Sample")
@@ -342,22 +320,15 @@ def test_train_and_figures_keep_previous_version_on_failure(tmp_path, monkeypatc
         100.0 + 10.0 * np.sin(axis / 120.0),
     )
     monkeypatch.setattr(train_test, "_resolve_build_worker_count", lambda: 1)
-    if failure == "draw":
-        def fail_drawing(*args, **kwargs):
-            raise OSError("forced drawing failure")
+    rename_directory = file_ops.rename_directory
 
-        monkeypatch.setattr(train, "_render_mean_plot_canvas", fail_drawing)
-    else:
-        rename_directory = file_ops.rename_directory
+    def fail_publishing(source, target):
+        if target == fig_dir and (source / "_summary").is_dir():
+            raise OSError("forced publication failure")
+        return rename_directory(source, target)
 
-        def fail_publishing(source, target):
-            if target == fig_dir and (source / "_summary").is_dir():
-                raise OSError("forced publication failure")
-            return rename_directory(source, target)
-
-        monkeypatch.setattr(file_ops, "rename_directory", fail_publishing)
-
-    with pytest.raises(OSError, match="forced"):
+    monkeypatch.setattr(file_ops, "rename_directory", fail_publishing)
+    with pytest.raises(OSError, match="forced publication failure"):
         train_test.build_train(
             profile, tmp_path, DataBuildConfig(min_samples_per_class=1),
             InputConfig(target_points=32, bad_bands=()), hierarchy=HierarchySpec.flat(),

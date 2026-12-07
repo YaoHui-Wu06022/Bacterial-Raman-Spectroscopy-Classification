@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pandas as pd
@@ -459,7 +460,22 @@ def _render_restore_section(context: PageContext) -> None:
                 render_action_error("彻底删除", error)
 
 
-def _render_folder_removal_section(context: PageContext, state: PipelineState) -> None:
+@st.dialog("确认整夹删除", width="small")
+def _confirm_folder_removal(source_id: str, remove_folder: Callable[[], None]) -> None:
+    """只在确认按钮触发时归档弹窗中显示的文件夹。"""
+    st.text(source_id)
+    st.caption("文件夹将移到整夹删除区，可在「整夹删除恢复」中恢复。")
+    cancel, confirm = st.columns(2)
+    if cancel.button("取消", width="stretch"):
+        st.rerun()
+    if confirm.button("确认删除", type="primary", width="stretch"):
+        try:
+            remove_folder()
+        except UI_ACTION_ERRORS as error:
+            render_action_error("整夹删除", error)
+
+
+def _render_folder_removal_section(context: PageContext) -> None:
     """选择任意活动源文件夹，整夹归档并标记 init 待重建。"""
     # 下拉框只需要目录名，不能为每次选谱扫描全库并重写走向记录。
     dates = cached_directory_names(str(context.data_root.resolve()), ui_cache_version("cleaning"))
@@ -478,13 +494,11 @@ def _render_folder_removal_section(context: PageContext, state: PipelineState) -
             st.info("没有可移除的文件夹")
             return
         source_id = st.selectbox("选择要移除的文件夹", source_ids, key="cleaning_remove_source_folder")
-        if not st.button("整夹删除", key="cleaning_remove_folder_confirm", width="stretch"):
-            return
-        try:
+        def remove_selected_folder() -> None:
             date_name, folder_name = source_id.split("/", 1)
             commit_folder_items(
                 context.data_root,
-                state,
+                load_page_state(context),
                 context.state_file,
                 ReviewFolder(source_id, date_name, folder_name, ()),
             )
@@ -494,8 +508,9 @@ def _render_folder_removal_section(context: PageContext, state: PipelineState) -
             st.session_state["folder_remove_expand"] = True
             set_flash("cleaning", f"已整夹删除 {source_id}，init 待重建")
             st.rerun()
-        except UI_ACTION_ERRORS as error:
-            render_action_error("整夹删除", error)
+
+        if st.button("整夹删除", key="cleaning_remove_folder_confirm", width="stretch"):
+            _confirm_folder_removal(source_id, remove_selected_folder)
 
 
 @st.fragment
@@ -826,7 +841,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
 def _render_auxiliary_sections(context: PageContext, state: PipelineState, *, include_analysis: bool = False) -> None:
     """渲染整夹恢复、文件夹移除、删除恢复与可选的全库异常剔除。"""
     _render_folder_restore_section(context)
-    _render_folder_removal_section(context, state)
+    _render_folder_removal_section(context)
     _render_restore_section(context)
     if include_analysis:
         _render_analysis_removal_section(context, state)
@@ -975,7 +990,7 @@ def _render_current_folder(
             state = load_page_state(context)
             _commit_current_folder(context, state, dates, catalog, current_folder)
             st.rerun()
-        if st.button("文件夹移除", width="stretch"):
+        def remove_current_folder() -> None:
             state = load_page_state(context)
             result = commit_folder_items(context.data_root, state, context.state_file, current_folder)
             if result.missing_paths:
@@ -992,6 +1007,9 @@ def _render_current_folder(
                 )
                 write_page_state(context, state)
                 st.rerun()
+
+        if st.button("文件夹移除", width="stretch"):
+            _confirm_folder_removal(current_folder.key, remove_current_folder)
 
     items = _folder_page_items(current_folder, page_index)
     page_paths = {item.relative_path for item in items}
