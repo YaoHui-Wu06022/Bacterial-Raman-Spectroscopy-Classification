@@ -182,7 +182,10 @@ def _collect_folder_changes(data_root: str, lineage_modified_ns: int) -> list[di
 
 def _render_date_rebuild_section(context: PageContext, state) -> None:
     """按日期复用已有参数，只更新对应 shift 数据。"""
-    with st.expander("按日期更新 shift_data", expanded=False):
+    panel = st.expander("按日期更新 shift_data", key="affine_date_rebuild_panel", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
         render_flash("affine_date_rebuild")
         shift_date_names = [
             path.name for path in sorted(context.shift_root.glob("*"))

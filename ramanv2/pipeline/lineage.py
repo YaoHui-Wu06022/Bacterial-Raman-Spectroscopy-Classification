@@ -106,7 +106,7 @@ def initialize_folder_lineage(
     previous_records = {
         key: _record_without_timestamp(record)
         for key, record in folders.items()
-        if isinstance(record, dict)
+        if isinstance(record, dict) and (date_names is None or record.get("date") in date_names)
     }
 
     prefix_to_genus: dict[str, str] = {}
@@ -122,7 +122,11 @@ def initialize_folder_lineage(
     def scan_base(base: Path, status: str, imported: bool = False) -> None:
         if not base.is_dir():
             return
-        for date_dir in sorted((item for item in base.iterdir() if item.is_dir() and item.name.isdigit() and (date_names is None or item.name in date_names)), key=lambda item: build_natural_key(item.name)):
+        candidates = base.iterdir() if date_names is None else (base / name for name in date_names)
+        for date_dir in sorted(
+            (item for item in candidates if item.name.isdigit() and item.is_dir()),
+            key=lambda item: build_natural_key(item.name),
+        ):
             for folder_dir in sorted((item for item in date_dir.iterdir() if item.is_dir()), key=lambda item: build_natural_key(item.name)):
                 if folder_dir.name in SPECIAL_FOLDER_NAMES or folder_dir.name.startswith("."):
                     continue
@@ -500,11 +504,18 @@ def load_pipeline_progress(
 
 def sync_pipeline_state_from_lineage(data_root: Path | str, state: PipelineState) -> PipelineState:
     """只从已有走向文件刷新日期摘要，并按磁盘排除已彻底消失的来源。"""
+    (
+        state.cleaning.completed_date_names,
+        state.affine_completed_dates,
+        state.init_generated_dates,
+    ) = collect_lineage_date_progress(data_root)
+    return state
+
+
+def collect_lineage_date_progress(data_root: Path | str) -> tuple[set[str], set[str], set[str]]:
+    """从来源记录汇总清洗、仿射、建集日期，供多个页面复用。"""
     root = Path(data_root).resolve()
-    payload = load_folder_lineage(root)
-    folders = payload.get("folders", {})
-    if not isinstance(folders, dict):
-        return state
+    folders = load_folder_lineage(root).get("folders", {})
     by_date: dict[str, list[dict[str, object]]] = {}
     for record in folders.values():
         if isinstance(record, dict) and _record_has_data(root, record):
@@ -524,10 +535,7 @@ def sync_pipeline_state_from_lineage(data_root: Path | str, state: PipelineState
             for item in output_records
         ):
             init_dates.add(date_name)
-    state.cleaning.completed_date_names = cleaning_dates
-    state.affine_completed_dates = affine_dates
-    state.init_generated_dates = init_dates
-    return state
+    return cleaning_dates, affine_dates, init_dates
 
 
 def has_active_source_folders(data_root: Path | str, date_name: str) -> bool:

@@ -1,5 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -9,14 +11,18 @@ from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import DatasetSpec
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
-from ramanv2.pipeline import calibration, dataset_sync, supplement
-from ramanv2.pipeline.lineage import initialize_folder_lineage
+from ramanv2.common import file_ops
+from ramanv2.pipeline import calibration, cleaning, dataset_sync, db, lineage, supplement
+from ramanv2.pipeline.cleaning import commit_paths
+from ramanv2.pipeline.folder_ingest import FolderIngestRequest, run_folder_ingest
+from ramanv2.pipeline.lineage import initialize_folder_lineage, record_output_path
 from ramanv2.pipeline.state import (
     PipelineState,
     load_pipeline_state,
     pipeline_state_path_for_spec,
     write_pipeline_state,
 )
+from ramanv2.ui import page_state
 
 
 @pytest.fixture
@@ -54,6 +60,95 @@ def run_full_init_fixture(args):
     spec, state, state_path, plan, selection = args
     return supplement.run_full_init(spec, state, state_path, None,
                                     selected_test_folders=selection, plan=plan)
+
+
+def test_review_drafts_keep_downstream_cache_until_commit(init_paths, monkeypatch):
+    spec, state, state_path, _, _ = init_paths
+    context = SimpleNamespace(data_root=spec.cosmic_dir, state_file=state_path)
+    collect = Mock(wraps=page_state.collect_lineage_date_progress)
+    monkeypatch.setattr(page_state, "collect_lineage_date_progress", collect)
+    revision = page_state.pipeline_lineage_revision(context)
+    assert not page_state.load_page_state(context).cleaning.marked_paths
+
+    relative = "20240101/A1/cell1.arc_data"
+    cleaning.mark_paths(state.cleaning, [relative], "manual_selection")
+    write_pipeline_state(state_path, state)
+    assert page_state.load_page_state(context).cleaning.marked_paths == {relative}
+    assert page_state.pipeline_lineage_revision(context) == revision
+    assert collect.call_count == 1
+
+    commit_paths(spec.cosmic_dir, state, state_path, [relative])
+    assert page_state.pipeline_lineage_revision(context) != revision
+    assert not page_state.load_page_state(context).cleaning.marked_paths
+    assert collect.call_count == 2
+
+
+def test_cleaning_and_ingest_scope_to_changed_date(init_paths, monkeypatch):
+    spec, state, state_path, _, _ = init_paths
+    date, other_date = "20240101", "20240102"
+    axis = np.linspace(400, 1800, 16)
+    for root, current in ((spec.cosmic_dir, other_date), (spec.shift_dir, other_date)):
+        write_arc_data(root / current / "A1" / "cell1.arc_data", axis, axis)
+    initialize_folder_lineage(spec.cosmic_dir)
+    for current in (date, other_date):
+        record_output_path(
+            spec.cosmic_dir, current, "A1", shift_path=str(spec.shift_dir / current / "A1"),
+        )
+    db.refresh_fingerprints(spec.metadata_dir, spec.cosmic_dir)
+    for module in (db, lineage):
+        scan = module.list_arc_data_paths
+
+        def scan_changed_date(path, *args, scan=scan, **kwargs):
+            assert other_date not in path.parts
+            return scan(path, *args, **kwargs)
+
+        monkeypatch.setattr(module, "list_arc_data_paths", scan_changed_date)
+
+    relative = f"{date}/B1/cell1.arc_data"
+    assert commit_paths(spec.cosmic_dir, state, state_path, [relative]).moved_paths == (relative,)
+    assert not (spec.cosmic_dir / relative).exists()
+    spec = replace(spec, cosmic_removal=replace(spec.cosmic_removal, enable=True, min_spectra=2))
+    raw = spec.raw_dir / date / "A2"
+    for i in range(2):
+        write_arc_data(raw / f"cell{i}.arc_data", axis, axis)
+    report = run_folder_ingest(FolderIngestRequest(spec, raw, date, "A2", apply=True))
+    assert report["applied"]
+    with db.connect(db.database_path(spec.metadata_dir)) as connection:
+        rows = connection.execute("SELECT source_id, input_fingerprint FROM folders").fetchall()
+        assert dict(map(tuple, rows))[f"{date}/A2"]
+        assert dict(map(tuple, rows))[f"{other_date}/A1"]
+        rows = connection.execute("SELECT output_fingerprint FROM outputs WHERE kind = 'shift'").fetchall()
+        assert len(rows) == 2 and all(row[0] for row in rows)
+
+
+def test_cleaning_snapshots_only_selected_spectra_and_rolls_back(init_paths, monkeypatch):
+    spec, state, state_path, _, _ = init_paths
+    relative = "20240101/A1/cell1.arc_data"
+    source = spec.cosmic_dir / relative
+    data = source.read_bytes()
+    original_database = state_path.read_bytes()
+
+    def forbid_folder_snapshot(*args, **kwargs):
+        pytest.fail("逐谱提交不应复制目录")
+
+    def fail_after_write(path, new_state):
+        write_pipeline_state(path, new_state)
+        raise RuntimeError("状态写入后失败")
+
+    monkeypatch.setattr(file_ops.shutil, "copytree", forbid_folder_snapshot)
+    with monkeypatch.context() as patch:
+        patch.setattr(cleaning, "write_pipeline_state", fail_after_write)
+        with pytest.raises(RuntimeError, match="状态写入后失败"):
+            commit_paths(spec.cosmic_dir, state, state_path, [relative])
+    assert source.read_bytes() == data
+    assert state_path.read_bytes() == original_database
+    archive = spec.cosmic_dir / "delete" / "manual"
+    assert not archive.exists()
+    assert (spec.cosmic_dir / "20240101/B1/cell1.arc_data").is_file()
+
+    commit_paths(spec.cosmic_dir, state, state_path, [relative])
+    assert not source.parent.exists()
+    assert (archive / relative).read_bytes() == data
 
 
 def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypatch):

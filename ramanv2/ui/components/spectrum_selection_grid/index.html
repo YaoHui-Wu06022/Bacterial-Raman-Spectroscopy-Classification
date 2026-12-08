@@ -27,14 +27,16 @@
     let selected = new Set();
     let lastCardsSignature = "";
     let eventCounter = 0;
+    let pendingSelection = null;
 
     function send(event, payload) {
-      eventCounter += 1;
+      const eventId = String(Date.now()) + "-" + (++eventCounter);
       window.parent.postMessage({
         isStreamlitMessage: true,
         type: "streamlit:setComponentValue",
-        value: Object.assign({event, event_id: String(Date.now()) + "-" + eventCounter}, payload || {})
+        value: Object.assign({event, event_id: eventId}, payload || {})
       }, "*");
+      return eventId;
     }
 
     function resize() {
@@ -56,19 +58,82 @@
       if (selected.has(path)) selected.delete(path); else selected.add(path);
       // 点击先在本地反馈，不等待 Python 保存，也不重建光谱图片。
       renderSelection();
-      send("selection", {selected_paths: Array.from(selected)});
+      pendingSelection = send("selection", {selected_paths: Array.from(selected)});
     }
 
     function render() {
       const cards = args.cards || [];
-      const signature = JSON.stringify(cards);
-      selected = new Set(args.selected_paths || []);
+      const signature = JSON.stringify(cards.map(({relative_path, label, status_text, plot_version, error}) =>
+        [relative_path, label, status_text, plot_version, error]));
+      // 连续点选时，较早的服务端回复不能覆盖仍在等待保存的本地选择。
+      if (pendingSelection === null || pendingSelection === args.selection_event_id) {
+        selected = new Set(args.selected_paths || []);
+        pendingSelection = null;
+      }
       if (signature !== lastCardsSignature) {
         lastCardsSignature = signature;
         renderCards(cards);
       }
       renderSelection();
       resize();
+    }
+
+    function drawSpectrum(canvas, card) {
+      const ctx = canvas.getContext("2d");
+      const bytes = Uint8Array.from(atob(card.points), char => char.charCodeAt(0));
+      const points = new DataView(bytes.buffer);
+      const [xMin, xMax, yMin, yMax] = card.extent;
+      const left = 62, top = 12, width = 536, height = 160;
+      const bottom = top + height;
+      const xPos = x => left + (xMax === xMin ? 0.5 : (x - xMin) / (xMax - xMin)) * width;
+      const yPos = y => bottom - (yMax === yMin ? 0.5 : 0.04 + 0.92 * (y - yMin) / (yMax - yMin)) * height;
+      const label = value => String(Number(value.toPrecision(4)));
+      ctx.fillStyle = "#172033";
+      ctx.font = "13px sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.strokeStyle = "#e1e5ec";
+      ctx.beginPath();
+      for (let i = 0; i <= 4; i++) {
+        const x = left + i * width / 4;
+        const yValue = yMin + i * (yMax - yMin) / 4;
+        const y = yMax === yMin ? top + height / 2 : yPos(yValue);
+        ctx.moveTo(x, top);
+        ctx.lineTo(x, bottom);
+        ctx.moveTo(left, y);
+        ctx.lineTo(left + width, y);
+        ctx.textAlign = "center";
+        if (xMin !== xMax || i === 2) ctx.fillText(label(xMin + i * (xMax - xMin) / 4), x, bottom + 12);
+        ctx.textAlign = "right";
+        if (yMin !== yMax || i === 2) ctx.fillText(label(yValue), left - 6, y, left - 20);
+      }
+      ctx.stroke();
+      ctx.textAlign = "center";
+      ctx.fillText("Wavenumber (cm⁻¹)", left + width / 2, 205);
+      ctx.save();
+      ctx.translate(12, top + height / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText("Intensity", 0, 0);
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.strokeStyle = "#2563eb";
+      ctx.lineWidth = 1.5;
+      let previousX = NaN;
+      for (let offset = 0; offset < points.byteLength; offset += 8) {
+        const x = points.getFloat32(offset, true);
+        const y = points.getFloat32(offset + 4, true);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          previousX = NaN;
+          continue;
+        }
+        if (!Number.isFinite(previousX) || (card.gap !== null && Math.abs(x - previousX) > card.gap)) {
+          ctx.moveTo(xPos(x), yPos(y));
+        } else {
+          ctx.lineTo(xPos(x), yPos(y));
+        }
+        previousX = x;
+      }
+      ctx.stroke();
     }
 
     function renderCards(cards) {
@@ -99,11 +164,14 @@
           error.textContent = card.error;
           wrapper.appendChild(error);
         } else {
-          const image = document.createElement("img");
-          image.className = "plot";
-          image.alt = card.label || card.relative_path;
-          image.src = card.image_data;
-          wrapper.appendChild(image);
+          const canvas = document.createElement("canvas");
+          canvas.className = "plot";
+          canvas.width = 612;
+          canvas.height = 216;
+          canvas.setAttribute("role", "img");
+          canvas.setAttribute("aria-label", card.label || card.relative_path);
+          drawSpectrum(canvas, card);
+          wrapper.appendChild(canvas);
         }
         if (!card.error) wrapper.addEventListener("click", () => toggle(card.relative_path));
         grid.appendChild(wrapper);

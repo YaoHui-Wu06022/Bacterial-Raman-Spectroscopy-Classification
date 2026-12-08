@@ -7,14 +7,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
-import torch
 
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_files, read_json
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.arc_data import load_arc_intensity
 from ramanv2.data.profiles import resolve_selection
-from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation.metrics_report import (
     MAPPED_PARENT_DIR_NAME,
     write_mapped_parent_report,
@@ -38,10 +36,7 @@ from ramanv2.inference.spectrum_input import (
     sample_folder_spectra,
 )
 from ramanv2.inference.folder_labels import build_test_folder_labels, compute_folder_metrics
-from ramanv2.inference.predictor import Predictor, load_predictor
-
-
-_TEST_BATCH_SIZE = 256
+from ramanv2.inference.predictor import load_predictor
 
 
 def resolve_preprocessed_test_dir(
@@ -69,7 +64,7 @@ def evaluate_test_set(
     ``train_dir`` 用于非注册表数据集显式指定训练根。
     传入 ``baseline_spec`` 时，PCA-SVM 在相同测试谱上评估并返回其结果目录。
     """
-    context = load_experiment_data_context(source_dir, train_dir)
+    context = load_experiment_data_context(source_dir, train_dir, load_intensity_enable=False)
     run_entry = resolve_run_entry(context)
     level_name = run_entry.level_name
     target_device = resolve_device(device)
@@ -101,12 +96,16 @@ def evaluate_test_set(
         raise RuntimeError(f"测试集没有属于 {run_entry.run_dir} 类别范围的样本")
 
     predictor = load_predictor(run_entry.run_dir, target_device)
-    preprocessor = InputPreprocessor(context.input_spec, predictor.device)
-    predicted = _predict_indices(predictor, preprocessor, sample_paths, indices)
     truth = labels[indices].tolist()
     class_names = level_class_names
     folders = [sample_folders[int(index)] for index in indices]
     test_paths = [sample_paths[int(index)] for index in indices]
+    is_cuda = predictor.device.type == "cuda"
+    predicted = predictor.predict_intensity_class_ids(
+        (load_arc_intensity(path) for path in test_paths),
+        batch_size=256 if is_cuda else 64,
+        probability_order_enable=not is_cuda,
+    )
 
     result_dir = run_entry.run_dir / TEST_RESULT_DIR_NAME
     parent = predictor.parent_labels
@@ -219,51 +218,6 @@ def _scan_test_set(
     if not sample_paths:
         raise RuntimeError(f"测试目录中没有 .arc_data 光谱：{test_path}")
     return folder_names, sample_paths, sample_folders
-
-
-def _predict_indices(
-    predictor: Predictor,
-    preprocessor: InputPreprocessor,
-    sample_paths: list[Path],
-    indices: np.ndarray,
-) -> list[int]:
-    """逐条预测指定样本，返回全局类别索引。
-
-    测试集已由 ``build_test`` 预处理到统一网格，这里直接沿用训练侧的
-    ``InputPreprocessor``，不再重复基线、裁剪或插值。
-    GPU 下按批 forward，避免逐条 batch=1 的 kernel 启动开销。
-    """
-    if predictor.device.type == "cuda":
-        return _predict_indices_batched(predictor, preprocessor, sample_paths, indices)
-    predictions: list[int] = []
-    for sample_index in indices:
-        inputs = preprocessor.preprocess_intensity(
-            load_arc_intensity(sample_paths[int(sample_index)])
-        )
-        predictions.append(predictor.predict_tensor(inputs, top_k=1)[0].class_id)
-    return predictions
-
-
-def _predict_indices_batched(
-    predictor: Predictor,
-    preprocessor: InputPreprocessor,
-    sample_paths: list[Path],
-    indices: np.ndarray,
-) -> list[int]:
-    """GPU 批量推理：逐批预处理并堆叠成 ``[B, C, L]`` 一次 forward。"""
-    predictions: list[int] = []
-    for start in range(0, len(indices), _TEST_BATCH_SIZE):
-        chunk = indices[start : start + _TEST_BATCH_SIZE]
-        batch = torch.cat(
-            [
-                preprocessor.preprocess_intensity(
-                    load_arc_intensity(sample_paths[int(sample_index)])
-                )
-                for sample_index in chunk
-            ]
-        )
-        predictions.extend(predictor.predict_batch_class_ids(batch))
-    return predictions
 
 
 __all__ = [

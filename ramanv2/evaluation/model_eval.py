@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_directory
 from ramanv2.experiments.run_context import VAL_RESULT_DIR_NAME
-from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.data_context import (
     ExperimentDataContext,
     RunEntry,
@@ -25,7 +24,7 @@ def evaluate_model_run(
     train_dir: Path | str | None = None,
 ) -> Path:
     """评估实验根目录的模型在其类别范围内的验证集表现。"""
-    context = load_experiment_data_context(source_dir, train_dir)
+    context = load_experiment_data_context(source_dir, train_dir, load_intensity_enable=False)
     return evaluate_model_slot(context, resolve_run_entry(context), device)
 
 
@@ -39,18 +38,12 @@ def evaluate_model_slot(
     dataset_index = context.dataset_index
     level_index = dataset_index.head_name_to_idx[run_entry.level_name]
     class_names = predictor.resolve_target_class_names()
-    preprocessor = InputPreprocessor(context.input_spec, predictor.device)
-    paths: list[str] = []
-    labels: list[int] = []
-    predictions: list[int] = []
-    for sample_index in context.validation_indices:
-        inputs = preprocessor.preprocess_intensity(
-            dataset_index.get_raw_intensity(int(sample_index))
-        )
-        prediction = predictor.predict_tensor(inputs, top_k=1)[0]
-        paths.append(str(dataset_index.samples[sample_index]))
-        labels.append(int(dataset_index.level_labels[sample_index, level_index]))
-        predictions.append(prediction.class_id)
+    indices = context.validation_indices
+    paths = [str(dataset_index.samples[index]) for index in indices]
+    labels = dataset_index.level_labels[indices, level_index].tolist()
+    predictions = predictor.predict_intensity_class_ids(
+        dataset_index.get_raw_intensity(int(index)) for index in indices
+    )
     target = run_entry.run_dir / VAL_RESULT_DIR_NAME
     parent = predictor.parent_labels
     with TemporaryDirectory(dir=target.parent) as directory:

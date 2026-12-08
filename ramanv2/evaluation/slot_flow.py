@@ -53,7 +53,7 @@ def evaluate_slot_bundle(
     baseline_mapped_parent_result_dir = None
     baseline_mapped_parent_metrics = None
     if include_model or include_baseline:
-        context = load_experiment_data_context(target_dir, train_dir)
+        context = load_experiment_data_context(target_dir, train_dir, load_intensity_enable=include_baseline)
         entry = resolve_run_entry(context)
         target_dir = entry.run_dir
         if include_model:

@@ -8,9 +8,10 @@ from collections.abc import Callable
 import streamlit as st
 
 from ramanv2.common.paths import DATASET_ROOT
-from ramanv2.data.datasets import DatasetRegistry, load_dataset_registry
+from ramanv2.data.datasets import DatasetRegistry
 from ramanv2.pipeline.state import load_pipeline_state
 from ramanv2.ui.page_context import PageContext, build_page_context
+from ramanv2.ui.read_cache import load_page_dataset_registry
 
 
 PageRenderer = Callable[[PageContext], None]
@@ -67,7 +68,7 @@ def _select_dataset_id(registry: DatasetRegistry) -> str:
 def main() -> None:
     st.set_page_config(page_title="Raman 光谱流程", layout="wide")
     try:
-        registry = load_dataset_registry(DATASET_ROOT)
+        registry = load_page_dataset_registry(DATASET_ROOT)
     except FileNotFoundError as error:
         st.info(str(error))
         return

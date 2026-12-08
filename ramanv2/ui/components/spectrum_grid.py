@@ -4,21 +4,13 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
-from io import BytesIO
 from pathlib import Path
 
-import matplotlib
+import numpy as np
 import streamlit as st
 import streamlit.components.v1 as components
 
-matplotlib.use("Agg")
-from matplotlib import pyplot as plt
-
-from ramanv2.common.plotting import configure_matplotlib_fonts
 from ramanv2.data.arc_data import read_arc_data
-
-
-configure_matplotlib_fonts()
 
 
 PAGE_SIZE = 9
@@ -37,9 +29,11 @@ def render_spectrum_grid(
     on_change: Callable[[], None] | None = None,
 ) -> dict[str, object] | None:
     """渲染光谱网格并返回最近一次点击事件。"""
+    event = st.session_state.get(key)
     return _COMPONENT(
         cards=cards,
         selected_paths=sorted(selected_paths),
+        selection_event_id=event.get("event_id") if isinstance(event, dict) else None,
         key=key,
         on_change=on_change,
         default={"event": "none", "event_id": "initial"},
@@ -71,25 +65,26 @@ def _store_session_page(key: str, index: int) -> None:
     st.session_state[key] = index
 
 
-@st.cache_data(show_spinner=False)
-def _build_spectrum_image(path_string: str, modified_ns: int) -> str:
-    del modified_ns
+@st.cache_data(show_spinner=False, max_entries=256)
+def _build_spectrum_plot(path_string: str, version: str) -> dict[str, object]:
+    """发送全部测量点，由浏览器绘图，保留清洗需要观察的窄尖峰。"""
     wavenumbers, intensities = read_arc_data(Path(path_string))
-    if not wavenumbers.size or not intensities.size:
+    valid = np.isfinite(wavenumbers) & np.isfinite(intensities)
+    if not valid.any():
         raise ValueError("文件没有可读取的两列光谱数据")
-    figure, axis = plt.subplots(figsize=(5.1, 1.8), dpi=120)
-    try:
-        axis.plot(wavenumbers, intensities, color="#2563eb", linewidth=0.9)
-        axis.set_xlabel("Wavenumber (cm$^{-1}$)", fontsize=7)
-        axis.set_ylabel("Intensity", fontsize=7)
-        axis.tick_params(axis="both", labelsize=6)
-        axis.grid(alpha=0.18, linewidth=0.4)
-        figure.tight_layout(pad=0.5)
-        output = BytesIO()
-        figure.savefig(output, format="png")
-    finally:
-        plt.close(figure)
-    return f"data:image/png;base64,{base64.b64encode(output.getvalue()).decode('ascii')}"
+    points = np.column_stack((wavenumbers, intensities)).astype("<f4")
+    points[~valid] = np.nan
+    x, y = points[valid].T
+    steps = np.abs(np.diff(x))
+    steps = steps[steps > 0]
+    # 实际缺测的宽间隔断开，已测到的坏段仍保留供人工审谱。
+    gap = float(5.0 * np.median(steps)) if steps.size >= 3 else None
+    return {
+        "points": base64.b64encode(points.tobytes()).decode("ascii"),
+        "extent": [float(x.min()), float(x.max()), float(y.min()), float(y.max())],
+        "gap": gap,
+        "plot_version": version,
+    }
 
 
 def build_spectrum_card(
@@ -103,7 +98,9 @@ def build_spectrum_card(
     if status_text is not None:
         card["status_text"] = status_text
     try:
-        card["image_data"] = _build_spectrum_image(str(read_path), read_path.stat().st_mtime_ns)
+        stat = read_path.stat()
+        version = f"{stat.st_mtime_ns}:{stat.st_size}"
+        card.update(_build_spectrum_plot(str(read_path), version))
     except (OSError, ValueError) as error:
         card["error"] = f"读取失败：{error}"
     return card

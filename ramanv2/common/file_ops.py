@@ -163,8 +163,8 @@ def publish_directories(directories: dict[Path, Path | None]):
 
 
 @contextmanager
-def preserve_paths(paths: list[Path]):
-    """跨源谱和派生产物操作失败时恢复快照；只用于明确列出的非嵌套目标。"""
+def preserve_paths(paths: list[Path], *, backup_dir: Path | None = None):
+    """失败时恢复明确列出的目标；可把快照放到同卷的独立目录。"""
     targets = list(dict.fromkeys(path.resolve() for path in paths))
     if any(path == path.parent for path in targets):
         raise ValueError("不能为文件系统根目录创建操作快照")
@@ -174,7 +174,7 @@ def preserve_paths(paths: list[Path]):
     rollback_failed = False
     try:
         for target in targets:
-            backup = create_temporary_path(target)
+            backup = create_temporary_path(target if backup_dir is None else backup_dir / target.name)
             existed = target.exists()
             snapshots.append((target, backup, existed))
             if target.is_dir():

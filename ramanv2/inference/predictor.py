@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from functools import cached_property
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from ramanv2.core.config import InputConfig
 from ramanv2.core.input_spec import InputSpec, build_input_spec
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
 from ramanv2.experiments.run_manifest import (
     ParentLabels,
@@ -74,10 +78,32 @@ class Predictor:
             for index in probabilities.argsort(descending=True)[:count].tolist()
         ]
 
-    def predict_batch_class_ids(self, values: torch.Tensor) -> list[int]:
+    def predict_batch_class_ids(
+        self, values: torch.Tensor, *, probability_order_enable: bool = False,
+    ) -> list[int]:
         """返回一批光谱的 Top-1 类别索引。"""
-        with torch.no_grad():
-            return self.model(values.to(self.device)).argmax(dim=1).tolist()
+        model = self.model
+        with torch.inference_mode():
+            logits = model(values.to(self.device))
+            if probability_order_enable:
+                # 沿用旧逐谱评估的概率排序，保留其平票口径。
+                return logits.softmax(dim=1).argsort(dim=1, descending=True)[:, 0].tolist()
+            return logits.argmax(dim=1).tolist()
+
+    def predict_intensity_class_ids(
+        self, intensities: Iterable[np.ndarray], *, batch_size: int = 64,
+        probability_order_enable: bool = True,
+    ) -> list[int]:
+        """按输入顺序逐批构建 FP32 通道并预测已预处理的强度数组。"""
+        preprocessor = InputPreprocessor(self.input_spec, self.device)
+        spectra = iter(intensities)
+        predictions: list[int] = []
+        while batch := list(islice(spectra, batch_size)):
+            inputs = preprocessor.preprocess_batch(torch.from_numpy(np.stack(batch)))
+            predictions.extend(self.predict_batch_class_ids(
+                inputs, probability_order_enable=probability_order_enable,
+            ))
+        return predictions
 
 
 def predict_spectrum(predictor: Predictor, inputs: torch.Tensor, filename: str, top_k: int) -> dict[str, Any]:

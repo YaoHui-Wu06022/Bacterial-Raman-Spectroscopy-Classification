@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from pickle import UnpicklingError
 from tempfile import TemporaryDirectory
-from typing import Sequence
 
 import joblib
 import numpy as np
+import torch
 from sklearn import __version__ as sklearn_version
 from sklearn.decomposition import PCA
 from sklearn.pipeline import Pipeline, make_pipeline
@@ -18,12 +19,14 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
 from ramanv2.common.file_ops import publish_directories, publish_file, read_json
+from ramanv2.core.input_spec import InputSpec
 from ramanv2.data.arc_data import load_arc_intensity
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation.metrics_report import write_baseline_report, write_mapped_parent_report, write_pca_scatter
 from ramanv2.experiments.data_context import ExperimentDataContext
 from ramanv2.experiments.run_context import BASELINE_VAL_RESULT_DIR_NAME, METRICS_FILE_NAME
 from ramanv2.experiments.run_manifest import RunEntry, resolve_parent_labels
+from ramanv2.spectra.normalize import normalize_spectrum
 
 
 _BASELINE_MODEL_FILE_NAME = "pca_svm.joblib"
@@ -101,12 +104,8 @@ def predict_baseline_test(
         baseline = _fit_baseline(train_features, train_labels, spec)
         _save_baseline(model_path, fit_key, baseline)
 
-    preprocessor = InputPreprocessor(context.input_spec, "cpu")
-    test_features = np.stack(
-        [
-            _extract_spectrum_features(preprocessor, load_arc_intensity(path), spec.all_channels_enable)
-            for path in sample_paths
-        ]
+    test_features = _collect_spectrum_features(
+        (load_arc_intensity(path) for path in sample_paths), context.input_spec, spec.all_channels_enable,
     )
     return baseline.predict(test_features), _build_baseline_metadata(baseline, spec, fit_key)
 
@@ -180,26 +179,31 @@ def _extract_features(
 ) -> tuple[np.ndarray, np.ndarray]:
     """从确定性模型输入提取特征和对应类别标签。"""
     level_index = context.dataset_index.head_name_to_idx[level_name]
-    preprocessor = InputPreprocessor(context.input_spec, "cpu")
-    features: list[np.ndarray] = []
-    labels: list[int] = []
-    for sample_index in indices:
-        intensity = context.dataset_index.get_raw_intensity(int(sample_index))
-        features.append(_extract_spectrum_features(preprocessor, intensity, all_channels_enable))
-        labels.append(int(context.dataset_index.level_labels[sample_index, level_index]))
-    if not features:
-        raise RuntimeError("筛选后没有有效样本")
-    return np.stack(features), np.asarray(labels, dtype=np.int64)
+    features = _collect_spectrum_features(
+        (context.dataset_index.get_raw_intensity(int(index)) for index in indices),
+        context.input_spec,
+        all_channels_enable,
+    )
+    return features, context.dataset_index.level_labels[indices, level_index].astype(np.int64, copy=False)
 
 
-def _extract_spectrum_features(
-    preprocessor: InputPreprocessor,
-    intensity: np.ndarray,
+def _collect_spectrum_features(
+    intensities: Iterable[np.ndarray],
+    input_spec: InputSpec,
     all_channels_enable: bool,
 ) -> np.ndarray:
-    """复用确定性光谱预处理，按基线配置选择主通道或全部通道。"""
-    values = preprocessor.preprocess_intensity(intensity)[0].cpu().numpy()
-    return values.reshape(-1) if all_channels_enable else values[0]
+    """主通道仅批量归一化；全部通道沿用模型输入处理。"""
+    if all_channels_enable:
+        preprocessor = InputPreprocessor(input_spec, "cpu")
+        features = [preprocessor.preprocess_intensity(values).reshape(-1).numpy() for values in intensities]
+    else:
+        features = list(intensities)
+    if not features:
+        raise RuntimeError("筛选后没有有效样本")
+    matrix = np.stack(features)
+    if all_channels_enable:
+        return matrix
+    return normalize_spectrum(torch.from_numpy(matrix), input_spec.norm_method).numpy()
 
 
 def _write_pca_summary(result_dir: Path, pca: PCA) -> None:

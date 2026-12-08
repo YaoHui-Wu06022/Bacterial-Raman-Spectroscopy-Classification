@@ -260,6 +260,15 @@ def load_lineage_payload(path: Path | str) -> dict[str, object] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def load_lineage_revision(path: Path | str) -> str:
+    """读取来源记录的版本，审核草稿写入 pipeline_state 时不变。"""
+    if not Path(path).is_file():
+        return ""
+    with connect(path) as connection:
+        row = connection.execute("SELECT updated_at FROM lineage WHERE id = 1").fetchone()
+    return str(row["updated_at"]) if row is not None else ""
+
+
 def save_state_payload(path: Path | str, payload: dict[str, object]) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     with connect(path) as connection:
@@ -294,15 +303,19 @@ def fingerprint_paths(paths: Iterable[Path], root: Path) -> str:
     return digest.hexdigest()
 
 
-def refresh_fingerprints(metadata_dir: Path | str, cosmic_root: Path | str) -> dict[str, int]:
-    """重算来源文件夹和已有产物的指纹，供 db-check 比较。"""
+def refresh_fingerprints(
+    metadata_dir: Path | str, cosmic_root: Path | str, *, date_names: set[str] | None = None,
+) -> dict[str, int]:
+    """重算来源和产物指纹；定向入库时只触及谱系已刷新的日期。"""
     directory = Path(metadata_dir).resolve()
     db_path = database_path(directory)
     cosmic = Path(cosmic_root).resolve()
     folders_updated = 0
     outputs_updated = 0
     with connect(db_path) as connection:
-        for row in connection.execute("SELECT source_id, date, folder FROM folders").fetchall():
+        where_date = "" if date_names is None else " WHERE date IN (" + ", ".join("?" for _ in date_names) + ")"
+        dates = tuple(sorted(date_names)) if date_names is not None else ()
+        for row in connection.execute("SELECT source_id, date, folder FROM folders" + where_date, dates).fetchall():
             source_id = str(row["source_id"])
             source = cosmic / str(row["date"]) / str(row["folder"])
             paths = list_arc_data_paths(source)
@@ -312,7 +325,8 @@ def refresh_fingerprints(metadata_dir: Path | str, cosmic_root: Path | str) -> d
                 (fingerprint, source_id),
             )
             folders_updated += 1
-        for row in connection.execute("SELECT source_id, kind, path FROM outputs").fetchall():
+        output_query = "SELECT outputs.source_id, outputs.kind, outputs.path FROM outputs JOIN folders USING (source_id)"
+        for row in connection.execute(output_query + where_date, dates).fetchall():
             path = row["path"]
             if not path:
                 continue

@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 import torch
@@ -6,6 +8,30 @@ from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
 from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.experiments.run_manifest import build_hierarchy_meta, write_hierarchy_meta
+from ramanv2.ui import read_cache
+
+
+def test_result_and_inference_pages_reuse_experiment_listing(tmp_path, monkeypatch):
+    parent = tmp_path / "20261208"
+    model = parent / "model_42"
+    archived = parent / "archived_42"
+    run_meta = build_hierarchy_meta(HierarchySpec.flat(), ["AAA"], trained=True)
+    for run in (model, archived):
+        write_hierarchy_meta(run / "hierarchy_meta.json", run_meta)
+    (model / "model.pt").touch()
+    (model / "shared_config.yaml").touch()
+    (archived / "val_result").mkdir()
+    (archived / "val_result" / "artifact").mkdir()
+    write_hierarchy_meta(archived / "val_result" / "artifact" / "hierarchy_meta.json", run_meta)
+    (archived / "val_result" / "artifact" / "val_result").mkdir()
+    scan = Mock(wraps=read_cache.collect_experiment_dirs)
+    monkeypatch.setattr(read_cache, "collect_experiment_dirs", scan)
+    assert read_cache.list_page_experiment_dirs(tmp_path, 0, for_results=True) == (model, archived)
+    assert read_cache.list_page_experiment_dirs(tmp_path, 0) == (model,)
+    assert scan.call_count == 1
+    write_hierarchy_meta(model / "hierarchy_meta.json", {**run_meta, "trained": False})
+    assert not read_cache.list_page_experiment_dirs(tmp_path, 1)
+    assert scan.call_count == 2
 
 
 @pytest.mark.parametrize(("hierarchical", "relative_dir"), [(False, "AA/batch"), (True, "A")])

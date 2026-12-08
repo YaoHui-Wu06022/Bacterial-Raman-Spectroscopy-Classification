@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 
+from ramanv2.pipeline.db import load_lineage_revision
+from ramanv2.pipeline.lineage import collect_lineage_date_progress, lineage_path
 from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
-from ramanv2.pipeline.lineage import load_pipeline_progress
 from ramanv2.ui.page_context import PageContext
 
 
@@ -80,27 +83,55 @@ def render_action_error(label: str, error: Exception) -> None:
     st.error(f"{label}失败：{error}")
 
 
-@st.cache_data(show_spinner=False)
-def _cached_pipeline_progress(
-    data_root: str, state_path: str, revision: int,
-) -> PipelineState:
-    """缓存同一 SQLite 版本下的流水线门禁。"""
-    return load_pipeline_progress(data_root, state_path)
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_pipeline_state(state_path: str, revision: int) -> PipelineState:
+    del revision
+    return load_pipeline_state(state_path)
 
 
-def pipeline_revision(context: PageContext) -> int:
-    """流程状态、来源走向和默认名单存于同一 SQLite 文件。"""
-    state_file = context.state_file
-    return state_file.stat().st_mtime_ns if state_file.is_file() else 0
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_lineage_revision(path: str, database_revision: int) -> str:
+    del database_revision
+    return load_lineage_revision(path)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_lineage_progress(
+    data_root: str, revision: str, cleaning_version: int,
+) -> tuple[set[str], set[str], set[str]]:
+    del revision, cleaning_version
+    return collect_lineage_date_progress(data_root)
+
+
+def _file_revision(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+def pipeline_lineage_revision(context: PageContext) -> str:
+    """下游页读取来源版本，点选光谱写入的草稿不使产物缓存失效。"""
+    path = lineage_path(context.data_root)
+    return _cached_lineage_revision(str(path), _file_revision(path))
+
+
+def load_page_review_state(context: PageContext) -> PipelineState:
+    """翻页只需要持久化审核状态；数据库不变时复用读取结果。"""
+    return _cached_pipeline_state(str(context.state_file), _file_revision(context.state_file))
 
 
 def load_page_state(context: PageContext) -> PipelineState:
-    """读取业务门禁；数据库变更后自动失效页面缓存。"""
-    return _cached_pipeline_progress(
-        str(context.data_root.resolve()),
-        str(context.state_file),
-        pipeline_revision(context),
-    )
+    """单独缓存审核状态和来源日期汇总，点选后只重读前者。"""
+    state = load_page_review_state(context)
+    root = context.data_root
+    if root.is_dir() and lineage_path(root).is_file():
+        (
+            state.cleaning.completed_date_names,
+            state.affine_completed_dates,
+            state.init_generated_dates,
+        ) = _cached_lineage_progress(str(root), pipeline_lineage_revision(context), ui_cache_version("cleaning"))
+    return state
 
 
 def write_page_state(context: PageContext, state: PipelineState) -> None:

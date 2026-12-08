@@ -10,23 +10,25 @@ import streamlit as st
 from ramanv2.common.file_ops import read_json
 from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.count import collect_taxon_counts, summarize_dataset, summarize_dataset_hierarchy
+from ramanv2.data.dataset_mapping import resolve_taxonomy_path
+from ramanv2.data.datasets import DATASET_CONFIG_FILE_NAME, DatasetRegistry, load_dataset_registry
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.runtime.index import DatasetIndex
-from ramanv2.pipeline.cleaning import scan_date_names
+from ramanv2.experiments.run_manifest import collect_experiment_dirs
 
 
-@st.cache_data(show_spinner=False)
-def cached_dataset_summary(root_dir: str, version: int | tuple[int, int]) -> dict[str, int | bool]:
+@st.cache_data(show_spinner=False, max_entries=32)
+def cached_dataset_summary(root_dir: str, version: tuple[int, str, str]) -> dict[str, int | bool]:
     """缓存数据集统计；版本由页面写入操作主动递增。"""
     del version
     return summarize_dataset(Path(root_dir))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=16)
 def cached_dataset_hierarchy_summary(
     root_dir: str,
     hierarchy_payload: str,
-    version: int | tuple[int, int],
+    version: tuple[int, str, str],
 ) -> dict[str, object]:
     """按分类配置缓存类别数量。"""
     del version
@@ -36,11 +38,11 @@ def cached_dataset_hierarchy_summary(
     )
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=16)
 def cached_dataset_taxon_counts(
     root_dir: str,
     hierarchy_payload: str,
-    version: int,
+    version: tuple[int, str, str],
 ) -> dict[str, object]:
     """缓存类别明细，分类配置或数据变化时失效。"""
     del version
@@ -48,16 +50,6 @@ def cached_dataset_taxon_counts(
         Path(root_dir),
         HierarchySpec.from_payload(json.loads(hierarchy_payload)),
     )
-
-
-@st.cache_data(show_spinner=False)
-def cached_directory_names(root_dir: str, version: int) -> tuple[str, ...]:
-    """缓存日期目录名称，外部变更由重新扫描按钮刷新。"""
-    del version
-    root = Path(root_dir)
-    if not root.is_dir():
-        return ()
-    return tuple(scan_date_names(root))
 
 
 @st.cache_resource(show_spinner=False)
@@ -77,7 +69,7 @@ def cached_dataset_index(train_dir: str, version: int, hierarchy_json: str) -> D
         return None
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=128)
 def cached_json_file(path_string: str, modified_ns: int, size: int) -> dict[str, object] | None:
     """缓存页面只读 JSON；修改时间或大小变化会自动失效。"""
     del modified_ns, size
@@ -87,6 +79,54 @@ def cached_json_file(path_string: str, modified_ns: int, size: int) -> dict[str,
     except (OSError, ValueError, TypeError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _path_stamp(path: Path) -> tuple[int, int]:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return 0, 0
+    return stat.st_mtime_ns, stat.st_size
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_dataset_registry(root: str, fingerprints: tuple[tuple[str, int, int], ...]) -> DatasetRegistry:
+    del fingerprints
+    return load_dataset_registry(root)
+
+
+def load_page_dataset_registry(root: Path) -> DatasetRegistry:
+    """切页时仅检查数据集配置和分类文件的指纹，沿用注册表的完整校验。"""
+    fingerprints = []
+    if root.is_dir():
+        for directory in sorted(root.iterdir()):
+            if not directory.is_dir():
+                continue
+            config_path = directory / DATASET_CONFIG_FILE_NAME
+            stamp = _path_stamp(config_path)
+            if stamp == (0, 0):
+                fingerprints.append((str(directory), *_path_stamp(directory)))
+                continue
+            fingerprints.append((str(config_path), *stamp))
+            config = cached_json_file(str(config_path), *stamp) or {}
+            taxonomy = resolve_taxonomy_path(config.get("taxonomy"), directory)
+            if taxonomy is not None:
+                fingerprints.append((str(taxonomy), *_path_stamp(taxonomy)))
+    return _cached_dataset_registry(str(root), tuple(fingerprints))
+
+
+@st.cache_data(show_spinner=False, ttl=5, max_entries=12)
+def _cached_experiment_dirs(
+    root: str, root_stamp: tuple[int, int], training_version: int,
+) -> tuple[tuple[Path, bool], ...]:
+    del root_stamp, training_version
+    return collect_experiment_dirs(root)
+
+
+def list_page_experiment_dirs(root: Path, training_version: int, *, for_results: bool = False) -> tuple[Path, ...]:
+    """结果和推理页共享扫描；同一日期下的外部新实验会在短缓存过期后发现。"""
+    scans = _cached_experiment_dirs(str(root), _path_stamp(root), training_version)
+    return tuple(path for path, inference_enable in scans if for_results or inference_enable)
 
 
 @st.cache_data(show_spinner=False)

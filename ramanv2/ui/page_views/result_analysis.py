@@ -26,17 +26,17 @@ from ramanv2.evaluation.pca_svm import BaselineSpec
 from ramanv2.evaluation.slot_flow import evaluate_slot_bundle
 from ramanv2.experiments.run_manifest import (
     can_recompute_results,
-    find_experiment_dirs,
     load_hierarchy_meta,
     resolve_global_level,
 )
-from ramanv2.ui.read_cache import cached_json_file, cached_text_file
+from ramanv2.ui.read_cache import cached_json_file, cached_text_file, list_page_experiment_dirs
 from ramanv2.ui.formatting import format_ratio, relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_ANALYSIS,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     render_action_error,
+    ui_cache_version,
 )
 
 
@@ -52,7 +52,7 @@ def render_result_analysis_page(context) -> None:
     """直接读取选中实验的模型报告。"""
     st.title("结果分析")
     root = context.experiment_root(context.profile())
-    experiments = find_experiment_dirs(root, for_results=True)
+    experiments = list_page_experiment_dirs(root, ui_cache_version("training"), for_results=True)
     if not experiments:
         st.info("当前数据集的输出目录中没有可查看的实验。")
         return

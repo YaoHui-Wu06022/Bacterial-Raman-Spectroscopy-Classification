@@ -15,6 +15,8 @@ from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import write_dataset_config
 from ramanv2.data.profiles import resolve_selection
+from ramanv2.data.runtime import index
+from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation.independent_test import evaluate_test_set
 from ramanv2.evaluation.model_eval import evaluate_model_run
 from ramanv2.evaluation.slot_flow import format_test_report
@@ -45,9 +47,9 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
     selection = resolve_selection(dataset_id, project_root=tmp_path)
     train_dir = dataset_dir / selection.profile.root_train_clean
     axis = np.linspace(400, 1800, 32, dtype=np.float32)
-    for index, folder in enumerate(folders):
+    for class_index, folder in enumerate(folders):
         for cell in range(4):
-            waveform = np.sin(axis / (20 + index * 10) + cell * 0.1)
+            waveform = np.sin(axis / (20 + class_index * 10) + cell * 0.1)
             write_arc_data(train_dir / folder / f"cell{cell}.arc_data", axis, waveform)
     config = build_config({
         "dataset_id": dataset_id,
@@ -135,7 +137,17 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
     context = load_experiment_data_context(slot, train_dir)
     assert len(context.train_indices) + len(context.validation_indices) == len(folders) * 4
     assert not set(context.train_indices).intersection(context.validation_indices)
-    validation = evaluate_model_run(slot, device="cpu", train_dir=train_dir)
+    read_paths = []
+    original_read = index.load_arc_intensity
+
+    def count_reads(path):
+        read_paths.append(Path(path))
+        return original_read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "load_arc_intensity", count_reads)
+        validation = evaluate_model_run(slot, device="cpu", train_dir=train_dir)
+    assert read_paths == [Path(context.dataset_index.samples[i]) for i in context.validation_indices]
     assert validation == experiment_dir / "val_result"
     assert (validation / "mapped_parent" / "metrics.json").is_file()
     test_dir = dataset_dir / "test"
@@ -143,24 +155,34 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
         for cell in range(11):
             write_arc_data(test_dir / folder / f"cell{cell}.arc_data", axis, np.sin(axis / 20 + cell))
         write_arc_data(test_dir / folder / "cell0_001.arc_data", axis, np.sin(axis / 20))
-    prediction_paths = []
-    original_predict = Predictor.predict_tensor
+    batch_sizes = []
+    original_predict = Predictor.predict_batch_class_ids
 
-    def count_prediction(self, values, top_k):
-        prediction_paths.append(len(values))
-        return original_predict(self, values, top_k)
+    def count_prediction(self, values, **kwargs):
+        batch_sizes.append(len(values))
+        return original_predict(self, values, **kwargs)
 
+    read_paths.clear()
     with monkeypatch.context() as patch:
-        patch.setattr(Predictor, "predict_tensor", count_prediction)
+        patch.setattr(index, "load_arc_intensity", count_reads)
+        patch.setattr(Predictor, "predict_batch_class_ids", count_prediction)
         report = evaluate_test_set(slot, "cpu", test_dir, train_dir=train_dir)
     assert Path(report["result_dir"]) == experiment_dir / "test_result"
-    assert sum(prediction_paths) == report["sample_count"] == 20
+    assert batch_sizes == [20] and report["sample_count"] == 20
+    assert not read_paths
 
     def read_rows(directory):
         with (Path(directory) / "test_eval_results.csv").open(encoding="utf-8", newline="") as file:
             return list(csv.DictReader(file))
 
     species_rows = read_rows(report["result_dir"])
+    predictor = load_predictor(slot, "cpu")
+    preprocessor = InputPreprocessor(predictor.input_spec, "cpu")
+    expected_predictions = []
+    for row in species_rows:
+        inputs = preprocessor.preprocess_intensity(original_read(Path(row["path"])))
+        expected_predictions.append(predictor.predict_tensor(inputs, top_k=1)[0].class_id)
+    assert [int(row["label_pred"]) for row in species_rows] == expected_predictions
     parent_rows = read_rows(report["mapped_parent_result_dir"])
     assert [row["path"] for row in species_rows] == [row["path"] for row in parent_rows]
     assert all(

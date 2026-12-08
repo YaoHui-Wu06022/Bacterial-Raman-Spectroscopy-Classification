@@ -44,7 +44,7 @@ from ramanv2.ui.page_state import (
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     load_page_state,
-    pipeline_revision,
+    pipeline_lineage_revision,
     render_action_error,
     render_flash,
     set_flash,
@@ -58,19 +58,21 @@ SUPPLEMENT_DIRS_KEY = "full_init_supplement_dirs"
 SUPPLEMENT_DIRS_SCOPE_KEY = "full_init_supplement_dirs_scope"
 
 
-def _render_taxon_counts(init_root: Path, hierarchy) -> None:
+def _render_taxon_counts(init_root: Path, hierarchy, version: tuple[int, str, str]) -> None:
     """展示分类汇总与各类别明细，普通交互复用缓存。"""
     if hierarchy.is_flat:
         if not init_root.is_dir() or not st.checkbox("查看类别数量统计", key="show_flat_label_counts"):
             return
         container = st.container()
     else:
-        container = st.expander("类别数量统计", expanded=False)
+        container = st.expander("类别数量统计", key="dataset_taxon_counts", on_change="rerun")
+        if not container.open:
+            return
     with container:
         counts = cached_dataset_taxon_counts(
             str(init_root.resolve()),
             json.dumps(hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
-            ui_cache_version("dataset"),
+            version,
         )
         rows = counts["rows"]
         if hierarchy.is_flat:
@@ -119,7 +121,10 @@ def _render_prefix_plot_section(
     """将已有图片查看和增量更新分开，默认不展开图像区域。"""
     if not init_root.is_dir():
         return
-    with st.expander("prefix-plot", expanded=False):
+    panel = st.expander("prefix-plot", key=f"{key}_plot_panel", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
         controls = st.columns(2)
         view_clicked = controls[0].button("查看已有图信息", key=f"{key}_view", width="stretch")
         update_clicked = controls[1].button("更新图信息", key=f"{key}_update", width="stretch")
@@ -214,16 +219,16 @@ def _report_cache_key(state) -> str:
     return json.dumps(report, ensure_ascii=False, sort_keys=True, default=str) if isinstance(report, dict) else ""
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=24)
 def _cached_init_export_sources(
     data_root: str,
     init_root: str,
     report_json: str,
-    lineage_modified_ns: int,
+    lineage_revision: str,
     version: int,
 ) -> dict[str, str]:
     """缓存 init 移入 init_test 的候选；走向文件或数据集版本变化时失效。"""
-    del lineage_modified_ns, version
+    del lineage_revision, version
     report = json.loads(report_json) if report_json else None
     state = PipelineState(
         dataset_builds={"full_init": report} if isinstance(report, dict) else {},
@@ -239,17 +244,17 @@ _DATE_UPDATE_STATUS_LABELS = {
 }
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=24)
 def _cached_date_update_candidates(
     data_root: str,
     shift_root: str,
     init_root: str,
     report_json: str,
-    lineage_modified_ns: int,
+    lineage_revision: str,
     version: int,
 ) -> tuple[dict[str, object], ...]:
     """缓存日期检测结果；报告、走向文件或写入版本变化时失效。"""
-    del lineage_modified_ns, version
+    del lineage_revision, version
     report = json.loads(report_json) if report_json else {}
     return tuple(collect_date_update_candidates(Path(data_root), Path(shift_root), Path(init_root), report))
 
@@ -259,7 +264,10 @@ def _render_date_dataset_update(
     candidates: tuple[dict[str, object], ...],
 ) -> None:
     """可手动选日期，自动预选新增与待同步日期。"""
-    with st.expander("按日期更新 init / init_test", expanded=False):
+    panel = st.expander("按日期更新 init / init_test", key="date_dataset_update_panel", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
         render_flash("date_update")
         if _build_report_stale(context, state.dataset_builds.get("full_init")):
             st.warning("分类配置已变化，请先重建全量 init。")
@@ -303,7 +311,7 @@ def _render_date_dataset_update(
             for item in candidates
         )
         selection_scope = (str(context.init_root), signature)
-        if st.session_state.get("date_update_signature") != selection_scope:
+        if "date_update_dates" not in st.session_state or st.session_state.get("date_update_signature") != selection_scope:
             st.session_state["date_update_dates"] = detected
             st.session_state["date_update_signature"] = selection_scope
         selected_dates = st.multiselect(
@@ -368,14 +376,17 @@ def _render_dataset_transfer(context: PageContext, state, catalog: DatasetMappin
     key = "init_export" if to_test_enable else "test_return"
     title = "init 快速移入 init_test" if to_test_enable else "init_test 快速移回 init"
     destination = "init_test" if to_test_enable else "init"
-    with st.expander(title, expanded=False):
+    panel = st.expander(title, key=f"{key}_panel", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
         render_flash(key)
         if to_test_enable:
             sources = _cached_init_export_sources(
                 str(context.data_root.resolve()),
                 str(context.init_root.resolve()),
                 _report_cache_key(state),
-                pipeline_revision(context),
+                pipeline_lineage_revision(context),
                 ui_cache_version("dataset"),
             )
         else:
@@ -434,7 +445,7 @@ def _render_affine_compensation(context: PageContext, state, catalog: DatasetMap
                 ui_cache_version("cleaning"),
                 ui_cache_version("affine"),
                 ui_cache_version("dataset"),
-                pipeline_revision(context),
+                pipeline_lineage_revision(context),
             ),
         )
     )
@@ -473,11 +484,11 @@ def _render_affine_compensation(context: PageContext, state, catalog: DatasetMap
             render_action_error("频移补偿", error)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32)
 def _cached_date_source_folders(
     root: str,
     date_names: tuple[str, ...],
-    cache_version: tuple[int, ...],
+    cache_version: tuple[int | str, ...],
 ) -> tuple[str, ...]:
     """缓存日期下可用的来源文件夹；调用方用页面版本控制失效。"""
     del cache_version
@@ -496,7 +507,7 @@ def _cached_date_source_folders(
 def _list_test_sources(context: PageContext, date_names: list[str]) -> list[str]:
     """列出指定日期中可放入 init_test 的测试文件夹。"""
     dates = tuple(sorted(date_names, key=build_natural_key))
-    version = (ui_cache_version("dataset"), pipeline_revision(context))
+    version = (ui_cache_version("dataset"), pipeline_lineage_revision(context))
     shift = set(_cached_date_source_folders(str(context.shift_root.resolve()), dates, version))
     return [source for source in _cached_date_source_folders(str(context.data_root.resolve()), dates, version)
             if source in shift]
@@ -658,9 +669,14 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         render_action_error("数据集映射加载", error)
 
     st.subheader("全量 init")
-    revision = pipeline_revision(context)
-    version = (ui_cache_version("dataset"), revision)
-    full_summary = cached_dataset_summary(str(context.init_root.resolve()), version)
+    revision = pipeline_lineage_revision(context)
+    report_json = _report_cache_key(state)
+    version = (ui_cache_version("dataset"), revision, report_json)
+    full_summary = cached_dataset_hierarchy_summary(
+        str(context.init_root.resolve()),
+        json.dumps(context.hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
+        version,
+    )
     full_report = state.dataset_builds.get("full_init")
     has_report = isinstance(full_report, dict)
     stale = _build_report_stale(context, full_report)
@@ -671,7 +687,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         if not stale:
             candidates = _cached_date_update_candidates(
                 str(context.data_root.resolve()), str(context.shift_root.resolve()),
-                str(context.init_root.resolve()), _report_cache_key(state), revision, version[0],
+                str(context.init_root.resolve()), report_json, revision, version[0],
             )
             pending_dates.update(
                 str(item["date"]) for item in candidates
@@ -682,12 +698,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         and not stale and not pending_dates
     )
     test_summary = cached_dataset_summary(str(context.init_test_root.resolve()), version)
-    hierarchy_summary = cached_dataset_hierarchy_summary(
-        str(context.init_root.resolve()),
-        json.dumps(context.hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
-        version,
-    )
-    hierarchy_levels = hierarchy_summary.get("levels") or []
+    hierarchy_levels = full_summary.get("levels") or []
     class_count = int(hierarchy_levels[-1]["count"]) if hierarchy_levels else 0
     metrics = st.columns(5)
     metrics[0].metric(
@@ -721,7 +732,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             "分类统计："
             + "；".join(f"{level['name']} {level['count']} 个" for level in hierarchy_levels)
         )
-    _render_taxon_counts(context.init_root, context.hierarchy)
+    _render_taxon_counts(context.init_root, context.hierarchy, version)
     selected_supplement_dirs, supplement_plan = _render_supplement_selector(
         context, catalog, supplement,
     )

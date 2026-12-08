@@ -79,13 +79,16 @@ def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15,
     for _ in range(int(niter)):
         baseline = _solve_whittaker_system(penalty_band, weights, values)
         if valid_mask is None:
-            weights = np.where(values > baseline, p, 1 - p)
+            next_weights = np.where(values > baseline, p, 1 - p)
         else:
             next_weights = np.zeros(length, dtype=np.float64)
             next_weights[valid_mask] = np.where(
                 values[valid_mask] > baseline[valid_mask], p, 1 - p
             )
-            weights = next_weights
+        # 权重固定时，后续迭代会求解同一个线性系统。
+        if np.array_equal(next_weights, weights):
+            break
+        weights = next_weights
     return baseline
 
 

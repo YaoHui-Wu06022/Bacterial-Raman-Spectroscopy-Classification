@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -15,6 +16,7 @@ from ramanv2.experiments.run_context import (
     BASELINE_TEST_RESULT_DIR_NAME,
     BASELINE_VAL_RESULT_DIR_NAME,
     HIERARCHY_META_FILE_NAME,
+    INFERENCE_RESULT_DIR_NAME,
     MODEL_FILE_NAME,
     TEST_RESULT_DIR_NAME,
     TRAIN_SPLIT_FILE_NAME,
@@ -158,26 +160,36 @@ def resolve_slot_level(source_dir: Path | str) -> str:
     return find_run_entry(experiment_dir, meta).level_name
 
 
-def find_experiment_dirs(experiment_parent: Path | str, *, for_results: bool = False) -> tuple[Path, ...]:
-    """发现已完成实验，结果页也接受仅含根目录报告的实验。"""
+def collect_experiment_dirs(experiment_parent: Path | str) -> tuple[tuple[Path, bool], ...]:
+    """一次扫描返回可查看的实验及其推理可用性，跳过已识别实验的产物目录。"""
     reports = (
         VAL_RESULT_DIR_NAME, TEST_RESULT_DIR_NAME, BASELINE_VAL_RESULT_DIR_NAME,
         BASELINE_TEST_RESULT_DIR_NAME, ANALYSIS_RESULT_DIR_NAME,
     )
-    experiments = []
-    for manifest in Path(experiment_parent).rglob(HIERARCHY_META_FILE_NAME):
-        path = manifest.parent
+    generated_dirs = {*reports, INFERENCE_RESULT_DIR_NAME, "logs"}
+    experiments: list[tuple[Path, bool]] = []
+    for directory, children, files in os.walk(experiment_parent):
+        if HIERARCHY_META_FILE_NAME not in files:
+            continue
+        children[:] = [name for name in children if name not in generated_dirs]
+        path = Path(directory)
+        manifest = path / HIERARCHY_META_FILE_NAME
         try:
             meta = load_hierarchy_meta(manifest)
         except (OSError, ValueError, TypeError, KeyError):
             continue
         if not meta or not meta["trained"]:
             continue
-        if (path / MODEL_FILE_NAME).is_file() and (path / SHARED_CONFIG_NAME).is_file():
-            experiments.append(path.resolve())
-        elif for_results and any((path / name).is_dir() for name in reports):
-            experiments.append(path.resolve())
-    return tuple(sorted(experiments, key=lambda path: build_natural_key(path.as_posix()), reverse=True))
+        inference_enable = (path / MODEL_FILE_NAME).is_file() and (path / SHARED_CONFIG_NAME).is_file()
+        if inference_enable or any((path / name).is_dir() for name in reports):
+            experiments.append((path.resolve(), inference_enable))
+    return tuple(sorted(experiments, key=lambda item: build_natural_key(item[0].as_posix()), reverse=True))
+
+
+def find_experiment_dirs(experiment_parent: Path | str, *, for_results: bool = False) -> tuple[Path, ...]:
+    """发现已完成实验，结果页也接受仅含根目录报告的实验。"""
+    return tuple(path for path, inference_enable in collect_experiment_dirs(experiment_parent)
+                 if for_results or inference_enable)
 
 
 def can_recompute_results(experiment_dir: Path) -> bool:

@@ -333,7 +333,7 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
                 state.cleaning.folder_catalog.setdefault(date_text, set()).add(prefix_text)
                 state.cleaning.completed_folder_keys.discard(folder.folder_key)
                 mark_folders_reviewed(spec.cosmic_dir, [folder.folder_key], reviewed=False)
-            refresh_fingerprints(spec.metadata_dir, spec.cosmic_dir)
+            refresh_fingerprints(spec.metadata_dir, spec.cosmic_dir, date_names={date_text})
             sync_pipeline_state_from_lineage(spec.cosmic_dir, state)
             invalidate_downstream(state, [date_text])
             write_pipeline_state(state_path, state)

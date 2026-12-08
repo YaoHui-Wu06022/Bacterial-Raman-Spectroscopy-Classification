@@ -1,15 +1,16 @@
 """数据集配置页的分类层级保存流程。"""
 
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
 from ramanv2.common import file_ops
-from ramanv2.common.file_ops import read_json
+from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import load_dataset_registry, write_dataset_config
-from ramanv2.ui import app
+from ramanv2.ui import app, read_cache
 
 
 def test_dataset_config_edits_and_switches_taxonomy(tmp_path, monkeypatch):
@@ -93,3 +94,24 @@ def test_taxonomy_save_restores_both_files_on_failure(tmp_path, monkeypatch):
 
     assert config_path.read_bytes() == original_config
     assert taxonomy_path.read_bytes() == original_taxonomy
+
+
+def test_navigation_registry_reuses_files_and_refreshes_nested_taxonomy(tmp_path, monkeypatch):
+    dataset = tmp_path / "PB"
+    taxonomy = "labels/taxonomy.json"
+    mapping = DatasetMapping(("genus", "species"), "species", "genus", {
+        "ECL": {"genus": "Enterobacter", "species": "ECL"},
+    })
+    write_dataset_config(dataset, "PB", [], taxonomy=taxonomy, taxonomy_mapping=mapping)
+    load = Mock(wraps=load_dataset_registry)
+    monkeypatch.setattr(read_cache, "load_dataset_registry", load)
+    for _ in range(2):
+        spec = read_cache.load_page_dataset_registry(tmp_path).resolve("PB")
+        assert spec.taxonomy_mapping.rows == mapping.rows
+    assert load.call_count == 1
+
+    changed = replace(mapping, rows={"ABC": {"genus": "Alternate", "species": "ABC"}})
+    write_json(dataset / taxonomy, changed.to_payload())
+    spec = read_cache.load_page_dataset_registry(tmp_path).resolve("PB")
+    assert spec.taxonomy_mapping.rows == changed.rows
+    assert load.call_count == 2

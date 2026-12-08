@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,15 @@ def _collect_paths(root: Path, folder_dir: Path) -> tuple[str, ...]:
     return tuple(f"{prefix}/{name}" for name in names)
 
 
+def scan_review_folder_names(date_dir: Path) -> set[str]:
+    """浅扫一个日期的审核目录，保留小球和空目录。"""
+    try:
+        with os.scandir(date_dir) as entries:
+            return {entry.name for entry in entries if entry.name not in SPECIAL_FOLDER_NAMES and entry.is_dir()}
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+
+
 def scan_review_folders(
     root_dir: Path | str,
     date_names: list[str] | set[str] | tuple[str, ...] | None = None,
@@ -100,15 +110,7 @@ def scan_review_folders(
     folders = []
     for date_name in sorted(selected_dates):
         date_dir = root / date_name
-        physical_names = (
-            {
-                path.name
-                for path in date_dir.iterdir()
-                if path.is_dir() and path.name not in SPECIAL_FOLDER_NAMES
-            }
-            if date_dir.is_dir()
-            else set()
-        )
+        physical_names = scan_review_folder_names(date_dir)
         names = physical_names | set(catalog.get(date_name, set()))
         for folder_name in sorted(names, key=build_natural_key):
             key = f"{date_name}/{folder_name}"
@@ -198,21 +200,22 @@ def discard_removed_date(state: CleaningState, date_name: str) -> None:
     refresh_completed_dates(state)
 
 
-def reconcile_cleaning_records(root_dir: Path | str, state: CleaningState) -> bool:
+def reconcile_cleaning_records(
+    root_dir: Path | str, state: CleaningState, *, physical_catalog: dict[str, set[str]] | None = None,
+) -> bool:
     """按当前磁盘清理已删除日期和文件夹的历史审核记录。"""
     root = Path(root_dir).resolve()
     changed = False
     for date_name in list(state.folder_catalog):
-        date_dir = root / date_name
-        if not date_dir.is_dir():
+        if physical_catalog is None:
+            date_dir = root / date_name
+            physical_names = scan_review_folder_names(date_dir) if date_dir.is_dir() else None
+        else:
+            physical_names = physical_catalog.get(date_name)
+        if physical_names is None:
             discard_removed_date(state, date_name)
             changed = True
             continue
-        physical_names = {
-            path.name
-            for path in date_dir.iterdir()
-            if path.is_dir() and path.name not in SPECIAL_FOLDER_NAMES
-        }
         for folder_name in list(state.folder_catalog.get(date_name, set())):
             if folder_name not in physical_names:
                 discard_removed_folder(
@@ -294,17 +297,24 @@ def commit_paths(
     dates = {relative.split("/", 1)[0] for relative in moved + purged}
     purged_dates = {relative.split("/", 1)[0] for relative in purged}
     snapshots = [lineage_path(root), Path(state_path), Path(state_path).parent / COMMIT_LOG_NAME]
-    snapshots.extend(root / date for date in dates)
-    snapshots.extend(target_root / date for date in dates)
     snapshots.extend(shift_base / date / SHIFT_DIR_NAME / "affine.json" for date in purged_dates)
+    # 归档目标尚无父目录时，回滚也移除这次新建的目录树。
+    archive_paths = set()
+    for target in moves.values():
+        while not target.parent.exists():
+            target = target.parent
+        archive_paths.add(target)
+    spectrum_paths = [*moves, *archive_paths, *(root / relative for relative in purged)]
     working = state.copy()
     cleaning = working.cleaning
-    with preserve_paths(snapshots):
-        initialize_folder_lineage(root)
+    # 同卷快照放在日期目录之外，让移空的来源目录仍能在事务内清理。
+    with preserve_paths(snapshots), preserve_paths(spectrum_paths, backup_dir=root):
+        if dates:
+            initialize_folder_lineage(root, date_names=dates)
         move_files(moves)
         if moved:
             record_manual_move(root, moved, reason or "manual_selection")
-        # 小球谱直接永久删除，不写人工删除记录；失败时由日期级快照整体回滚。
+        # 小球谱直接永久删除，不写人工删除记录；失败时恢复谱和校准状态。
         for relative in purged:
             (root / relative).unlink()
             remove_empty_parent_directories((root / relative).parent, root)

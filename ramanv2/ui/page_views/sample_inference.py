@@ -17,17 +17,19 @@ from ramanv2.inference.unlabeled_inference import (
 )
 from ramanv2.inference.predictor import load_predictor
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
-from ramanv2.experiments.run_manifest import find_experiment_dirs, load_hierarchy_meta, resolve_global_level
+from ramanv2.experiments.run_manifest import load_hierarchy_meta, resolve_global_level
 from ramanv2.ui.formatting import relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_INFERENCE,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
     render_action_error,
+    ui_cache_version,
 )
 from ramanv2.ui.read_cache import (
     cached_json_file,
     cached_text_file,
+    list_page_experiment_dirs,
 )
 
 
@@ -35,7 +37,7 @@ def render_sample_inference_page(context) -> None:
     """选择实验和采集日期，使用全局模型执行实际推理。"""
     st.title("样本推理")
     profile = context.profile()
-    experiment_dirs = find_experiment_dirs(context.experiment_root(profile))
+    experiment_dirs = list_page_experiment_dirs(context.experiment_root(profile), ui_cache_version("training"))
     if not experiment_dirs:
         st.info(f"没有找到 {context.dataset_spec.display_name} 的实验目录")
         return

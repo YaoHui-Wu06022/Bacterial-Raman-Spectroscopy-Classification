@@ -23,7 +23,6 @@ from ramanv2.pipeline.anomaly_removal import (
     execute_analysis_removal,
 )
 from ramanv2.pipeline.cleaning import (
-    SPECIAL_FOLDER_NAMES,
     ReviewFolder,
     SpectrumItem,
     commit_folder_items,
@@ -33,6 +32,8 @@ from ramanv2.pipeline.cleaning import (
     refresh_completed_dates,
     reconcile_cleaning_records,
     reopen_date_review,
+    scan_date_names,
+    scan_review_folder_names,
     scan_review_folders,
     sync_folder_catalog,
     toggle_mark_path,
@@ -57,7 +58,6 @@ from ramanv2.ui.components.spectrum_grid import (
     resolve_page_bounds,
 )
 from ramanv2.ui.formatting import progress_ratio
-from ramanv2.ui.read_cache import cached_directory_names
 from ramanv2.ui.page_context import PageContext
 from ramanv2.ui.page_state import (
     INVALIDATE_ALL,
@@ -67,6 +67,7 @@ from ramanv2.ui.page_state import (
     INVALIDATE_SPECTRA,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
+    load_page_review_state,
     load_page_state,
     render_action_error,
     render_flash,
@@ -97,14 +98,7 @@ def _apply_page_selection(page_paths: set[str], marked: set[str], chosen: set[st
 
 
 def _deleted_records(data_root: Path | str, mapping: DatasetMapping) -> list[DeletedSpectrum]:
-    """扫描人工删除区，**不缓存**。
-
-    清单曾用 ``@st.cache_data`` 缓存、键里放会话内版本号，但 ``st.cache_data`` 是跨会话
-    共享的：新会话（刷新页面、新标签页）版本号重置为 0，会复用旧会话留下的清单，对已被
-    移走的文件调用绘图从而报 ``WinError 2``。改用目录指纹做键同样不可靠——Windows 上目录
-    mtime 的更新存在非确定性延迟（同一条测试重复运行会时对时错）。``os.scandir`` 重写后
-    整树扫描约 65ms，直接每次扫描，换取「列表永远与磁盘一致」。
-    """
+    """每次进入恢复区或切换筛选重扫目录，避免跨会话复用失效的归档清单。"""
     return scan_deleted_spectra(Path(data_root), mapping, include_bead=True)
 
 
@@ -122,10 +116,12 @@ def _load_current_date(
     context: PageContext,
     state: PipelineState,
     date_name: str,
+    physical_names: set[str],
 ) -> dict[str, ReviewFolder]:
     cached = st.session_state.get(DATE_CACHE_KEY)
     cached_date = st.session_state.get(DATE_CACHE_NAME_KEY)
-    if cached_date == date_name and isinstance(cached, dict):
+    revision = (str(context.data_root), date_name, frozenset(physical_names), ui_cache_version("cleaning"))
+    if cached_date == revision and isinstance(cached, dict):
         return cached
     folders = scan_review_folders(
         context.data_root,
@@ -140,7 +136,7 @@ def _load_current_date(
         write_page_state(context, state)
     catalog = {folder.key: folder for folder in folders}
     st.session_state[DATE_CACHE_KEY] = catalog
-    st.session_state[DATE_CACHE_NAME_KEY] = date_name
+    st.session_state[DATE_CACHE_NAME_KEY] = revision
     return catalog
 
 
@@ -169,17 +165,6 @@ def _build_cards(root: Path, items: list[SpectrumItem]) -> list[dict[str, object
         )
         for item in items
     ]
-
-
-def _is_review_date_available(root: Path, date_name: str) -> bool:
-    """判断日期目录是否含至少一个可审核文件夹；空目录不进入审核队列。"""
-    date_dir = root / date_name
-    if not date_dir.is_dir():
-        return False
-    return any(
-        path.is_dir() and path.name not in SPECIAL_FOLDER_NAMES
-        for path in date_dir.iterdir()
-    )
 
 
 def _next_pending_date(dates: list[str], state: PipelineState) -> str | None:
@@ -346,6 +331,16 @@ def _render_restore_section(context: PageContext) -> None:
             for item in records
             if item.date_name == selected_date and item.prefix == selected_prefix and item.folder_name == selected_folder
         ]
+        _render_restore_grid(context, mapping, selected_date, selected_folder, visible)
+
+
+@st.fragment
+def _render_restore_grid(
+    context: PageContext, mapping: DatasetMapping, selected_date: str, selected_folder: str,
+    visible: list[DeletedSpectrum],
+) -> None:
+    """恢复区翻页与点选只重跑当前网格，文件移动后才刷新归档目录。"""
+    with st.container():
         page_key = "restore_page_index"
         scope_key = "restore_scope"
         scope = f"{selected_date}/{selected_folder}"
@@ -475,16 +470,13 @@ def _confirm_folder_removal(source_id: str, remove_folder: Callable[[], None]) -
             render_action_error("整夹删除", error)
 
 
-def _render_folder_removal_section(context: PageContext) -> None:
+def _render_folder_removal_section(context: PageContext, physical_catalog: dict[str, set[str]]) -> None:
     """选择任意活动源文件夹，整夹归档并标记 init 待重建。"""
-    # 下拉框只需要目录名，不能为每次选谱扫描全库并重写走向记录。
-    dates = cached_directory_names(str(context.data_root.resolve()), ui_cache_version("cleaning"))
     source_ids = [
-        f"{date_name}/{folder.name}"
-        for date_name in dates
-        for folder in sorted((context.data_root / date_name).glob("*"), key=lambda path: build_natural_key(path.name))
-        if folder.is_dir() and folder.name not in SPECIAL_FOLDER_NAMES | NON_TRAINING_FOLDER_NAMES
-        and not folder.name.startswith(".")
+        f"{date_name}/{folder_name}"
+        for date_name, folder_names in physical_catalog.items()
+        for folder_name in sorted(folder_names - NON_TRAINING_FOLDER_NAMES, key=build_natural_key)
+        if not folder_name.startswith(".")
     ]
     # 有可移除文件夹时保持展开
     has_folders = len(source_ids) > 0
@@ -571,9 +563,10 @@ def _save_grid_selection(
         for path in paths:
             toggle_mark_path(state.cleaning, path)
 
-    if not _apply_page_selection(page_paths, state.cleaning.marked_paths, chosen, remove=remove, add=add):
-        return
-    write_pipeline_state(context.state_file, state)
+    if _apply_page_selection(page_paths, state.cleaning.marked_paths, chosen, remove=remove, add=add):
+        write_pipeline_state(context.state_file, state)
+    # 组件回调先于片段重跑，重用刚读取并保存的状态。
+    st.session_state["cleaning_grid_state"] = (context.state_file, state)
 
 
 def _save_restore_selection(grid_key: str, page_paths: set[str]) -> None:
@@ -838,10 +831,13 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                 render_action_error("剔除", error)
 
 
-def _render_auxiliary_sections(context: PageContext, state: PipelineState, *, include_analysis: bool = False) -> None:
+def _render_auxiliary_sections(
+    context: PageContext, state: PipelineState, physical_catalog: dict[str, set[str]], *,
+    include_analysis: bool = False,
+) -> None:
     """渲染整夹恢复、文件夹移除、删除恢复与可选的全库异常剔除。"""
     _render_folder_restore_section(context)
-    _render_folder_removal_section(context)
+    _render_folder_removal_section(context, physical_catalog)
     _render_restore_section(context)
     if include_analysis:
         _render_analysis_removal_section(context, state)
@@ -852,16 +848,17 @@ def render_cleaning_page(context: PageContext) -> None:
     if not context.data_root.is_dir():
         st.info("cosmic_data 不存在：请先到「宇宙射线去除」生成")
         return
-    state = load_page_state(context)
-    if reconcile_cleaning_records(context.data_root, state.cleaning):
-        write_page_state(context, state)
     try:
-        dates = list(cached_directory_names(str(context.data_root.resolve()), ui_cache_version("cleaning")))
+        physical_catalog = {
+            date: scan_review_folder_names(context.data_root / date) for date in scan_date_names(context.data_root)
+        }
     except FileNotFoundError as error:
         st.error(str(error))
         return
-    # 空日期目录（无任何普通子文件夹）不产生审核项，剔除后可避免 _next_pending_date 反复选中同一日期。
-    dates = [name for name in dates if _is_review_date_available(context.data_root, name)]
+    state = load_page_state(context)
+    if reconcile_cleaning_records(context.data_root, state.cleaning, physical_catalog=physical_catalog):
+        write_page_state(context, state)
+    dates = [name for name, folders in physical_catalog.items() if folders]
 
     if st.button("重新扫描", key="cleaning_rescan"):
         _clear_date_cache()
@@ -873,7 +870,7 @@ def render_cleaning_page(context: PageContext) -> None:
         _render_reopen_section(context, state, dates)
     if not dates:
         st.warning("dataset/cosmic_data 下没有找到日期目录")
-        _render_auxiliary_sections(context, state)
+        _render_auxiliary_sections(context, state, physical_catalog)
         return
 
     pending_dates = [date_name for date_name in dates if date_name not in state.cleaning.completed_date_names]
@@ -887,11 +884,11 @@ def render_cleaning_page(context: PageContext) -> None:
 
     if current_date is None:
         st.success("区间内所有文件夹已审核")
-        _render_auxiliary_sections(context, state, include_analysis=True)
+        _render_auxiliary_sections(context, state, physical_catalog, include_analysis=True)
         return
 
     try:
-        catalog = _load_current_date(context, state, current_date)
+        catalog = _load_current_date(context, state, current_date, physical_catalog[current_date])
     except FileNotFoundError as error:
         st.error(str(error))
         return
@@ -911,7 +908,7 @@ def render_cleaning_page(context: PageContext) -> None:
     current_index = next(index for index, folder in enumerate(folders) if folder.key == state.cleaning.current_folder_key)
     current_folder = folders[current_index]
     _render_current_folder(context, dates, catalog, current_folder)
-    _render_auxiliary_sections(context, state)
+    _render_auxiliary_sections(context, state, physical_catalog)
     st.caption("完成文件夹审核后可进行全库异常剔除")
 
 
@@ -923,7 +920,11 @@ def _render_current_folder(
     current_folder: ReviewFolder,
 ) -> None:
     """选谱和翻页只刷新当前文件夹；实际移除或完成审核后刷新整页。"""
-    state = load_pipeline_state(context.state_file)
+    cached = st.session_state.pop("cleaning_grid_state", None)
+    if cached is not None and cached[0] == context.state_file:
+        state = cached[1]
+    else:
+        state = load_page_review_state(context)
     current_date = current_folder.date_name
     if state.cleaning.current_folder_key != current_folder.key:
         _clear_date_cache()
@@ -979,7 +980,7 @@ def _render_current_folder(
                 else:
                     set_flash("cleaning", f"已移除 {len(result.moved_paths)} 条光谱")
                 _clear_date_cache()
-                invalidate_ui_cache(*INVALIDATE_CLEANING)
+                invalidate_ui_cache(*INVALIDATE_CLEANING_AFFINE_DATASET)
                 st.rerun()
         if row[1].button(
             "完成当前夹",
