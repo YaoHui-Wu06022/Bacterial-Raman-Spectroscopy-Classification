@@ -74,7 +74,7 @@ def render_sample_inference_page(context) -> None:
             with st.status("正在执行实际推理…", expanded=True) as status:
                 status.write("正在加载模型。")
                 predictor = _get_cached_predictor(experiment_dir)
-                status.write("正在拟合小球仿射、生成 cosmic/shift 并推理全部光谱。")
+                status.write("正在拟合小球仿射、校准样本并推理全部光谱。")
                 report = run_unlabeled_inference(
                     experiment_dir,
                     date_dir,
@@ -180,9 +180,6 @@ def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> N
             if predictions_path.is_file():
                 st.dataframe(pd.read_csv(predictions_path), width="stretch", hide_index=True)
             _render_summary_text(detail_dir / "summary.txt")
-    if st.checkbox("查看结果目录和文本摘要", key=f"inference_summary_{date_dir}"):
-        st.write(str(result_dir))
-        _render_summary_text(result_dir / "summary.txt")
 
 
 def _render_summary_text(path: Path) -> None:

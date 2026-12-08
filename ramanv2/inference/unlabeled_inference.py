@@ -11,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from ramanv2.data.runtime.input import InputPreprocessor
-from ramanv2.data.arc_data import read_arc_data
+from ramanv2.data.arc_data import has_arc_data, read_arc_data
 from ramanv2.common.device import resolve_device
 from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.common.file_ops import create_temporary_path, publish_directory, write_json
@@ -79,13 +79,16 @@ def run_unlabeled_inference(
 ) -> dict[str, Any]:
     """对 inference_data 的一个日期执行无标签实际推理。
 
-    每个 CS 文件夹按 raw_data → cosmic_data → shift_data 现场生成派生数据；
-    raw_data 保持原样。日期级仿射仍由当天小球拟合；只接受 ready /
+    每个 CS 文件夹从 raw_data 或已有 cosmic_data 开始，生成 shift_data。
+    日期级仿射由当天小球拟合，只接受 ready /
     limited_replicates。预测只读取 shift_data，文件夹结果取 top-1 多数票。
     """
     source = Path(date_dir).resolve()
     if not source.is_dir():
         raise FileNotFoundError(f"推理日期目录不存在：{source}")
+    input_dirs = _sample_input_dirs(source)
+    if not input_dirs:
+        raise RuntimeError(f"{source} 中没有含 .arc_data 的样本 raw_data 或 cosmic_data 目录")
     result_root = source.parent / UNLABELED_RESULT_DIR_NAME
     target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
@@ -109,9 +112,6 @@ def run_unlabeled_inference(
         else FolderCosmicOptions(enable=True)
     )
 
-    folders = _sample_folders(source)
-    if not folders:
-        raise RuntimeError(f"{source} 中没有可推理的样本文件夹")
     input_config = predictor.input_config
     reference_axis = build_wn_ref(
         input_config.cut_min,
@@ -133,9 +133,10 @@ def run_unlabeled_inference(
         if shift_dir.is_dir():
             shutil.copytree(shift_dir, temporary / "shift")
         folder_reports = []
-        for folder in folders:
+        for input_dir in input_dirs:
+            folder = input_dir.parent
             derived_shift_dir = _build_folder_derived(
-                folder,
+                input_dir,
                 cosmic_options,
                 float(scale),
                 float(offset),
@@ -199,8 +200,8 @@ def run_unlabeled_inference(
         raise
 
 
-def _sample_folders(date_dir: Path) -> list[Path]:
-    """列出日期下含 raw_data 光谱的样本文件夹，跳过小球和结果目录。"""
+def _sample_input_dirs(date_dir: Path) -> list[Path]:
+    """为每个样本选择有光谱的来源目录，优先使用 raw_data。"""
     result = []
     for path in sorted(date_dir.iterdir(), key=lambda item: build_natural_key(item.name)):
         if not path.is_dir() or path.name.startswith("."):
@@ -208,37 +209,40 @@ def _sample_folders(date_dir: Path) -> list[Path]:
         if path.name in SPECIAL_FOLDER_NAMES or path.name == UNLABELED_RESULT_DIR_NAME:
             continue
         raw_dir = path / RAW_DATA_DIR_NAME
-        if not raw_dir.is_dir() or not list_spectrum_paths(raw_dir):
-            continue
-        result.append(path)
+        cosmic_dir = path / COSMIC_DATA_DIR_NAME
+        if has_arc_data(raw_dir):
+            result.append(raw_dir)
+        elif has_arc_data(cosmic_dir):
+            result.append(cosmic_dir)
     return result
 
 
 def _build_folder_derived(
-    folder: Path,
+    input_dir: Path,
     cosmic_options: FolderCosmicOptions,
     scale: float,
     offset: float,
     bad_bands: tuple[tuple[float, float], ...],
 ) -> Path:
-    """生成样本文件夹的 cosmic_data 与 shift_data，返回 shift_data 路径。"""
-    raw_dir = folder / RAW_DATA_DIR_NAME
+    """按需生成 cosmic_data，再统一校准并发布 shift_data。"""
+    folder = input_dir.parent
     cosmic_dir = folder / COSMIC_DATA_DIR_NAME
     shift_dir = folder / SHIFT_DATA_DIR_NAME
-    spectrum_folder = read_spectrum_folder(raw_dir, folder_key=folder.name)
-    valid_mask = build_valid_mask(spectrum_folder.wavenumbers[0], bad_bands)
-    cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options, valid_mask)
-    if report["status"] != "applied":
-        raise RuntimeError(f"{folder.name} 去宇宙射线未完成：{report['status']}")
+    if input_dir.name == RAW_DATA_DIR_NAME:
+        spectrum_folder = read_spectrum_folder(input_dir, folder_key=folder.name)
+        valid_mask = build_valid_mask(spectrum_folder.wavenumbers[0], bad_bands)
+        cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options, valid_mask)
+        if report["status"] != "applied":
+            raise RuntimeError(f"{folder.name} 去宇宙射线未完成：{report['status']}")
 
-    temporary = create_temporary_path(cosmic_dir)
-    temporary.mkdir(parents=True, exist_ok=False)
-    try:
-        write_spectrum_folder(spectrum_folder, cleaned, temporary)
-        publish_directory(temporary, cosmic_dir)
-    finally:
-        if temporary.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
+        temporary = create_temporary_path(cosmic_dir)
+        temporary.mkdir(parents=True, exist_ok=False)
+        try:
+            write_spectrum_folder(spectrum_folder, cleaned, temporary)
+            publish_directory(temporary, cosmic_dir)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary, ignore_errors=True)
 
     temporary = create_temporary_path(shift_dir)
     temporary.mkdir(parents=True, exist_ok=False)

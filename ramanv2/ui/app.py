@@ -66,7 +66,11 @@ def _select_dataset_id(registry: DatasetRegistry) -> str:
 
 def main() -> None:
     st.set_page_config(page_title="Raman 光谱流程", layout="wide")
-    registry = load_dataset_registry(DATASET_ROOT)
+    try:
+        registry = load_dataset_registry(DATASET_ROOT)
+    except FileNotFoundError as error:
+        st.info(str(error))
+        return
     dataset_id = _select_dataset_id(registry)
     context = build_page_context(dataset_id, registry)
     if not context.has_dataset_config:

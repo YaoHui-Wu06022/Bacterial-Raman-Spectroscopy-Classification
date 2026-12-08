@@ -1,1 +1,12 @@
-streamlit>=1.32
+streamlit>=1.64,<2
+torch>=2.9,<3
+numpy
+scipy
+scikit-learn
+pandas
+matplotlib
+seaborn
+PyYAML
+umap-learn
+tqdm
+joblib

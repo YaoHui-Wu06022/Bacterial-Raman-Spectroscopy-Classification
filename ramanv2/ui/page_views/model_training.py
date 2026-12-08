@@ -111,10 +111,7 @@ def render_training_page(context) -> None:
         try:
             request = TrainRequest(config=build_config(values), train_dir=train_dir)
             if request.config.execution.use_gpu and not torch.cuda.is_available():
-                raise RuntimeError(
-                    "当前 UI 使用的 Python 环境没有可用 CUDA。请用项目虚拟环境启动："
-                    " .venv\\Scripts\\python.exe -m streamlit run app.py"
-                )
+                raise RuntimeError("当前环境没有可用的 GPU 加速。请检查显卡驱动和 PyTorch，或取消勾选「使用显卡」。")
             device_name = torch.cuda.get_device_name(0) if request.config.execution.use_gpu else "CPU"
             with st.status("正在准备训练…", expanded=True) as status:
                 status.write("正在加载数据索引和训练配置。")
@@ -195,9 +192,10 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
 
     use_gpu = st.checkbox("使用显卡", value=execution.use_gpu, key="training_gpu")
     if use_gpu and torch.cuda.is_available():
-        st.caption(f"GPU：{torch.cuda.get_device_name(0)}（CUDA {torch.version.cuda}）")
+        backend = f"ROCm/HIP {torch.version.hip}" if torch.version.hip else f"CUDA {torch.version.cuda}"
+        st.caption(f"GPU：{torch.cuda.get_device_name(0)}（{backend}）")
     elif use_gpu:
-        st.warning("未检测到 CUDA；训练时会提示启动虚拟环境")
+        st.warning("当前环境没有可用的 GPU 加速。")
     values: dict[str, Any] = {
         "dataset_id": context.dataset_id,
         "label_schema": hierarchy.label_schema,
