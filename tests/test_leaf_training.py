@@ -29,6 +29,20 @@ from ramanv2.training import loop, workflow
 from ramanv2.training.workflow import TrainRequest, run_training
 
 
+def test_gradient_diagnostic_omits_unused_valid_mask(tmp_path):
+    path = tmp_path / "numerical_diagnostic.json"
+    targets = torch.tensor([0, 1])
+    logits = torch.zeros(2, 2)
+    losses = {"total": torch.tensor(0.5), "valid_mask": None, "targets": targets, "logits": logits}
+
+    assert loop.write_nonfinite_diagnostic(
+        False, path, "gradient", 1, 0, torch.zeros(2, 1, 4), targets, ["a", "b"], losses=losses,
+    )
+    record = read_json(path)
+    assert record["stage"] == "gradient"
+    assert record["losses"] == {"total": 0.5}
+
+
 def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeypatch):
     dataset_id = "PB"
     dataset_dir = tmp_path / "dataset" / dataset_id

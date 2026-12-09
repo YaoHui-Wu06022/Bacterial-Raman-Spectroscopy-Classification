@@ -37,7 +37,7 @@ class BaselineSpec:
     """PCA-SVM 的可复现实验参数。"""
 
     all_channels_enable: bool = False
-    pca_components: int | float = 10
+    pca_components: int | float = 20
     svm_c: float = 1.0
     svm_kernel: str = "rbf"
     svm_gamma: str = "scale"
@@ -70,10 +70,15 @@ def evaluate_baseline_slot(context: ExperimentDataContext, run_entry: RunEntry, 
         parent = resolve_parent_labels(context.meta, level_name)
         if parent is not None:
             paths = [str(path) for path in context.dataset_index.samples[context.validation_indices]]
-            write_mapped_parent_report(
+            parent_dir = write_mapped_parent_report(
                 staged_dir, parent, paths, validation_labels.tolist(), predictions.tolist(),
                 extra_summary=metadata,
             )
+            parent_train_labels = np.asarray(
+                [parent.child_to_parent[int(label)] for label in train_labels],
+                dtype=np.int64,
+            )
+            write_pca_scatter(parent_dir, train_pca, parent_train_labels, parent.class_names)
         _write_pca_summary(staged_dir, baseline.named_steps["pca"])
         write_pca_scatter(staged_dir, train_pca, train_labels, class_names)
         with publish_directories({result_dir: staged_dir}):

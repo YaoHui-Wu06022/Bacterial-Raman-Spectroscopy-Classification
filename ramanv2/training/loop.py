@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -929,7 +929,7 @@ def write_nonfinite_diagnostic(
     labels: torch.Tensor,
     sample_paths: Sequence[str],
     tensors: dict[str, torch.Tensor] | None = None,
-    losses: dict[str, torch.Tensor] | None = None,
+    losses: Mapping[str, torch.Tensor | None] | None = None,
 ) -> bool:
     """写入首个数值异常 batch 的缩进 JSON 摘要。"""
     if diagnostic_written_enable:
@@ -951,7 +951,7 @@ def write_nonfinite_diagnostic(
         record["losses"] = {
             name: _loss_value(values)
             for name, values in losses.items()
-            if values.ndim == 0
+            if values is not None and values.ndim == 0
         }
     write_json(diagnostic_path, record)
     return True
