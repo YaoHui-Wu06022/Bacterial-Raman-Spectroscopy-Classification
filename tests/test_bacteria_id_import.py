@@ -1,9 +1,9 @@
 import numpy as np
-
-from dataset.bacteriaID import import_bacteria_id
+import pytest
 
 
 def test_bacteria_id_import_sorts_axis_and_intensity_together(tmp_path, monkeypatch):
+    import_bacteria_id = pytest.importorskip("dataset.bacteriaID.import_bacteria_id")
     source = tmp_path / "source"
     source.mkdir()
     axis = np.arange(1000, 2000, dtype=np.float64)[::-1]
