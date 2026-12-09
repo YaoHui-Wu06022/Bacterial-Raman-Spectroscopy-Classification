@@ -20,13 +20,13 @@ from pathlib import Path
 import numpy as np
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATASET_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = DATASET_DIR.parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from ramanv2.common.file_ops import publish_directory, rename_directory
 
 
-DATASET_DIR = PROJECT_ROOT / "dataset" / "bacteriaID"
 SOURCE_DIR = DATASET_DIR / "_sources"
 
 STAGE_SOURCES = {

@@ -13,7 +13,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from ramanv2.data.arc_data import read_arc_data  # noqa: E402
@@ -37,7 +38,7 @@ from ramanv2.spectra.preprocess import preprocess_single_spectrum  # noqa: E402
 
 DEFAULT_DATASET_DIR = REPO_ROOT / "dataset" / "病原菌"
 DEFAULT_SAMPLE = "Acinetobacter/AB20240426_01/cell10_Area01_000.arc_data"
-DEFAULT_OUT_DIR = REPO_ROOT / "output" / "ppt_fig" / "数据增强"
+DEFAULT_OUT_DIR = SCRIPT_DIR
 
 BAD_BAND = (900.0, 940.0)
 INPUT_CONFIG = InputConfig(bad_bands=(BAD_BAND,))

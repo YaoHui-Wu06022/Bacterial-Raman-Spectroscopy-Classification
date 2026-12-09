@@ -13,7 +13,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.ndimage import grey_dilation, grey_erosion
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from ramanv2.common.file_ops import publish_files  # noqa: E402
@@ -26,7 +27,7 @@ from ramanv2.spectra.preprocess import estimate_baseline, fit_baseline_spectrum 
 DATASET_DIR = REPO_ROOT / "dataset" / "病原菌" / "init"
 # 这条谱同时呈现低波数段的宽背景与中高波数的峰群，适合比较拟合差异。
 SAMPLE_PATH = DATASET_DIR / "Escherichia" / "EC20240511_01" / "cell19_Area01_000.arc_data"
-OUTPUT_PATH = REPO_ROOT / "output" / "ppt_fig" / "基线对比" / "baseline_comparison.png"
+OUTPUT_PATH = SCRIPT_DIR / "baseline_comparison.png"
 FIT_SAMPLE_PATHS = (
     SAMPLE_PATH,
     DATASET_DIR / "Klebsiella" / "KP20240511_01" / "cell8_Area01_000.arc_data",

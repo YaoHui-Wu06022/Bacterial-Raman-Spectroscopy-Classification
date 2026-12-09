@@ -1,6 +1,6 @@
 import numpy as np
 
-from tools import import_bacteria_id
+from dataset.bacteriaID import import_bacteria_id
 
 
 def test_bacteria_id_import_sorts_axis_and_intensity_together(tmp_path, monkeypatch):
