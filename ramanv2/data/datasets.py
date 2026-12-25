@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -66,7 +67,7 @@ class DatasetSpec:
     def is_flat(self) -> bool:
         return self.hierarchy.is_flat
 
-    @property
+    @cached_property
     def dataset_dir(self) -> Path:
         return self.directory.resolve()
 

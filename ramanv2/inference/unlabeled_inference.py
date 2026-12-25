@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import csv
 import shutil
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.data.arc_data import has_arc_data, read_arc_data
-from ramanv2.common.device import resolve_device
-from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.common.file_ops import create_temporary_path, publish_directory, write_json
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
@@ -27,13 +23,11 @@ from ramanv2.data.folder_cosmic import (
     write_spectrum_folder,
 )
 from ramanv2.core.input_spec import build_preprocess_kwargs
-from ramanv2.inference.spectrum_input import (
-    list_spectrum_paths,
-)
 from ramanv2.inference.votes import aggregate_top1_votes
-from ramanv2.inference.predictor import Predictor, load_predictor, predict_spectrum
 from ramanv2.spectra.axis import build_wn_ref
-from ramanv2.spectra.preprocess import preprocess_single_spectrum
+
+if TYPE_CHECKING:
+    from ramanv2.inference.predictor import Predictor
 
 
 INFERENCE_DATA_DIR_NAME = "inference_data"
@@ -83,6 +77,10 @@ def run_unlabeled_inference(
     日期级仿射由当天小球拟合，只接受 ready /
     limited_replicates。预测只读取 shift_data，文件夹结果取 top-1 多数票。
     """
+    from ramanv2.common.device import resolve_device
+    from ramanv2.data.runtime.input import InputPreprocessor
+    from ramanv2.inference.predictor import load_predictor
+
     source = Path(date_dir).resolve()
     if not source.is_dir():
         raise FileNotFoundError(f"推理日期目录不存在：{source}")
@@ -106,11 +104,7 @@ def run_unlabeled_inference(
     offset = affine.get("offset")
     if scale is None or offset is None:
         raise RuntimeError(f"{source.name} 仿射参数缺失")
-    cosmic_options = (
-        replace(dataset_spec.cosmic_removal, enable=True)
-        if dataset_spec is not None
-        else FolderCosmicOptions(enable=True)
-    )
+    cosmic_options = dataset_spec.cosmic_removal if dataset_spec is not None else FolderCosmicOptions()
 
     input_config = predictor.input_config
     reference_axis = build_wn_ref(
@@ -140,7 +134,6 @@ def run_unlabeled_inference(
                 cosmic_options,
                 float(scale),
                 float(offset),
-                dataset_spec.bad_bands if dataset_spec is not None else input_config.bad_bands,
             )
             report = _predict_folder(
                 folder,
@@ -222,7 +215,6 @@ def _build_folder_derived(
     cosmic_options: FolderCosmicOptions,
     scale: float,
     offset: float,
-    bad_bands: tuple[tuple[float, float], ...],
 ) -> Path:
     """按需生成 cosmic_data，再统一校准并发布 shift_data。"""
     folder = input_dir.parent
@@ -230,8 +222,7 @@ def _build_folder_derived(
     shift_dir = folder / SHIFT_DATA_DIR_NAME
     if input_dir.name == RAW_DATA_DIR_NAME:
         spectrum_folder = read_spectrum_folder(input_dir, folder_key=folder.name)
-        valid_mask = build_valid_mask(spectrum_folder.wavenumbers[0], bad_bands)
-        cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options, valid_mask)
+        cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options)
         if report["status"] != "applied":
             raise RuntimeError(f"{folder.name} 去宇宙射线未完成：{report['status']}")
 
@@ -265,6 +256,10 @@ def _predict_folder(
     top_k: int,
 ) -> dict[str, Any]:
     """推理一个样本文件夹的 shift_data 全部光谱，并聚合 top-1 多数票。"""
+    from ramanv2.inference.predictor import predict_spectrum
+    from ramanv2.inference.spectrum_input import list_spectrum_paths
+    from ramanv2.spectra.preprocess import preprocess_single_spectrum
+
     rows: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
     for path in list_spectrum_paths(shift_dir):

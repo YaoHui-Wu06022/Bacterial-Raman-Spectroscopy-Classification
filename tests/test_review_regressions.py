@@ -8,8 +8,34 @@ from ramanv2.core.input_spec import InputSpec
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation import pca_svm
 from ramanv2.spectra import preprocess
-from ramanv2.spectra.cosmic import collect_candidate_runs
+from ramanv2.spectra.cosmic import FolderCosmicOptions, collect_candidate_runs, remove_folder_cosmic_rays
 from ramanv2.spectra.preprocess import airpls_baseline, asls_baseline, smooth_valid_bands
+
+
+def test_report_image_cache_tracks_file_and_caption(tmp_path, monkeypatch):
+    from ramanv2.ui import read_cache
+
+    image = tmp_path / "plot.png"
+    image.write_bytes(b"first")
+    render = Mock()
+    monkeypatch.setattr(read_cache.st, "image", render)
+    read_cache.render_cached_image(image, "A")
+    read_cache.render_cached_image(image, "A")
+    render.assert_called_once_with(str(image), caption="A", width="stretch")
+    image.write_bytes(b"second")
+    read_cache.render_cached_image(image, "A")
+    read_cache.render_cached_image(image, "B")
+    assert render.call_count == 3
+
+
+def test_init_date_scan_uses_folder_names_only(tmp_path):
+    from ramanv2.pipeline.dataset_sync import _init_dates
+
+    (tmp_path / "AA20240101_1").mkdir()
+    (tmp_path / "上层" / "BB20240202_02").mkdir(parents=True)
+    (tmp_path / "CC20240303_1").touch()
+    assert _init_dates(tmp_path) == {"20240101", "20240202"}
+    assert not _init_dates(tmp_path / "missing")
 
 
 def test_pca_main_channel_matches_model_input_without_building_extra_channels(monkeypatch):
@@ -32,7 +58,7 @@ def test_pca_main_channel_matches_model_input_without_building_extra_channels(mo
         )
 
 
-def test_bad_band_breaks_smoothing_and_cosmic_candidate_runs():
+def test_bad_band_breaks_smoothing_and_guard_breaks_cosmic_runs():
     values = np.r_[np.ones(11), np.nan, np.repeat(50.0, 11)]
     valid = np.isfinite(values)
     smoothed = smooth_valid_bands(values, 7, valid)
@@ -40,6 +66,24 @@ def test_bad_band_breaks_smoothing_and_cosmic_candidate_runs():
     candidates = np.zeros(values.size, dtype=bool)
     candidates[[10, 12]] = True
     assert collect_candidate_runs(candidates, gap=2, blocked_mask=~valid) == [(10, 10), (12, 12)]
+
+
+def test_cosmic_guard_repairs_isolated_outliers_and_preserves_peak_shape():
+    background = np.full((10, 101), 100.0)
+    background[:, 49:52] = [130, 160, 130]
+    background[0] *= 1.5
+    background[1, 50] = 210
+    background[3, 48:52] = 600  # 四点宽的整段抬高不能截成三点补检
+    spectra = background.copy()
+    spectra[0, 50] += 2000
+    spectra[2, 49:52] += 900
+    result = remove_folder_cosmic_rays(spectra, FolderCosmicOptions())
+    assert result.reference.guard_mask[50]
+    np.testing.assert_allclose(result.cleaned, background)
+    assert result.stats[0].removed_points == 1
+    assert result.stats[2].removed_points == 3
+    assert sum(stat.guard_repaired_points for stat in result.stats) == 4
+    assert spectra[0, 50] == 2240
 
 
 def test_asls_default_config_and_dc_invariance(monkeypatch):

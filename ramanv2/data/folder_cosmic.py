@@ -37,9 +37,7 @@ def build_folder_cosmic_options(payload=None) -> FolderCosmicOptions:
         raw = payload[field.name]
         default = field.default
         try:
-            if isinstance(default, bool):
-                values[field.name] = bool(raw)
-            elif isinstance(default, int):
+            if isinstance(default, int):
                 values[field.name] = int(raw)
             elif isinstance(default, float):
                 values[field.name] = float(raw)
@@ -114,10 +112,9 @@ def read_spectrum_folder(folder_path: Path | str, folder_key: str | None = None)
 def clean_spectrum_folder(
     folder: SpectrumFolder,
     options: FolderCosmicOptions,
-    valid_mask=None,
 ) -> tuple[np.ndarray, dict]:
-    """执行文件夹级去尖峰并返回清洗矩阵与 JSON-ready 统计。"""
-    result = remove_folder_cosmic_rays(folder.intensities, options, valid_mask)
+    """对原轴全谱去尖峰。坏段按仿射后的波数在下游预处理时排除。"""
+    result = remove_folder_cosmic_rays(folder.intensities, options)
     removed_points = int(sum(stat.removed_points for stat in result.stats))
     removed_runs = int(sum(stat.removed_runs for stat in result.stats))
     plateau_runs = int(sum(stat.plateau_runs for stat in result.stats))
@@ -132,6 +129,7 @@ def clean_spectrum_folder(
             "removed_points": int(stat.removed_points),
             "removed_runs": int(stat.removed_runs),
             "plateau_runs": int(stat.plateau_runs),
+            "guard_repaired_points": stat.guard_repaired_points,
             "max_z": float(stat.max_z),
             "edge_skipped_runs": int(stat.edge_skipped_runs),
         })
@@ -146,6 +144,7 @@ def clean_spectrum_folder(
         "removed_points": removed_points,
         "removed_runs": removed_runs,
         "plateau_runs": plateau_runs,
+        "guard_repaired_points": sum(stat.guard_repaired_points for stat in result.stats),
         "removed_spectra": removed_spectra,
         "max_z": max_z,
         "guard_peak_count": int(reference.guard_mask.sum()) if reference is not None else 0,
@@ -170,6 +169,7 @@ def build_bead_folder_report(folder: SpectrumFolder) -> dict:
         "removed_points": 0,
         "removed_runs": 0,
         "plateau_runs": 0,
+        "guard_repaired_points": 0,
         "removed_spectra": 0,
         "max_z": 0.0,
         "guard_peak_count": 0,

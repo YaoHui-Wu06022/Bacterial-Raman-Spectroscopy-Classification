@@ -8,7 +8,6 @@ from pathlib import Path
 
 import streamlit as st
 
-from ramanv2.analysis.interpret import interpret_slot, umap_slot
 from ramanv2.experiments.run_context import (
     ANALYSIS_LOG_FILE_NAME,
     ANALYSIS_RESULT_DIR_NAME,
@@ -16,20 +15,18 @@ from ramanv2.experiments.run_context import (
     BASELINE_VAL_RESULT_DIR_NAME,
     CONFUSION_MATRIX_FILE_NAME,
     HIERARCHY_META_FILE_NAME,
+    MAPPED_PARENT_DIR_NAME,
     METRICS_FILE_NAME,
     TEST_RESULT_DIR_NAME,
     UMAP_FIGURE_NAME,
     VAL_RESULT_DIR_NAME,
 )
-from ramanv2.evaluation.metrics_report import MAPPED_PARENT_DIR_NAME
-from ramanv2.evaluation.pca_svm import BaselineSpec
-from ramanv2.evaluation.slot_flow import evaluate_slot_bundle
 from ramanv2.experiments.run_manifest import (
     can_recompute_results,
     load_hierarchy_meta,
     resolve_global_level,
 )
-from ramanv2.ui.read_cache import cached_json_file, cached_text_file, list_page_experiment_dirs
+from ramanv2.ui.read_cache import cached_json_file, cached_text_file, list_page_experiment_dirs, render_cached_image
 from ramanv2.ui.formatting import format_ratio, relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_ANALYSIS,
@@ -102,12 +99,12 @@ def _render_run_results(run_dir: Path, recompute_enable: bool, parent_display: s
 def _render_confusion(result_dir: Path) -> None:
     image_path = result_dir / CONFUSION_MATRIX_FILE_NAME
     if image_path.is_file():
-        st.image(str(image_path), caption="Confusion matrix", width="stretch")
+        render_cached_image(image_path, "Confusion matrix")
     metrics_path = result_dir / METRICS_FILE_NAME
     if not metrics_path.is_file():
         return
     stat = metrics_path.stat()
-    payload = cached_json_file(str(metrics_path.resolve()), stat.st_mtime_ns, stat.st_size)
+    payload = cached_json_file(str(metrics_path.absolute()), stat.st_mtime_ns, stat.st_size)
     if not isinstance(payload, dict):
         return
     summary = payload.get("summary", {})
@@ -118,21 +115,27 @@ def _render_confusion(result_dir: Path) -> None:
     columns[2].metric("Macro Recall", format_ratio(summary.get("macro_recall"), "—"))
     if isinstance(folder_metrics, dict):
         columns[3].metric("文件夹投票准确率", format_ratio(folder_metrics.get("folder_accuracy"), "—"))
-    with st.expander("分类报告", expanded=False):
-        st.dataframe(payload.get("classes", []), width="stretch")
+    panel = st.expander("分类报告", key=f"classes_{result_dir}", on_change="rerun")
+    if panel.open:
+        panel.dataframe(payload.get("classes", []), width="stretch")
+
+
+def _render_text_report(path: Path, title: str) -> None:
+    if not path.is_file():
+        return
+    panel = st.expander(title, key=f"report_{path}", on_change="rerun")
+    if panel.open:
+        stat = path.stat()
+        panel.code(cached_text_file(str(path.absolute()), stat.st_mtime_ns, stat.st_size), language="text")
 
 
 def _render_baseline(result_dir: Path, parent_display: str) -> None:
     """展示 PCA-SVM 基线的混淆矩阵、指标与 PCA 信息。"""
     _render_model_confusion(result_dir, parent_display)
-    report_path = result_dir / "metrics.txt"
-    if report_path.is_file():
-        stat = report_path.stat()
-        with st.expander("PCA-SVM 指标与 PCA 解释方差", expanded=False):
-            st.code(cached_text_file(str(report_path.resolve()), stat.st_mtime_ns, stat.st_size), language="text")
+    _render_text_report(result_dir / "metrics.txt", "PCA-SVM 指标与 PCA 解释方差")
     scatter_path = result_dir / "pca_scatter.png"
     if scatter_path.is_file():
-        st.image(str(scatter_path), caption="PCA scatter (train)", width="stretch")
+        render_cached_image(scatter_path, "PCA scatter (train)")
 
 
 def _render_model_confusion(result_dir: Path, parent_display: str) -> None:
@@ -146,18 +149,14 @@ def _render_model_confusion(result_dir: Path, parent_display: str) -> None:
 
 def _render_analysis(analysis_dir: Path, _parent_display: str) -> None:
     _render_figures(analysis_dir / "figures", "Analysis 图表")
-    log_path = analysis_dir / "logs" / ANALYSIS_LOG_FILE_NAME
-    if not log_path.is_file():
-        return
-    stat = log_path.stat()
-    with st.expander("Analysis 日志", expanded=False):
-        st.code(cached_text_file(str(log_path.resolve()), stat.st_mtime_ns, stat.st_size), language="text")
+    _render_text_report(analysis_dir / "logs" / ANALYSIS_LOG_FILE_NAME, "Analysis 日志")
 
 
 def _render_umap(image_path: Path, _parent_display: str) -> None:
-    st.image(str(image_path), caption="Train / Val UMAP", width="stretch")
+    render_cached_image(image_path, "Train / Val UMAP")
 
 
+@st.fragment
 def _render_figures(figure_dir: Path, caption: str) -> None:
     figures = sorted(path for path in figure_dir.glob("*.png") if path.name != UMAP_FIGURE_NAME) if figure_dir.is_dir() else []
     if not figures:
@@ -165,28 +164,38 @@ def _render_figures(figure_dir: Path, caption: str) -> None:
         return
     names = [path.name for path in figures]
     selected = st.selectbox(caption, names, key=f"result_analysis_figure_{caption}")
-    st.image(str(figures[names.index(selected)]), width="stretch")
+    render_cached_image(figure_dir / selected)
+
+
+def _evaluate_results(run_dir: Path, *, baseline_enable: bool = False):
+    from ramanv2.evaluation.slot_flow import evaluate_slot_bundle
+
+    return evaluate_slot_bundle(run_dir, include_model=not baseline_enable, include_baseline=baseline_enable)
+
+
+def _compute_analysis(run_dir: Path, *, umap_enable: bool = False):
+    from ramanv2.analysis.interpret import interpret_slot, umap_slot
+
+    return umap_slot(run_dir) if umap_enable else interpret_slot(run_dir, umap_enable=False)
 
 
 _RESULT_SECTIONS = (
     ResultSection(
         "验证集混淆矩阵", VAL_RESULT_DIR_NAME, _render_model_confusion,
-        lambda run_dir: evaluate_slot_bundle(
-            run_dir, include_model=True, include_baseline=False,
-        ),
+        _evaluate_results,
     ),
     ResultSection("独立测试", TEST_RESULT_DIR_NAME, _render_model_confusion),
     ResultSection(
         "PCA-SVM 验证基线", BASELINE_VAL_RESULT_DIR_NAME, _render_baseline,
-        lambda run_dir: evaluate_slot_bundle(
-            run_dir, include_model=False, include_baseline=True,
-            baseline_spec=BaselineSpec(),
-        ),
+        lambda run_dir: _evaluate_results(run_dir, baseline_enable=True),
     ),
     ResultSection("PCA-SVM 独测基线", BASELINE_TEST_RESULT_DIR_NAME, _render_baseline),
     ResultSection(
         "Analysis", ANALYSIS_RESULT_DIR_NAME, _render_analysis,
-        lambda run_dir: interpret_slot(run_dir, umap_enable=False),
+        _compute_analysis,
     ),
-    ResultSection("UMAP", f"{ANALYSIS_RESULT_DIR_NAME}/figures/{UMAP_FIGURE_NAME}", _render_umap, umap_slot),
+    ResultSection(
+        "UMAP", f"{ANALYSIS_RESULT_DIR_NAME}/figures/{UMAP_FIGURE_NAME}", _render_umap,
+        lambda run_dir: _compute_analysis(run_dir, umap_enable=True),
+    ),
 )

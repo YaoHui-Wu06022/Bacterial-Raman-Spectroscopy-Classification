@@ -26,6 +26,10 @@ def progress_ratio(done: int, total: int) -> float:
 
 def relative_label(path: Path | str, base: Path | str) -> str:
     """优先显示相对路径；跨盘或越界时回退为绝对路径。"""
+    # 下拉列表中的实验和日期都从根目录枚举，只生成显示文本，无需逐项访问磁盘。
+    path = Path(path)
+    if path.is_absolute() and ".." not in path.parts and path.is_relative_to(base):
+        return str(path.relative_to(base))
     relative = safe_relative_to(path, base)
     if relative is None:
         return str(Path(path).resolve())

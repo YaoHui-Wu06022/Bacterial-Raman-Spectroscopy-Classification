@@ -5,17 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 import streamlit as st
 
-from ramanv2.common.device import resolve_device
 from ramanv2.inference.unlabeled_inference import (
     UNLABELED_RESULT_DIR_NAME,
     list_inference_dates,
     resolve_inference_data_root,
     run_unlabeled_inference,
 )
-from ramanv2.inference.predictor import load_predictor
 from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
 from ramanv2.experiments.run_manifest import load_hierarchy_meta, resolve_global_level
 from ramanv2.ui.formatting import relative_label
@@ -99,6 +96,9 @@ def render_sample_inference_page(context) -> None:
 @st.cache_resource(show_spinner=False)
 def _load_cached_predictor(experiment_dir: str, meta_modified_ns: int):
     """复用通过标签版本校验的实验模型。"""
+    from ramanv2.common.device import resolve_device
+    from ramanv2.inference.predictor import load_predictor
+
     del meta_modified_ns
     return load_predictor(experiment_dir, resolve_device("cpu"))
 
@@ -180,6 +180,8 @@ def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> N
             detail_dir = result_dir / folder_name
             predictions_path = detail_dir / "predictions.csv"
             if predictions_path.is_file():
+                import pandas as pd
+
                 st.dataframe(pd.read_csv(predictions_path), width="stretch", hide_index=True)
             _render_summary_text(detail_dir / "summary.txt")
 

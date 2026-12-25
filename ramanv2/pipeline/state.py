@@ -35,6 +35,18 @@ class CleaningState:
     completed_date_names: set[str] = field(default_factory=set)
     folder_page_indices: dict[str, int] = field(default_factory=dict)
     committed_paths: set[str] = field(default_factory=set)
+    bead_review_fingerprints: dict[str, str] = field(default_factory=dict)
+
+    def pending_catalog_dates(self) -> set[str]:
+        """返回目录清单中仍有未审核文件夹（含小球）的日期。"""
+        return {
+            date_name
+            for date_name, folder_names in self.folder_catalog.items()
+            if any(
+                f"{date_name}/{folder_name}" not in self.completed_folder_keys
+                for folder_name in folder_names
+            )
+        }
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -54,6 +66,7 @@ class CleaningState:
             "completed_date_names": sorted(self.completed_date_names),
             "folder_page_indices": dict(sorted(self.folder_page_indices.items())),
             "committed_paths": sorted(self.committed_paths),
+            "bead_review_fingerprints": dict(sorted(self.bead_review_fingerprints.items())),
         }
 
     @classmethod
@@ -94,6 +107,15 @@ class CleaningState:
                 raise ValueError("cleaning.folder_page_indices 必须是非负整数")
             folder_page_indices[str(key)] = value
 
+        raw_bead_fingerprints = payload.get("bead_review_fingerprints", {})
+        if not isinstance(raw_bead_fingerprints, dict):
+            raise ValueError("cleaning.bead_review_fingerprints 必须是对象")
+        bead_review_fingerprints = {
+            str(date_name): str(fingerprint)
+            for date_name, fingerprint in raw_bead_fingerprints.items()
+            if fingerprint is not None
+        }
+
         return cls(
             current_date_name=_optional_string(payload.get("current_date_name")),
             current_folder_key=_optional_string(payload.get("current_folder_key")),
@@ -104,6 +126,7 @@ class CleaningState:
             completed_date_names=read_paths("completed_date_names"),
             folder_page_indices=folder_page_indices,
             committed_paths=read_paths("committed_paths"),
+            bead_review_fingerprints=bead_review_fingerprints,
         )
 
 

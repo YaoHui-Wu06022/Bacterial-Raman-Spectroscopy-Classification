@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import shutil
 from collections import Counter
 from contextlib import contextmanager
@@ -455,6 +456,24 @@ def is_folder_reviewed(record: dict[str, object]) -> bool:
     return record.get("folder_status") in {"active", "manual_deleted"}
 
 
+def record_cosmic_regeneration(payload: dict, source_id: str, *, bead: bool) -> None:
+    """普通谱重算只重开该夹审核；小球变化使整日校准失效。保留旧产物供重建。"""
+    now = datetime.now(timezone.utc).isoformat()
+    date_name = source_id.split("/")[0]
+    for key, record in payload["folders"].items():
+        if record["date"] != date_name or (not bead and key != source_id):
+            continue
+        if not bead:
+            record["reviewed"] = False
+        record.setdefault("affine", {})["status"] = "pending"
+        record["init_pending"] = True
+        record["updated_at"] = now
+        record.setdefault("history", []).append({
+            "operation": "cosmic_regenerated", "source_id": source_id, "recorded_at": now,
+        })
+    payload["updated_at"] = now
+
+
 def mark_folders_reviewed(
     data_root: Path | str,
     source_ids: list[str] | tuple[str, ...] | set[str],
@@ -504,11 +523,10 @@ def load_pipeline_progress(
 
 def sync_pipeline_state_from_lineage(data_root: Path | str, state: PipelineState) -> PipelineState:
     """只从已有走向文件刷新日期摘要，并按磁盘排除已彻底消失的来源。"""
-    (
-        state.cleaning.completed_date_names,
-        state.affine_completed_dates,
-        state.init_generated_dates,
-    ) = collect_lineage_date_progress(data_root)
+    cleaning_dates, affine_dates, init_dates = collect_lineage_date_progress(data_root)
+    state.cleaning.completed_date_names = cleaning_dates - state.cleaning.pending_catalog_dates()
+    state.affine_completed_dates = affine_dates
+    state.init_generated_dates = init_dates
     return state
 
 
@@ -540,16 +558,17 @@ def collect_lineage_date_progress(data_root: Path | str) -> tuple[set[str], set[
 
 def has_active_source_folders(data_root: Path | str, date_name: str) -> bool:
     """判断日期下是否仍有普通源文件夹，排除小球和派生目录。"""
-    date_dir = Path(data_root).resolve() / str(date_name)
-    excluded = SPECIAL_FOLDER_NAMES
-    if not date_dir.is_dir():
+    date_dir = Path(data_root) / str(date_name)
+    try:
+        with os.scandir(date_dir) as folders:
+            return any(
+                folder.name not in SPECIAL_FOLDER_NAMES
+                and folder.is_dir()
+                and has_arc_data(folder.path, recursive=True)
+                for folder in folders
+            )
+    except (FileNotFoundError, NotADirectoryError):
         return False
-    return any(
-        folder.is_dir()
-        and folder.name not in excluded
-        and has_arc_data(folder, recursive=True)
-        for folder in date_dir.iterdir()
-    )
 
 
 
@@ -649,6 +668,7 @@ __all__ = [
     "load_folder_lineage",
     "mark_folders_reviewed",
     "record_affine_approval",
+    "record_cosmic_regeneration",
     "record_analysis_removal",
     "record_manual_move",
     "record_folder_move",

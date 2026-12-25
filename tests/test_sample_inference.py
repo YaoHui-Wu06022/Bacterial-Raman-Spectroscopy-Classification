@@ -20,10 +20,13 @@ def test_sample_inference_accepts_cosmic_and_raw_folders(tmp_path, monkeypatch):
     write_arc_data(original, axis, spectrum)
     original_bytes = original.read_bytes()
     for cell in range(8):
-        write_arc_data(raw_sample / "raw_data" / f"cell{cell}.arc_data", axis, spectrum)
+        values = spectrum.copy()
+        if cell == 0:
+            values[64] += 3000
+        write_arc_data(raw_sample / "raw_data" / f"cell{cell}.arc_data", axis, values)
     write_arc_data(raw_sample / "cosmic_data/previous.arc_data", axis, spectrum)
     monkeypatch.setattr(unlabeled_inference, "analyze_date", lambda *_: {"status": "ready", "scale": 1, "offset": 0.5})
-    config = InputConfig(target_points=32, bad_bands=())
+    config = InputConfig(target_points=32, bad_bands=((900.0, 940.0),))
     predictor = SimpleNamespace(
         device="cpu", parent_labels=None, input_config=config, input_spec=build_input_spec(config),
         predict_level="level_1", resolve_target_class_names=lambda: ("AA",),
@@ -37,4 +40,5 @@ def test_sample_inference_accepts_cosmic_and_raw_folders(tmp_path, monkeypatch):
     assert original.read_bytes() == original_bytes
     np.testing.assert_allclose(read_arc_data(cosmic_sample / "shift_data/cell1.arc_data")[0], axis + 0.5)
     assert not (raw_sample / "cosmic_data/previous.arc_data").exists()
+    assert read_arc_data(raw_sample / "cosmic_data/cell0.arc_data")[1][64] < 110
     assert (Path(summary["result_dir"]) / "CS01/predictions.csv").is_file()

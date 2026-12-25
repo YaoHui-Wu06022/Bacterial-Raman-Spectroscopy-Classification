@@ -10,11 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-import matplotlib
 import numpy as np
-
-matplotlib.use("Agg")
-from matplotlib import pyplot as plt
 
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
@@ -24,7 +20,7 @@ from ramanv2.common.plotting import (
     FIGURE_DPI_PREFIX,
     FIGURE_SIZE_PREFIX,
     add_bad_band_spans,
-    configure_matplotlib_fonts,
+    load_pyplot,
     plot_with_bad_band_breaks,
     save_figure,
 )
@@ -35,8 +31,6 @@ from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.spectra.axis import build_wn_ref
 from ramanv2.spectra.bad_bands import build_valid_mask
-from ramanv2.spectra.normalize import normalize_spectrum
-from ramanv2.spectra.preprocess import preprocess_single_spectrum
 
 
 PLOT_CACHE_DIR_NAME = ".prefix_plot_cache"
@@ -223,6 +217,9 @@ def build_folder_median_curves(
     train 谱完全一致；坏段点位在绘图轴上留 NaN。
     同时给出 cache_dir 和文件摘要时优先命中缓存，只在文件夹内容变化后重算。
     """
+    from ramanv2.spectra.normalize import normalize_spectrum
+    from ramanv2.spectra.preprocess import preprocess_single_spectrum
+
     cache_path = (
         cache_dir / f"{folder_dir.name}__{signature}.npz"
         if cache_dir is not None and signature
@@ -407,7 +404,7 @@ def plot_prefix_group(
     norm_method: str,
 ) -> None:
     """绘制同属同前缀的 raw、归一化与 minmax 中位谱总览。"""
-    figure, axes = plt.subplots(3, 1, figsize=FIGURE_SIZE_PREFIX, sharex=True)
+    figure, axes = load_pyplot().subplots(3, 1, figsize=FIGURE_SIZE_PREFIX, sharex=True)
     norm_label = str(norm_method).upper()
     labels = ("Raw intensity", f"{norm_label} intensity", "minmax intensity")
     subtitles = (
@@ -458,7 +455,6 @@ def build_prefix_plots(
     ``progress_callback(分组, 前缀, 已处理分组数, 待处理分组数)`` 在每组绘制后调用，
     供界面显示进度。``hierarchy`` 决定来源文件夹的目录深度；未提供时按一层分组。
     """
-    configure_matplotlib_fonts()
     input_dir = Path(init_dir).resolve()
     plot_config = resolve_plot_config(config, input_dir)
     figure_dir = Path(output_dir).resolve()
@@ -530,7 +526,6 @@ def build_prefix_plots_for_groups(
     config: PrefixPlotConfig | None = None,
 ) -> list[Path]:
     """只重画指定属/前缀分组，不扫描其他 init 文件夹。"""
-    configure_matplotlib_fonts()
     input_dir = Path(init_root).resolve()
     plot_config = resolve_plot_config(config, input_dir)
     figure_dir = Path(output_root).resolve()

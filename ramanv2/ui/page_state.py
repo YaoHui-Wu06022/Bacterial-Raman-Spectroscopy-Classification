@@ -126,11 +126,12 @@ def load_page_state(context: PageContext) -> PipelineState:
     state = load_page_review_state(context)
     root = context.data_root
     if root.is_dir() and lineage_path(root).is_file():
-        (
-            state.cleaning.completed_date_names,
-            state.affine_completed_dates,
-            state.init_generated_dates,
-        ) = _cached_lineage_progress(str(root), pipeline_lineage_revision(context), ui_cache_version("cleaning"))
+        cleaning_dates, affine_dates, init_dates = _cached_lineage_progress(
+            str(root), pipeline_lineage_revision(context), ui_cache_version("cleaning"),
+        )
+        state.cleaning.completed_date_names = cleaning_dates - state.cleaning.pending_catalog_dates()
+        state.affine_completed_dates = affine_dates
+        state.init_generated_dates = init_dates
     return state
 
 

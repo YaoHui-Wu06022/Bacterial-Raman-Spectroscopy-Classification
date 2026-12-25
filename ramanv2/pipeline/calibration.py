@@ -212,7 +212,7 @@ def load_date_affine_parameters(shift_root: Path | str, date_name: str) -> tuple
     report = load_calibration_report(shift_root, date_name)
     if report is None:
         return None
-    if report.get("status") == "pending" and report.get("invalidated_reason") == "restore_invalidated":
+    if report.get("status") == "pending" and report.get("invalidated_reason") in {"restore_invalidated", "bead_regenerated"}:
         return None
     if report.get("status") != "manual_approved":
         raise ValueError(f"日期仿射参数尚未通过校验：{date_name}")

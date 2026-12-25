@@ -186,11 +186,6 @@ def render_dataset_config_page(context: PageContext) -> None:
                 value=level_defaults[0],
             )
             level_name_inputs = (leaf_level_name,)
-        cosmic_enable = st.checkbox(
-            "启用文件夹级去宇宙射线",
-            value=spec.cosmic_removal.enable,
-            help="启用后可在「宇宙射线去除」从 raw_data 生成 cosmic_data",
-        )
         bad_bands_text = st.text_input(
             "坏区（多个用逗号分隔，留空表示无）",
             value=default_bands,
@@ -225,9 +220,7 @@ def render_dataset_config_page(context: PageContext) -> None:
                 taxonomy=taxonomy,
                 taxonomy_mapping=taxonomy_mapping,
                 level_names=resolved_level_names,
-                cosmic_removal=build_folder_cosmic_payload(
-                    replace(spec.cosmic_removal, enable=bool(cosmic_enable))
-                ),
+                cosmic_removal=build_folder_cosmic_payload(spec.cosmic_removal),
                 is_default=spec.is_default,
             )
         except UI_ACTION_ERRORS as error:

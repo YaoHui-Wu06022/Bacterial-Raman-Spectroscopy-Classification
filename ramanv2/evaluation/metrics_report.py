@@ -14,7 +14,7 @@ from sklearn.metrics import classification_report, confusion_matrix
 
 from ramanv2.common.file_ops import write_json
 from ramanv2.common.metrics import compute_classification_metrics
-from ramanv2.experiments.run_context import CONFUSION_MATRIX_FILE_NAME, METRICS_FILE_NAME
+from ramanv2.experiments.run_context import CONFUSION_MATRIX_FILE_NAME, MAPPED_PARENT_DIR_NAME, METRICS_FILE_NAME
 from ramanv2.experiments.run_manifest import ParentLabels
 from ramanv2.inference.folder_labels import compute_folder_metrics
 from ramanv2.common.plotting import (
@@ -27,7 +27,6 @@ from ramanv2.common.plotting import (
 
 
 configure_matplotlib_fonts()
-MAPPED_PARENT_DIR_NAME = "mapped_parent"
 
 
 def write_model_report(

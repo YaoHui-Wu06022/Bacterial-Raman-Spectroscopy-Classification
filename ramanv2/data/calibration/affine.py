@@ -9,11 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-import matplotlib
 import numpy as np
-
-matplotlib.use("Agg", force=True)
-from matplotlib import pyplot as plt
 
 from ramanv2.data.arc_data import is_arc_data_name, list_arc_data_paths, read_arc_data, write_arc_data
 from ramanv2.common.file_ops import (
@@ -26,7 +22,7 @@ from ramanv2.common.file_ops import (
 )
 from ramanv2.data.naming import BEAD_FOLDER_NAME, MANUAL_DELETE_RELATIVE, SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
-from ramanv2.common.plotting import configure_matplotlib_fonts
+from ramanv2.common.plotting import load_pyplot
 
 from ramanv2.spectra.affine import (
     AUXILIARY_PEAKS,
@@ -37,9 +33,6 @@ from ramanv2.spectra.affine import (
     fit_primary_peaks,
     has_valid_primary,
 )
-
-
-configure_matplotlib_fonts()
 
 
 RESIDUAL_LIMIT_CM = 2.0
@@ -86,6 +79,7 @@ def _save_calibration_figure(
     offset: float | None,
     output_path: Path,
 ) -> None:
+    plt = load_pyplot()
     wavenumbers, intensities = read_arc_data(result.path)
     mask = (wavenumbers >= DISPLAY_MIN) & (wavenumbers <= DISPLAY_MAX)
     figure, axes = plt.subplots(2, 1, figsize=(13, 8), dpi=140, sharey=True)
@@ -286,14 +280,16 @@ def invalidate_calibration_report(
 ) -> bool:
     """把日期的仿射报告状态改为 pending，使其重新进入校准队列；返回是否发生变更。
 
-    保留原有参数与历史，只改状态，便于追溯。报告不存在或已非 manual_approved 时不改动。
+    保留原有参数与历史。重新生成小球时，未审批的旧拟合也不能继续使用。
     源谱变化后旧校准不再适用，日期必须重新分析并确认。
     """
     report_path = Path(output_root).resolve() / str(date_name) / SHIFT_DIR_NAME / "affine.json"
     if not report_path.is_file():
         return False
     payload = read_json(report_path)
-    if not isinstance(payload, dict) or payload.get("status") != "manual_approved":
+    if not isinstance(payload, dict):
+        raise ValueError(f"校正报告必须是 JSON 对象：{report_path}")
+    if reason != "bead_regenerated" and payload.get("status") != "manual_approved":
         return False
     updated = {
         **payload,

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ramanv2.data.arc_data import iter_arc_data_paths
-from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
+from ramanv2.data.arc_data import is_arc_data_name, iter_arc_data_paths
+from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report, load_calibration_report
 from ramanv2.data.naming import BEAD_FOLDER_NAME, DATE_PATTERN, MANUAL_DELETE_RELATIVE, PIPELINE_RESERVED_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import (
@@ -85,6 +86,58 @@ def _collect_paths(root: Path, folder_dir: Path) -> tuple[str, ...]:
     return tuple(f"{prefix}/{name}" for name in names)
 
 
+def compute_bead_fingerprint(root_dir: Path | str, date_name: str) -> str | None:
+    """按文件名、大小和修改时间计算当日小球目录指纹；目录不存在时返回 None。"""
+    bead_dir = Path(root_dir) / str(date_name) / BEAD_FOLDER_NAME
+    try:
+        with os.scandir(bead_dir) as entries:
+            files = [entry for entry in entries if entry.is_file() and is_arc_data_name(entry.name)]
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    digest = hashlib.sha256()
+    for entry in sorted(files, key=lambda item: item.name):
+        stat = entry.stat()
+        digest.update(entry.name.encode("utf-8"))
+        digest.update(str(stat.st_size).encode("ascii"))
+        digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    return digest.hexdigest()
+
+
+def is_bead_calibration_approved(shift_root: Path | str, date_name: str) -> bool:
+    """判断日期是否已有基于小球通过的人工批准仿射报告（排除 identity 模式）。"""
+    report = load_calibration_report(shift_root, date_name)
+    return (
+        isinstance(report, dict)
+        and report.get("status") == "manual_approved"
+        and report.get("mode") != "identity"
+    )
+
+
+def sync_legacy_approved_bead(
+    root_dir: Path | str,
+    shift_root: Path | str,
+    state: CleaningState,
+    date_name: str,
+) -> bool:
+    """兼容旧版未登记小球目录的已批准日期：首次发现时回填小球完成状态与指纹。"""
+    bead_key = f"{date_name}/{BEAD_FOLDER_NAME}"
+    if (
+        BEAD_FOLDER_NAME in state.folder_catalog.get(date_name, set())
+        or bead_key in state.completed_folder_keys
+        or date_name in state.bead_review_fingerprints
+    ):
+        return False
+    if not is_bead_calibration_approved(shift_root, date_name):
+        return False
+    fingerprint = compute_bead_fingerprint(root_dir, date_name)
+    if fingerprint is None:
+        return False
+    state.folder_catalog.setdefault(date_name, set()).add(BEAD_FOLDER_NAME)
+    state.completed_folder_keys.add(bead_key)
+    state.bead_review_fingerprints[date_name] = fingerprint
+    return True
+
+
 def scan_review_folder_names(date_dir: Path) -> set[str]:
     """浅扫一个日期的审核目录，保留小球和空目录。"""
     try:
@@ -154,6 +207,8 @@ def discard_removed_folder(state: CleaningState, folder: ReviewFolder) -> None:
     key = folder.key
     state.completed_folder_keys.discard(key)
     state.folder_page_indices.pop(key, None)
+    if folder.folder_name == BEAD_FOLDER_NAME:
+        state.bead_review_fingerprints.pop(folder.date_name, None)
     prefix = f"{key}/"
     state.marked_paths = {path for path in state.marked_paths if not path.startswith(prefix)}
     state.mark_reasons = {
@@ -168,19 +223,48 @@ def reopen_date_review(
     state: CleaningState,
     date_name: str,
     folders: list[ReviewFolder],
-) -> None:
-    """撤销整日审核完成状态，让新增文件夹和光谱重新进入审核队列。"""
+    *,
+    bead_fingerprint: str | None = None,
+) -> list[ReviewFolder]:
+    """重置当日普通样本的审核状态；小球已审核且数据未变化时保留完成状态。"""
+    bead_key = f"{date_name}/{BEAD_FOLDER_NAME}"
+    has_bead = any(folder.folder_name == BEAD_FOLDER_NAME for folder in folders)
+    saved_fingerprint = state.bead_review_fingerprints.get(date_name)
+    keep_bead_completed = (
+        has_bead
+        and bead_key in state.completed_folder_keys
+        and (
+            saved_fingerprint is None
+            or bead_fingerprint is None
+            or saved_fingerprint == bead_fingerprint
+        )
+    )
+    preserved_fingerprint = (
+        bead_fingerprint if bead_fingerprint is not None else saved_fingerprint
+    )
+
     discard_removed_date(state, date_name)
     folder_names = {folder.folder_name for folder in folders}
     if folder_names:
         state.folder_catalog[date_name] = folder_names
-    state.current_date_name = date_name if folder_names else None
+    if keep_bead_completed:
+        state.completed_folder_keys.add(bead_key)
+        if preserved_fingerprint is not None:
+            state.bead_review_fingerprints[date_name] = preserved_fingerprint
+    refresh_completed_dates(state)
+
+    reopened = [
+        folder for folder in folders if folder.key not in state.completed_folder_keys
+    ]
+    state.current_date_name = date_name if reopened else None
     state.current_folder_key = None
+    return reopened
 
 
 def discard_removed_date(state: CleaningState, date_name: str) -> None:
     """移除已物理删除日期的全部清洗记录。"""
     state.folder_catalog.pop(date_name, None)
+    state.bead_review_fingerprints.pop(date_name, None)
     prefix = f"{date_name}/"
     state.completed_folder_keys = {
         key for key in state.completed_folder_keys if not key.startswith(prefix)
@@ -203,7 +287,7 @@ def discard_removed_date(state: CleaningState, date_name: str) -> None:
 def reconcile_cleaning_records(
     root_dir: Path | str, state: CleaningState, *, physical_catalog: dict[str, set[str]] | None = None,
 ) -> bool:
-    """按当前磁盘清理已删除日期和文件夹的历史审核记录。"""
+    """按当前磁盘清理已删除日期和文件夹的历史审核记录，并校验小球数据变化。"""
     root = Path(root_dir).resolve()
     changed = False
     for date_name in list(state.folder_catalog):
@@ -223,6 +307,34 @@ def reconcile_cleaning_records(
                     ReviewFolder(f"{date_name}/{folder_name}", date_name, folder_name, ()),
                 )
                 changed = True
+        bead_key = f"{date_name}/{BEAD_FOLDER_NAME}"
+        if BEAD_FOLDER_NAME in physical_names and (
+            bead_key in state.completed_folder_keys or date_name in state.bead_review_fingerprints
+        ):
+            current_fingerprint = compute_bead_fingerprint(root, date_name)
+            if bead_key in state.completed_folder_keys:
+                saved_fingerprint = state.bead_review_fingerprints.get(date_name)
+                if saved_fingerprint is None:
+                    if current_fingerprint is not None:
+                        state.bead_review_fingerprints[date_name] = current_fingerprint
+                        changed = True
+                elif saved_fingerprint != current_fingerprint:
+                    state.folder_catalog.setdefault(date_name, set()).add(BEAD_FOLDER_NAME)
+                    state.completed_folder_keys.discard(bead_key)
+                    state.bead_review_fingerprints.pop(date_name, None)
+                    changed = True
+            else:
+                state.bead_review_fingerprints.pop(date_name, None)
+                changed = True
+    for date_name in list(state.bead_review_fingerprints):
+        if physical_catalog is None:
+            has_bead = (root / date_name / BEAD_FOLDER_NAME).is_dir()
+        else:
+            has_bead = BEAD_FOLDER_NAME in physical_catalog.get(date_name, set())
+        if not has_bead:
+            state.bead_review_fingerprints.pop(date_name, None)
+            state.completed_folder_keys.discard(f"{date_name}/{BEAD_FOLDER_NAME}")
+            changed = True
     before_dates = set(state.completed_date_names)
     refresh_completed_dates(state)
     return changed or before_dates != state.completed_date_names
@@ -256,11 +368,18 @@ def folder_has_pending(state: CleaningState, folder: ReviewFolder) -> bool:
     return bool(state.marked_paths.intersection(folder.relative_paths))
 
 
-def complete_folder(state: CleaningState, folder: ReviewFolder) -> None:
+def complete_folder(
+    state: CleaningState,
+    folder: ReviewFolder,
+    *,
+    bead_fingerprint: str | None = None,
+) -> None:
     if folder_has_pending(state, folder):
         raise ValueError("该文件夹还有未提交的待移除光谱")
     state.folder_catalog.setdefault(folder.date_name, set()).add(folder.folder_name)
     state.completed_folder_keys.add(folder.key)
+    if folder.folder_name == BEAD_FOLDER_NAME and bead_fingerprint is not None:
+        state.bead_review_fingerprints[folder.date_name] = bead_fingerprint
     state.current_folder_key = None
     refresh_completed_dates(state)
 
@@ -321,6 +440,8 @@ def commit_paths(
         for date_name in purged_dates:
             invalidate_calibration_report(shift_base, date_name, reason="bead_purged")
             working.affine_completed_dates.discard(date_name)
+            cleaning.completed_folder_keys.discard(f"{date_name}/{BEAD_FOLDER_NAME}")
+            cleaning.bead_review_fingerprints.pop(date_name, None)
         reasons = {}
         purged_set = set(purged)
         for relative in normalized:
@@ -387,16 +508,20 @@ __all__ = [
     "commit_folder_items",
     "commit_paths",
     "complete_folder",
+    "compute_bead_fingerprint",
     "discard_removed_date",
     "discard_removed_folder",
     "folder_has_pending",
+    "is_bead_calibration_approved",
     "mark_paths",
     "refresh_completed_dates",
     "reconcile_cleaning_records",
     "reopen_date_review",
     "scan_date_names",
+    "scan_review_folder_names",
     "scan_review_folders",
     "sync_folder_catalog",
+    "sync_legacy_approved_bead",
     "toggle_mark_path",
     "unmark_paths",
 ]

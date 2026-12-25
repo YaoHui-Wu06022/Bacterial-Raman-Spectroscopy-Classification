@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.optimize import curve_fit
 
 
 PRIMARY_PEAKS = (620.9, 1001.4, 1602.3)
@@ -111,6 +110,8 @@ def _fit_pseudo_voigt_peak(
     center_hint: float,
     radius: float,
 ) -> PeakFit:
+    from scipy.optimize import curve_fit
+
     x_all, y_all = _finite_sorted_arrays(wavenumbers, intensities)
     mask = np.abs(x_all - center_hint) <= radius
     x, y = x_all[mask], y_all[mask]
@@ -164,6 +165,8 @@ def _fit_overlapping_auxiliary_peak(
     primary_center_hint: float,
 ) -> PeakFit:
     """同时拟合 1583.1 和 1602.3，避免相邻主峰干扰。"""
+    from scipy.optimize import curve_fit
+
     target = AUXILIARY_PEAKS[1]
     x_all, y_all = _finite_sorted_arrays(wavenumbers, intensities)
     lower_edge = auxiliary_center_hint - OVERLAP_RADIUS

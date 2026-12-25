@@ -6,18 +6,20 @@ import hashlib
 import json
 import re
 import shutil
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
 import numpy as np
 
-from ramanv2.data.arc_data import count_arc_data, read_arc_data
-from ramanv2.common.file_ops import create_temporary_path, preserve_paths, rename_directory, write_json
+from ramanv2.data.arc_data import iter_arc_dirs, list_arc_data_paths, read_arc_data
+from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_file, rename_directory, write_json
+from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
 from ramanv2.data.naming import BEAD_FOLDER_NAME, is_date_name
 from ramanv2.data.datasets import DATASET_RAW_DIR_NAME, DatasetSpec
 from ramanv2.data.folder_cosmic import (
+    SpectrumFolder,
     build_bead_folder_report,
     build_folder_cosmic_payload,
     clean_spectrum_folder,
@@ -31,8 +33,10 @@ from ramanv2.pipeline.state import (
     pipeline_state_path_for_spec,
     write_pipeline_state,
 )
-from ramanv2.pipeline.lineage import initialize_folder_lineage, lineage_path, mark_folders_reviewed, sync_pipeline_state_from_lineage
-from ramanv2.spectra.bad_bands import build_valid_mask
+from ramanv2.pipeline.lineage import (
+    initialize_folder_lineage, lineage_path, mark_folders_reviewed, record_cosmic_regeneration,
+    sync_pipeline_state_from_lineage, write_folder_lineage,
+)
 
 
 _PREFIX_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
@@ -43,7 +47,6 @@ RAW_BATCH_GENERATED = "generated"
 RAW_BATCH_GENERATED_BEAD = "generated_bead"
 RAW_BATCH_PENDING = "pending"
 RAW_BATCH_PENDING_BEAD = "pending_bead"
-RAW_BATCH_DISABLED = "disabled"
 RAW_BATCH_BLOCKED_NESTED = "blocked_nested"
 RAW_BATCH_BLOCKED_EMPTY = "blocked_empty"
 WARNING_INVALID_DATE = "invalid_date"
@@ -92,6 +95,7 @@ class FolderIngestRequest:
     apply: bool = False
     bead: bool = False
     progress_callback: ProgressCallback | None = None
+    regenerate: bool = False
 
 
 def load_folder_ingest_manifest(path: Path | str) -> dict:
@@ -129,7 +133,6 @@ def resolve_batch_names(date_name: str, prefix: str, *, bead: bool = False) -> t
 def scan_raw_batches(
     raw_root: Path | str,
     cosmic_root: Path | str,
-    enabled: bool,
 ) -> RawBatchScan:
     """扫描 raw_data/<日期>/<前缀> 并返回批次状态；不写任何文件。"""
     batches: list[RawBatch] = []
@@ -151,8 +154,11 @@ def scan_raw_batches(
             if not is_bead and not is_valid_prefix(folder.name):
                 warnings.append((WARNING_INVALID_PREFIX, f"{date_dir.name}/{folder.name}"))
                 continue
-            direct_count = count_arc_data(folder)
-            nested_count = count_arc_data(folder, recursive=True)
+            direct_count = nested_count = 0
+            for directory, filenames in iter_arc_dirs(folder):
+                nested_count += len(filenames)
+                if directory == folder:
+                    direct_count = len(filenames)
             target_exists = (cosmic / date_dir.name / folder.name).is_dir()
             if target_exists:
                 status = RAW_BATCH_GENERATED_BEAD if is_bead else RAW_BATCH_GENERATED
@@ -162,8 +168,6 @@ def scan_raw_batches(
                 status = RAW_BATCH_BLOCKED_EMPTY
             elif is_bead:
                 status = RAW_BATCH_PENDING_BEAD
-            elif not enabled:
-                status = RAW_BATCH_DISABLED
             else:
                 status = RAW_BATCH_PENDING
             batches.append(
@@ -190,6 +194,7 @@ def build_folder_ingest_request(
     *,
     apply: bool = False,
     bead: bool = False,
+    regenerate: bool = False,
     progress_callback: ProgressCallback | None = None,
 ) -> FolderIngestRequest:
     """构造单文件夹入库请求；bead 时前缀固定为小球。"""
@@ -201,6 +206,7 @@ def build_folder_ingest_request(
         prefix=prefix_text,
         apply=apply,
         bead=bead,
+        regenerate=regenerate,
         progress_callback=progress_callback,
     )
 
@@ -246,8 +252,23 @@ def _blocked_reason(report: dict) -> str | None:
     return None
 
 
+def _match_active_spectra(raw: SpectrumFolder, active: SpectrumFolder, cleaned: np.ndarray) -> np.ndarray:
+    """只刷新在库同名谱的强度，保留补偿后的原轴，绝不恢复已移除的谱。"""
+    indices = {name: i for i, name in enumerate(raw.names)}
+    missing = [name for name in active.names if name not in indices]
+    if missing:
+        raise ValueError(f"raw_data 缺少在库光谱 {missing[0]} 等 {len(missing)} 条，未覆盖")
+    rows = [indices[name] for name in active.names]
+    if raw.wavenumbers.shape[1] != active.wavenumbers.shape[1]:
+        raise ValueError("原始谱与在库谱点数不一致，未覆盖")
+    offsets = active.wavenumbers - raw.wavenumbers[rows]
+    if not np.allclose(offsets, offsets[0, 0], rtol=0, atol=1e-8):
+        raise ValueError("原始谱与在库谱波数轴不匹配，未覆盖")
+    return cleaned[rows]
+
+
 def run_folder_ingest(request: FolderIngestRequest) -> dict:
-    """执行 dry-run 或从 raw_data/外部源生成 cosmic_data；目标存在时不覆盖。"""
+    """默认只新增文件夹，显式重算时只更新现有活动谱。"""
     spec = request.spec
     date_text, prefix_text = resolve_batch_names(
         request.date_name, request.prefix, bead=request.bead,
@@ -255,23 +276,24 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
     source = _resolve_source(spec, request.source_dir, date_text, prefix_text)
     target = spec.cosmic_dir / date_text / prefix_text
     target_exists = target.exists()
-    config_enabled = spec.cosmic_removal.enable
-    if request.apply and not request.bead and not config_enabled:
-        raise ValueError("数据集未启用 cosmic_removal，请先在数据集配置中开启")
-    if not request.apply and target_exists:
+    if request.regenerate:
+        if not target.is_dir() or source != (spec.raw_dir / date_text / prefix_text).resolve():
+            raise ValueError("重新生成需要对应的 raw_data 和 cosmic_data 文件夹")
+        if target.resolve() != target or not source.is_relative_to(spec.raw_dir) or source == target:
+            raise ValueError("重新生成的目标路径无效")
+    elif not request.apply and target_exists:
         return {
             "dataset_id": spec.dataset_id,
             "folder_key": f"{date_text}/{prefix_text}",
             "source_dir": str(source),
             "target_dir": str(target),
             "target_exists": True,
-            "config_enabled": config_enabled,
             "bead": request.bead,
             "status": "already_generated",
             "applied": False,
             "blocked_reason": "目标已存在，不覆盖",
         }
-    if request.apply and target_exists:
+    elif target_exists:
         raise ValueError(f"目标已存在，不覆盖：{target}")
 
     _notify(request.progress_callback, "读取源文件夹", 0, 3)
@@ -283,10 +305,9 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
         options_payload = None
         options_hash = None
     else:
-        options = spec.cosmic_removal if config_enabled else replace(spec.cosmic_removal, enable=True)
+        options = spec.cosmic_removal
         _notify(request.progress_callback, "检测与替换尖峰", 1, 3)
-        valid_mask = build_valid_mask(folder.wavenumbers[0], spec.bad_bands)
-        cleaned, report = clean_spectrum_folder(folder, options, valid_mask)
+        cleaned, report = clean_spectrum_folder(folder, options)
         options_payload = build_folder_cosmic_payload(options)
         options_hash = hashlib.sha256(
             json.dumps(options_payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -295,16 +316,25 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
     report.update({
         "dataset_id": spec.dataset_id,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "config_enabled": config_enabled,
         "bead": request.bead,
         "source_fingerprint": fingerprint_paths(folder.paths, folder.source_dir),
         "target_dir": str(target),
         "target_exists": target_exists,
         "options": options_payload,
         "options_hash": options_hash,
-        "bad_bands": [list(band) for band in spec.bad_bands] if not request.bead else [],
     })
     blocked = _blocked_reason(report)
+    if request.regenerate:
+        active = read_spectrum_folder(target, folder_key=folder.folder_key)
+        if any(path.resolve() != path for path in active.paths):
+            raise ValueError("在库光谱含链接，未覆盖")
+        cleaned = _match_active_spectra(folder, active, cleaned)
+        folder = active
+        changed = np.any(cleaned != active.intensities, axis=1)
+        report.update(active_spectra=len(active.names), changed_spectra=int(changed.sum()))
+        if not changed.any() and blocked is None:
+            return {**report, "status": "unchanged", "applied": False}
+        target_fingerprint = fingerprint_paths(active.paths, target)
     if blocked is not None:
         report["blocked_reason"] = blocked
     if not request.apply:
@@ -317,21 +347,39 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
     temporary.mkdir(parents=True, exist_ok=False)
     state_path = pipeline_state_path_for_spec(spec)
     report_path = spec.metadata_dir / _REPORT_NAME
+    snapshots = [target, state_path, lineage_path(spec.cosmic_dir), report_path]
+    if request.regenerate and request.bead:
+        snapshots.append(spec.shift_dir / date_text / SHIFT_DIR_NAME / "affine.json")
     try:
         _notify(request.progress_callback, "写出无文件头光谱", 2, 3)
         write_spectrum_folder(folder, cleaned, temporary)
         _validate_written_folder(temporary, folder)
-        if target.exists():
+        if request.regenerate:
+            if target_fingerprint != fingerprint_paths(list_arc_data_paths(target), target):
+                raise ValueError("在库光谱已变化，请刷新后重试")
+        elif target.exists():
             raise ValueError(f"目标已存在，不覆盖：{target}")
         _notify(request.progress_callback, "生成 cosmic_data", 3, 3)
-        with preserve_paths([target, state_path, lineage_path(spec.cosmic_dir), report_path]):
-            rename_directory(temporary, target)
+        with preserve_paths(snapshots):
+            if request.regenerate:
+                for path, update in zip(folder.paths, changed):
+                    if update:
+                        publish_file(temporary / path.name, path)
+            else:
+                rename_directory(temporary, target)
             _notify(request.progress_callback, "刷新入库记录", 3, 3)
-            initialize_folder_lineage(spec.cosmic_dir, date_names={date_text})
+            payload = initialize_folder_lineage(spec.cosmic_dir, date_names={date_text})
             state = load_pipeline_state(state_path)
-            if not request.bead:
-                state.cleaning.folder_catalog.setdefault(date_text, set()).add(prefix_text)
-                state.cleaning.completed_folder_keys.discard(folder.folder_key)
+            if request.regenerate:
+                record_cosmic_regeneration(payload, folder.folder_key, bead=request.bead)
+                write_folder_lineage(spec.cosmic_dir, payload)
+                if request.bead:
+                    invalidate_calibration_report(spec.shift_dir, date_text, reason="bead_regenerated")
+            state.cleaning.folder_catalog.setdefault(date_text, set()).add(prefix_text)
+            state.cleaning.completed_folder_keys.discard(folder.folder_key)
+            if request.bead:
+                state.cleaning.bead_review_fingerprints.pop(date_text, None)
+            elif not request.regenerate:
                 mark_folders_reviewed(spec.cosmic_dir, [folder.folder_key], reviewed=False)
             refresh_fingerprints(spec.metadata_dir, spec.cosmic_dir, date_names={date_text})
             sync_pipeline_state_from_lineage(spec.cosmic_dir, state)

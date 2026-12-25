@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,7 @@ from typing import Callable
 
 from ramanv2.data.arc_data import (
     has_arc_data,
+    is_arc_data_name,
     iter_arc_data_paths,
 )
 from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, is_date_name, parse_folder_prefix
@@ -213,10 +215,12 @@ def _test_exports_by_source(report: dict) -> dict[str, dict]:
 
 
 def _init_dates(init_root: Path) -> set[str]:
+    """只匹配目录名，避免逐条光谱调用 is_dir。"""
     return {
         match.group(2)
-        for path in init_root.rglob("*")
-        if path.is_dir() and (match := CANONICAL_FOLDER_PATTERN.fullmatch(path.name))
+        for _, directories, _ in os.walk(init_root)
+        for name in directories
+        if (match := CANONICAL_FOLDER_PATTERN.fullmatch(name))
     }
 
 
@@ -226,12 +230,14 @@ def _active_cosmic_folders(data_root: Path, date_name: str) -> dict[str, set[str
     active: dict[str, set[str]] = {}
     if not date_dir.is_dir():
         return active
-    for folder in date_dir.iterdir():
-        if not folder.is_dir() or folder.name in SPECIAL_FOLDER_NAMES or folder.name.startswith("."):
-            continue
-        names = {path.name for path in iter_arc_data_paths(folder)}
-        if names:
-            active[folder.name] = names
+    with os.scandir(date_dir) as folders:
+        for folder in folders:
+            if not folder.is_dir() or folder.name in SPECIAL_FOLDER_NAMES or folder.name.startswith("."):
+                continue
+            with os.scandir(folder.path) as entries:
+                names = {entry.name for entry in entries if is_arc_data_name(entry.name) and entry.is_file()}
+            if names:
+                active[folder.name] = names
     return active
 
 

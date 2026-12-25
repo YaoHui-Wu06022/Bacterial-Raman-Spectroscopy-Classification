@@ -19,7 +19,7 @@ from ramanv2.pipeline.calibration import (
 from ramanv2.pipeline.cleaning import reconcile_cleaning_records, scan_date_names
 from ramanv2.pipeline.lineage import has_active_source_folders, lineage_path, load_folder_lineage
 from ramanv2.ui.formatting import progress_ratio
-from ramanv2.ui.read_cache import cached_calibration_reports
+from ramanv2.ui.read_cache import cached_calibration_reports, render_cached_image
 from ramanv2.ui.page_context import PageContext
 from ramanv2.ui.page_state import (
     INVALIDATE_CLEANING_AFFINE_DATASET,
@@ -44,9 +44,12 @@ def _render_images(report: dict[str, object]) -> None:
     paths = sorted(Path(str(shift_dir)).glob("*_calibration.png"))
     if not paths:
         return
-    with st.expander("小球校准图", expanded=False):
+    panel = st.expander("小球校准图", key=f"bead_plots_{shift_dir}", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
         for path in paths:
-            st.image(str(path), caption=path.name, width="stretch")
+            render_cached_image(path, path.name)
 
 
 def _run_analyze_and_rebuild(
@@ -137,7 +140,7 @@ def _report_fingerprint(shift_root: Path, date_names: list[str]) -> tuple[tuple[
 
 @st.cache_data(show_spinner=False)
 def _collect_folder_changes(data_root: str, lineage_modified_ns: int) -> list[dict[str, object]]:
-    """按日期/文件夹展示删除恢复批次；走向文件变化时缓存自动失效。"""
+    """按日期和文件夹展示影响 shift 的源谱变更。"""
     del lineage_modified_ns
     root = Path(data_root)
     source_dates = _collect_source_date_names(root)
@@ -148,6 +151,7 @@ def _collect_folder_changes(data_root: str, lineage_modified_ns: int) -> list[di
         "date_remove": "日期删除",
         "prefix_folder_remove": "按前缀删除",
         "restore": "恢复光谱",
+        "cosmic_regenerated": "重新生成光谱",
     }
     rows = []
     for record in load_folder_lineage(root)["folders"].values():
@@ -254,9 +258,9 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
         )
         pending = list(dict.fromkeys(row["date"] for row in changes if row["is_shift_pending"]))
         if pending:
-            st.warning("删除/恢复后待更新 shift 的日期：" + "、".join(pending))
+            st.warning("源谱变更后待更新 shift 的日期：" + "、".join(pending))
         if changes:
-            st.caption("删除/恢复影响的日期与文件夹（按操作时间倒序，同一批次多条光谱合并展示）")
+            st.caption("源谱变更影响的日期与文件夹（按操作时间倒序，同一批次多条光谱合并展示）")
             st.dataframe([
                 {
                     "日期": row["date"],
@@ -268,7 +272,7 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
                 for row in changes
             ], hide_index=True, width="stretch")
         else:
-            st.caption("暂无删除/恢复记录")
+            st.caption("暂无源谱变更记录")
         update_targets = [date_name for date_name in pending if date_name in dates]
         identity_targets = [
             date_name for date_name in pending

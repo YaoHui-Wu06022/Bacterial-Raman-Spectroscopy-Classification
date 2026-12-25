@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cache
 
 import numpy as np
 
@@ -63,6 +64,18 @@ CATEGORICAL_PALETTE = (
     "#bac389",
     "#5e7b87",
 )
+
+
+@cache
+def load_pyplot():
+    """首次绘图时再加载无窗口后端和中文字体，浏览目录无需初始化 Matplotlib。"""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot
+
+    configure_matplotlib_fonts()
+    return pyplot
 
 
 def configure_matplotlib_fonts() -> str | None:

@@ -70,7 +70,7 @@
 
 ## 5. Windows、PowerShell 与 Unicode 安全
 
-本机使用 Conda 环境 `py3.12`（Python 3.12）运行项目、CLI、Streamlit 和 Notebook。终端先运行 `conda activate py3.12`，非交互命令可用 `conda run --no-capture-output -n py3.12 python -X utf8 ...`。
+本机使用 Conda 环境 `py3.12`（Python 3.12），优先直接调用该环境的 `python` / `python -m <module>`，避免使用 `conda run`。
 
 **为了避免 Unicode 相关故障，面向机器的接口应只使用 ASCII 字符。**
 

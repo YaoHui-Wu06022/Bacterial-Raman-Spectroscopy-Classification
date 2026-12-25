@@ -5,15 +5,9 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-from matplotlib import pyplot as plt
-import pandas as pd
 import streamlit as st
 
-from ramanv2.common.plotting import configure_matplotlib_fonts
-from ramanv2.spectra.bad_bands import build_valid_mask
+from ramanv2.common.plotting import load_pyplot
 from ramanv2.spectra.cosmic import build_folder_cosmic_reference
 from ramanv2.data.folder_cosmic import (
     build_folder_cosmic_options,
@@ -38,9 +32,6 @@ from ramanv2.ui.page_state import (
     render_flash,
     set_flash,
 )
-
-
-configure_matplotlib_fonts()
 
 
 def _warning_label(code: str, name: str) -> str:
@@ -70,18 +61,18 @@ def _report_matches(report: dict, context: PageContext, batch: RawBatch) -> bool
     if batch.is_bead:
         return True
     current_options = build_folder_cosmic_payload(context.dataset_spec.cosmic_removal)
-    return report.get("options") == current_options and report.get("bad_bands") == [
-        list(band) for band in context.dataset_spec.bad_bands
-    ]
+    return report.get("options") == current_options
 
 
+@st.cache_data(show_spinner=False, max_entries=8)
 def _render_preview(report: dict) -> None:
     """展示清洗指标、逐文件统计与文件夹中值/guard 图。"""
-    metrics = st.columns(4)
+    metrics = st.columns(5)
     metrics[0].metric("光谱数", report.get("spectrum_count", 0))
     metrics[1].metric("替换点", report.get("removed_points", 0))
     metrics[2].metric("涉及谱", report.get("removed_spectra", 0))
     metrics[3].metric("保护峰位", report.get("guard_peak_count", 0))
+    metrics[4].metric("保护区补检替换点", report.get("guard_repaired_points", 0))
     if report.get("bead"):
         st.info("小球批次只去文件头")
         return
@@ -89,21 +80,21 @@ def _render_preview(report: dict) -> None:
         st.warning(report["blocked_reason"])
     rows = report.get("files") or []
     if rows:
-        st.dataframe(pd.DataFrame(rows))
+        st.dataframe(rows)
     try:
         folder = read_spectrum_folder(report["source_dir"])
         options = build_folder_cosmic_options(report.get("options"))
         x = folder.wavenumbers[0]
-        valid_mask = build_valid_mask(x, report.get("bad_bands"))
-        reference = build_folder_cosmic_reference(folder.intensities, options, valid_mask)
+        reference = build_folder_cosmic_reference(folder.intensities, options)
         if reference is not None:
+            plt = load_pyplot()
             figure, axis = plt.subplots(figsize=(10, 3))
             try:
                 axis.plot(x, reference.median, color="#4C72B0", lw=1.0, label="文件夹中值")
                 guard = reference.guard_mask
                 axis.scatter(
                     x[guard], reference.median[guard],
-                    color="#D62728", s=12, label="真实峰保护",
+                    color="#D62728", s=12, label="条件保护峰位",
                 )
                 axis.set_xlabel("拉曼位移 (cm$^{-1}$)")
                 axis.set_ylabel("强度")
@@ -117,23 +108,48 @@ def _render_preview(report: dict) -> None:
         st.warning(f"预览图绘制失败：{error}")
 
 
-def _generate_batches(context: PageContext, batches: list[RawBatch]) -> list[str]:
-    """按顺序生成待生成批次；单个失败不中断其余批次，返回失败描述。"""
+def _preview_batch(context: PageContext, batch: RawBatch, clicked: bool) -> None:
+    """预览只计算，不写入。新增和重算的预览分别保存在各自的页签。"""
+    key = "cosmic_regenerate_report" if batch.target_exists else "cosmic_removal_report"
+    if clicked:
+        try:
+            with st.spinner("正在读取并清洗 raw_data 批次…"):
+                st.session_state[key] = run_folder_ingest(build_folder_ingest_request(
+                    context.dataset_spec, batch.source_dir, batch.date, batch.prefix,
+                    bead=batch.is_bead, regenerate=batch.target_exists,
+                ))
+        except UI_ACTION_ERRORS as error:
+            render_action_error("预览", error)
+            st.session_state.pop(key, None)
+    report = st.session_state.get(key)
+    if isinstance(report, dict) and _report_matches(report, context, batch):
+        st.caption(f"上次预览：{batch.key}")
+        if batch.target_exists:
+            st.caption(f"在库 {report['active_spectra']} 条，预计更新 {report['changed_spectra']} 条。下方为原始整夹统计。")
+        _render_preview(report)
+
+
+def _generate_batches(context: PageContext, batches: list[RawBatch], *, regenerate: bool = False) -> None:
+    """按批次发布，单个失败不影响其他批次。"""
     failures: list[str] = []
+    unchanged = 0
     total = len(batches)
     with st.status("正在生成 cosmic_data…", expanded=True) as status:
         progress = st.progress(0.0, text=f"0/{total}")
         for index, batch in enumerate(batches, start=1):
             status.write(f"[{index}/{total}] {batch.key}")
             try:
-                run_folder_ingest(build_folder_ingest_request(
+                report = run_folder_ingest(build_folder_ingest_request(
                     context.dataset_spec,
                     batch.source_dir,
                     batch.date,
                     batch.prefix,
                     apply=True,
                     bead=batch.is_bead,
+                    regenerate=regenerate,
                 ))
+                if report["status"] == "unchanged":
+                    unchanged += 1
             except UI_ACTION_ERRORS as error:
                 failures.append(f"{batch.key}：{error}")
                 status.write(f"失败：{error}")
@@ -142,11 +158,64 @@ def _generate_batches(context: PageContext, batches: list[RawBatch]) -> list[str
             label="生成完成" if not failures else "部分批次失败",
             state="complete" if not failures else "error",
         )
-    return failures
+    for key in ("cosmic_removal_report", "cosmic_regenerate_report"):
+        st.session_state.pop(key, None)
+    done = total - len(failures) - unchanged
+    message = f"已重新生成 {done} 个批次，{unchanged} 个无变化" if regenerate else f"已生成 {done} 个批次"
+    if regenerate and done:
+        message += "。请在「数据清洗」复审后更新 shift_data 和 init。"
+    if failures:
+        message += f" {len(failures)} 个失败：" + "；".join(failures)
+    set_flash("cosmic_removal", message, kind="warning" if failures else "success")
+    invalidate_ui_cache(*INVALIDATE_ALL)
+    st.rerun()
+
+
+def _clear_regeneration() -> None:
+    st.session_state.pop("cosmic_regeneration_selection", None)
+
+
+@st.dialog("确认重新生成", width="small", on_dismiss=_clear_regeneration)
+def _confirm_regeneration(context: PageContext, batches: list[RawBatch]) -> None:
+    st.write(f"将从 raw_data 重新处理 {len(batches)} 个批次。")
+    st.text("、".join(batch.key for batch in batches))
+    st.caption("只覆盖强度有变化的在库同名谱，保留补充频移和删除记录。变更后需复审并更新 shift_data 和 init。")
+    if any(batch.is_bead for batch in batches):
+        st.warning("小球数据发生变化时，当天需要重新校准。")
+    cancel, confirm = st.columns(2)
+    if cancel.button("取消", width="stretch"):
+        _clear_regeneration()
+        st.rerun()
+    if confirm.button("确认重新生成", key="cosmic_regenerate_confirm", type="primary", width="stretch"):
+        _clear_regeneration()
+        _generate_batches(context, batches, regenerate=True)
+
+
+def _render_regeneration(context: PageContext, generated: list[RawBatch]) -> None:
+    if not generated:
+        st.caption("没有可重新生成的批次")
+        return
+    st.caption("只更新在库同名谱，已删除的光谱不会恢复。小球默认不选。")
+    date = st.selectbox("重算日期", ["全部日期", *sorted({b.date for b in generated})])
+    choices = {b.key: b for b in generated if date == "全部日期" or b.date == date}
+    selected = st.multiselect("重新生成的批次", list(choices), default=[k for k, b in choices.items() if not b.is_bead])
+    if not selected:
+        return
+    preview = st.selectbox("选择重算预览批次", selected)
+    left, right = st.columns(2)
+    clicked = left.button("预览重算结果", key="cosmic_regenerate_preview", width="stretch")
+    selection = (str(context.data_root), tuple(selected))
+    if right.button(f"重新生成（{len(selected)}）", key="cosmic_regenerate", type="primary", width="stretch"):
+        st.session_state["cosmic_regeneration_selection"] = selection
+    if st.session_state.get("cosmic_regeneration_selection") == selection:
+        _confirm_regeneration(context, [choices[key] for key in selected])
+    else:
+        _clear_regeneration()
+    _preview_batch(context, choices[preview], clicked)
 
 
 def render_cosmic_removal_page(context: PageContext) -> None:
-    """从 raw_data 预览并生成 cosmic_data；目标存在时不覆盖。"""
+    """默认增量生成，已生成的批次需单独选择并确认重算。"""
     st.title("宇宙射线去除")
     render_flash("cosmic_removal")
     st.caption(
@@ -154,14 +223,7 @@ def render_cosmic_removal_page(context: PageContext) -> None:
         f"dataset/{context.dataset_spec.directory.name}/raw_data/<日期>/<前缀>/，"
         "小球放 raw_data/<日期>/小球/"
     )
-    enabled = context.dataset_spec.cosmic_removal.enable
-    if not enabled:
-        st.info(
-            "未启用去宇宙射线：普通批次需在「数据集配置」启用；"
-            "小球批次可直接生成"
-        )
-
-    scan = scan_raw_batches(context.raw_root, context.data_root, enabled)
+    scan = scan_raw_batches(context.raw_root, context.data_root)
     batches = scan.batches
     warnings = [_warning_label(code, name) for code, name in scan.warnings]
     if warnings:
@@ -176,21 +238,14 @@ def render_cosmic_removal_page(context: PageContext) -> None:
         return
 
     pending_batches = [batch for batch in batches if batch.pending]
-    generated_count = sum(1 for batch in batches if batch.target_exists)
+    generated = [batch for batch in batches if batch.target_exists]
     blocked_count = sum(1 for batch in batches if batch.blocked)
-    idle_count = len(batches) - len(pending_batches) - generated_count - blocked_count
-    summary = [f"待生成 {len(pending_batches)}", f"已生成 {generated_count}"]
-    if idle_count:
-        summary.append(f"未启用 {idle_count}")
+    summary = [f"待生成 {len(pending_batches)}", f"已生成 {len(generated)}"]
     if blocked_count:
         summary.append(f"阻止 {blocked_count}")
-    st.caption(f"共 {len(batches)} 个批次：" + "，".join(summary) + "")
+    st.caption(f"共 {len(batches)} 个批次：" + "，".join(summary))
 
-    selected_batch = None
-    selected_date = None
-    preview_clicked = False
-    update_clicked = False
-    batch_tab, all_tab = st.tabs(["单个日期更新", "全部生成"])
+    batch_tab, all_tab, regenerate_tab = st.tabs(["单个日期更新", "全部生成", "重新生成"])
     with batch_tab:
         if not pending_batches:
             st.caption("没有待生成的批次")
@@ -211,67 +266,23 @@ def render_cosmic_removal_page(context: PageContext) -> None:
                 key="cosmic_removal_preview",
                 width="stretch",
             )
-            update_clicked = actions[1].button(
+            if actions[1].button(
                 f"更新 {selected_date}",
                 key="cosmic_removal_update_date",
                 type="primary",
                 width="stretch",
-            )
+            ):
+                _generate_batches(context, date_batches)
+            _preview_batch(context, selected_batch, preview_clicked)
     with all_tab:
         st.caption("生成全部待生成批次，已生成的不覆盖")
-        generate_all_clicked = st.button(
+        if st.button(
             f"生成全部待生成批次（{len(pending_batches)}）",
             key="cosmic_removal_generate_all",
             type="primary",
             disabled=not pending_batches,
             width="stretch",
-        )
-
-    if preview_clicked and selected_batch is not None:
-        try:
-            with st.spinner("正在读取并清洗 raw_data 批次…"):
-                report = run_folder_ingest(build_folder_ingest_request(
-                    context.dataset_spec,
-                    selected_batch.source_dir,
-                    selected_batch.date,
-                    selected_batch.prefix,
-                    apply=False,
-                    bead=selected_batch.is_bead,
-                ))
-        except UI_ACTION_ERRORS as error:
-            render_action_error("预览", error)
-            st.session_state.pop("cosmic_removal_report", None)
-        else:
-            st.session_state["cosmic_removal_report"] = report
-
-    targets: list[RawBatch] = []
-    if update_clicked:
-        targets = [batch for batch in pending_batches if batch.date == selected_date]
-    elif generate_all_clicked:
-        targets = pending_batches
-    if targets:
-        failures = _generate_batches(context, targets)
-        st.session_state.pop("cosmic_removal_report", None)
-        done_count = len(targets) - len(failures)
-        if failures:
-            set_flash(
-                "cosmic_removal",
-                f"已生成 {done_count} 个批次，{len(failures)} 个失败：" + "；".join(failures),
-                kind="warning",
-            )
-        else:
-            set_flash("cosmic_removal", f"已生成 {done_count} 个批次")
-        invalidate_ui_cache(*INVALIDATE_ALL)
-        st.rerun()
-
-    report = st.session_state.get("cosmic_removal_report")
-    if (
-        selected_batch is None
-        or not isinstance(report, dict)
-        or not _report_matches(report, context, selected_batch)
-    ):
-        if isinstance(report, dict):
-            st.session_state.pop("cosmic_removal_report", None)
-        return
-    st.caption(f"上次预览：{selected_batch.key}")
-    _render_preview(report)
+        ):
+            _generate_batches(context, pending_batches)
+    with regenerate_tab:
+        _render_regeneration(context, generated)

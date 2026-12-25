@@ -5,29 +5,20 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
-from ramanv2.data.heterogeneity import (
-    AUTO_MIN_SEPARATION,
-    HeterogeneityReport,
-    analyze_library,
-)
 from ramanv2.data.naming import BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.core.config import InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.calibration.affine import load_calibration_report
-from ramanv2.pipeline.anomaly_removal import (
-    check_analysis_gate,
-    execute_analysis_removal,
-)
 from ramanv2.pipeline.cleaning import (
     ReviewFolder,
     SpectrumItem,
     commit_folder_items,
     commit_paths,
     complete_folder,
+    compute_bead_fingerprint,
     discard_removed_folder,
     refresh_completed_dates,
     reconcile_cleaning_records,
@@ -36,6 +27,7 @@ from ramanv2.pipeline.cleaning import (
     scan_review_folder_names,
     scan_review_folders,
     sync_folder_catalog,
+    sync_legacy_approved_bead,
     toggle_mark_path,
     unmark_paths,
 )
@@ -130,9 +122,13 @@ def _load_current_date(
         set(),
     )
     before = {key: set(value) for key, value in state.cleaning.folder_catalog.items()}
+    legacy_bead_synced = (
+        BEAD_FOLDER_NAME in physical_names
+        and sync_legacy_approved_bead(context.data_root, context.shift_root, state.cleaning, date_name)
+    )
     sync_folder_catalog(state.cleaning, folders)
     refresh_completed_dates(state.cleaning)
-    if state.cleaning.folder_catalog != before:
+    if legacy_bead_synced or state.cleaning.folder_catalog != before:
         write_page_state(context, state)
     catalog = {folder.key: folder for folder in folders}
     st.session_state[DATE_CACHE_KEY] = catalog
@@ -206,8 +202,14 @@ def _commit_current_folder(
     if result.missing_paths:
         set_flash("cleaning", f"有 {len(result.missing_paths)} 条文件不存在，当前夹暂未完成", kind="warning")
         return False
-    complete_folder(state.cleaning, folder)
-    mark_folders_reviewed(context.data_root, [folder.key], reviewed=True)
+    bead_fingerprint = (
+        compute_bead_fingerprint(context.data_root, folder.date_name)
+        if folder.folder_name == BEAD_FOLDER_NAME
+        else None
+    )
+    complete_folder(state.cleaning, folder, bead_fingerprint=bead_fingerprint)
+    if folder.folder_name != BEAD_FOLDER_NAME:
+        mark_folders_reviewed(context.data_root, [folder.key], reviewed=True)
     if not (context.data_root / folder.date_name / folder.folder_name).exists():
         catalog.pop(folder.key, None)
         discard_removed_folder(state.cleaning, folder)
@@ -233,26 +235,57 @@ def _render_reopen_section(
     context: PageContext,
     state: PipelineState,
     dates: list[str],
+    physical_catalog: dict[str, set[str]],
 ) -> None:
-    """让已完成日期重新进入审核队列，便于补入新文件夹后复审。"""
-    completed = [name for name in dates if name in state.cleaning.completed_date_names]
+    """让已完成日期的普通样本重新进入审核队列；小球数据未变化时保留审核状态。"""
+    completed = [
+        name
+        for name in dates
+        if name in state.cleaning.completed_date_names
+        and any(folder != BEAD_FOLDER_NAME for folder in physical_catalog.get(name, set()))
+    ]
     if not completed:
         return
     with st.expander("重新审核已完成日期", expanded=False):
-        st.caption("清空所选日期审核状态，文件夹重新进入待审核")
+        st.caption("重置所选日期普通样本的审核状态；小球数据未变化时保留已审核状态")
         selected = st.selectbox("选择日期", completed, key="cleaning_reopen_date")
         if st.button("重新审核该日期", key="cleaning_reopen_confirm", width="stretch"):
-            folders = scan_review_folders(context.data_root, [selected], None, set())
-            reopen_date_review(state.cleaning, selected, folders)
-            mark_folders_reviewed(
-                context.data_root,
-                [folder.key for folder in folders],
-                reviewed=False,
+            folder_names = sorted(
+                scan_review_folder_names(context.data_root / selected),
+                key=build_natural_key,
             )
+            folders = [
+                ReviewFolder(f"{selected}/{name}", selected, name, ())
+                for name in folder_names
+            ]
+            has_bead = BEAD_FOLDER_NAME in folder_names
+            if has_bead:
+                sync_legacy_approved_bead(
+                    context.data_root, context.shift_root, state.cleaning, selected,
+                )
+            bead_fingerprint = (
+                compute_bead_fingerprint(context.data_root, selected) if has_bead else None
+            )
+            reopened = reopen_date_review(
+                state.cleaning,
+                selected,
+                folders,
+                bead_fingerprint=bead_fingerprint,
+            )
+            normal_keys = [
+                folder.key for folder in reopened if folder.folder_name != BEAD_FOLDER_NAME
+            ]
+            if normal_keys:
+                mark_folders_reviewed(context.data_root, normal_keys, reviewed=False)
             _clear_date_cache()
             invalidate_ui_cache(*INVALIDATE_CLEANING)
             write_page_state(context, state)
-            set_flash("cleaning", f"{selected} 已重新进入审核队列")
+            if not reopened:
+                set_flash("cleaning", f"{selected} 没有待复审的普通样本文件夹", kind="info")
+            elif has_bead and f"{selected}/{BEAD_FOLDER_NAME}" in state.cleaning.completed_folder_keys:
+                set_flash("cleaning", f"{selected} 的普通样本已重新进入审核队列（保留小球审核状态）")
+            else:
+                set_flash("cleaning", f"{selected} 已重新进入审核队列")
             st.rerun()
 
 
@@ -593,12 +626,9 @@ def _clear_analysis_editor_state() -> None:
             st.session_state.pop(key, None)
 
 
-def _analysis_report() -> HeterogeneityReport | None:
-    report = st.session_state.get(ANALYSIS_REPORT_KEY)
-    return report if isinstance(report, HeterogeneityReport) else None
-
-
 def _run_analysis_removal_analysis(context: PageContext, mapping, gate) -> None:
+    from ramanv2.data.heterogeneity import analyze_library
+
     def update(message: str, done: int, total: int) -> None:
         progress.progress(progress_ratio(done, total), text=f"{message}（{done}/{total}）")
 
@@ -644,6 +674,10 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
     """全库高异常分析、预览勾选与二次确认剔除，只在清洗完成后出现。"""
     if not st.checkbox("全库高异常剔除", key="analysis_removal_open"):
         return
+    import pandas as pd
+    from ramanv2.data.heterogeneity import AUTO_MIN_SEPARATION, HeterogeneityReport
+    from ramanv2.pipeline.anomaly_removal import check_analysis_gate, execute_analysis_removal
+
     try:
         mapping = context.dataset_mapping()
     except UI_ACTION_ERRORS as error:
@@ -659,7 +693,9 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
         state.cleaning.completed_folder_keys,
         hierarchy=context.hierarchy,
     )
-    report = _analysis_report()
+    report = st.session_state.get(ANALYSIS_REPORT_KEY)
+    if not isinstance(report, HeterogeneityReport):
+        report = None
 
     with st.container(border=True):
         if not gate.ready_enable:
@@ -867,7 +903,7 @@ def render_cleaning_page(context: PageContext) -> None:
     # 临时提示与复审入口占同一个固定位置，避免整页刷新后网格和恢复区的位置偏移。
     with st.container():
         render_flash("cleaning")
-        _render_reopen_section(context, state, dates)
+        _render_reopen_section(context, state, dates, physical_catalog)
     if not dates:
         st.warning("dataset/cosmic_data 下没有找到日期目录")
         _render_auxiliary_sections(context, state, physical_catalog)

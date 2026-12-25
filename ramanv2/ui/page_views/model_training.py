@@ -12,13 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import torch
 import streamlit as st
 
 from ramanv2.core.config import build_config
 from ramanv2.packaging.platform_bundle import DATA_ARCHIVE_NAME, build_platform_bundle
 from ramanv2.data.runtime.index import DatasetIndex
-from ramanv2.training.workflow import TrainRequest, run_training
 from ramanv2.ui.read_cache import cached_dataset_index
 from ramanv2.ui.page_state import (
     INVALIDATE_TRAINING,
@@ -108,6 +106,9 @@ def render_training_page(context) -> None:
     values = _render_config_controls(profile_id, context, profile_hierarchy)
 
     if st.button("开始本地训练", type="primary", disabled=index is None, width="stretch"):
+        import torch
+        from ramanv2.training.workflow import TrainRequest, run_training
+
         try:
             request = TrainRequest(config=build_config(values), train_dir=train_dir)
             if request.config.execution.use_gpu and not torch.cuda.is_available():
@@ -169,6 +170,18 @@ def _select_loader_worker_count(label: str, configured: int, *, key: str) -> int
     )
 
 
+@st.fragment(parallel=True)
+def _render_gpu_status() -> None:
+    """单独加载 PyTorch 并检测显卡，配置控件和打包入口可先显示。"""
+    import torch
+
+    if torch.cuda.is_available():
+        backend = f"ROCm/HIP {torch.version.hip}" if torch.version.hip else f"CUDA {torch.version.cuda}"
+        st.caption(f"GPU：{torch.cuda.get_device_name(0)}（{backend}）")
+    else:
+        st.warning("当前环境没有可用的 GPU 加速。")
+
+
 def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, Any]:
     """用中文点击控件生成现有 build_config 所需的局部覆盖值。"""
     defaults = build_config(
@@ -191,11 +204,8 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
     amp_default = bool(execution.use_amp)
 
     use_gpu = st.checkbox("使用显卡", value=execution.use_gpu, key="training_gpu")
-    if use_gpu and torch.cuda.is_available():
-        backend = f"ROCm/HIP {torch.version.hip}" if torch.version.hip else f"CUDA {torch.version.cuda}"
-        st.caption(f"GPU：{torch.cuda.get_device_name(0)}（{backend}）")
-    elif use_gpu:
-        st.warning("当前环境没有可用的 GPU 加速。")
+    if use_gpu:
+        _render_gpu_status()
     values: dict[str, Any] = {
         "dataset_id": context.dataset_id,
         "label_schema": hierarchy.label_schema,

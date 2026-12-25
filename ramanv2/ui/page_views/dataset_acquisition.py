@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import streamlit as st
 
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
 from ramanv2.core.config import InputConfig
-from ramanv2.data.builders.train_test import build_test, build_train
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.plots.prefix import PrefixPlotConfig, build_prefix_plots
@@ -36,6 +36,7 @@ from ramanv2.ui.read_cache import (
     cached_dataset_hierarchy_summary,
     cached_dataset_summary,
     cached_dataset_taxon_counts,
+    render_cached_image,
 )
 from ramanv2.ui.page_state import (
     INVALIDATE_DATASET,
@@ -185,7 +186,7 @@ def _render_prefix_plot_section(
             caption = f"{group_name} / {prefix_name}"
         selected = figure_root / group_name / f"{prefix_name}.png"
         if selected.is_file():
-            st.image(str(selected), caption=caption, width="stretch")
+            render_cached_image(selected, caption)
 
 
 def _render_supplement_plan(plan: SupplementPlan | None, selected_dirs: tuple[Path, ...]) -> None:
@@ -498,9 +499,10 @@ def _cached_date_source_folders(
         date_dir = base / date_name
         if not date_dir.is_dir():
             continue
-        for folder in sorted(date_dir.iterdir(), key=lambda item: build_natural_key(item.name)):
-            if folder.is_dir() and folder.name not in SOURCE_RESERVED_NAMES and has_arc_data(folder):
-                folders.append(f"{date_name}/{folder.name}")
+        with os.scandir(date_dir) as entries:
+            names = [item.name for item in entries if item.name not in SOURCE_RESERVED_NAMES
+                     and item.is_dir() and has_arc_data(item.path)]
+        folders.extend(f"{date_name}/{name}" for name in sorted(names, key=build_natural_key))
     return tuple(folders)
 
 
@@ -640,14 +642,17 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
         f"插值网格 {input_config.target_points} 点。"
     )
     columns = st.columns(2)
-    for column, (label, target, source_count, builder) in zip(columns, (
-        ("生成训练集", profile.root_train_clean, train_source_count, build_train),
-        ("生成独立测试集", profile.root_test, test_source_count, build_test),
+    for column, (label, target, source_count) in zip(columns, (
+        ("生成训练集", profile.root_train_clean, train_source_count),
+        ("生成独立测试集", profile.root_test, test_source_count),
     )):
         if not column.button(f"{label}（{target}）", key=f"build_processed_{target}", disabled=not source_count, width="stretch"):
             continue
         try:
             with st.spinner(f"正在{label}…"):
+                from ramanv2.data.builders.train_test import build_test, build_train
+
+                builder = build_train if target == profile.root_train_clean else build_test
                 builder(profile, base_dir, input_config=input_config, hierarchy=context.hierarchy)
             invalidate_ui_cache(*INVALIDATE_TRAINING)
             count = count_arc_data(base_dir / target, recursive=True)

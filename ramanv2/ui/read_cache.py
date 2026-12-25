@@ -8,7 +8,6 @@ from pathlib import Path
 import streamlit as st
 
 from ramanv2.common.file_ops import read_json
-from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.count import collect_taxon_counts, summarize_dataset, summarize_dataset_hierarchy
 from ramanv2.data.dataset_mapping import resolve_taxonomy_path
 from ramanv2.data.datasets import DATASET_CONFIG_FILE_NAME, DatasetRegistry, load_dataset_registry
@@ -89,6 +88,17 @@ def _path_stamp(path: Path) -> tuple[int, int]:
     return stat.st_mtime_ns, stat.st_size
 
 
+def render_cached_image(path: Path, caption: str | None = None) -> None:
+    """复用 Streamlit 的图片消息与媒体数据，避免重跑时重复缩放和编码。"""
+    _render_image(str(path.absolute()), _path_stamp(path), caption)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _render_image(path: str, stamp: tuple[int, int], caption: str | None) -> None:
+    del stamp
+    st.image(path, caption=caption, width="stretch")
+
+
 @st.cache_data(show_spinner=False, max_entries=8)
 def _cached_dataset_registry(root: str, fingerprints: tuple[tuple[str, int, int], ...]) -> DatasetRegistry:
     del fingerprints
@@ -152,6 +162,8 @@ def cached_calibration_reports(
     report_fingerprint: tuple[tuple[str, int, int], ...],
 ) -> dict[str, dict[str, object] | None]:
     """缓存日期级仿射报告；报告文件的 mtime/size 指纹变化时自动失效。"""
+    from ramanv2.data.calibration.affine import load_calibration_report
+
     root = Path(shift_root)
     return {
         date_name: load_calibration_report(root, date_name)

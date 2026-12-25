@@ -23,7 +23,7 @@ from ramanv2.common.file_ops import (
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
 from ramanv2.data.dataset_mapping import DatasetMapping
-from ramanv2.pipeline.cleaning import discard_removed_date, refresh_completed_dates
+from ramanv2.pipeline.cleaning import compute_bead_fingerprint, discard_removed_date, refresh_completed_dates
 from ramanv2.pipeline.lineage import (
     lineage_path,
     mark_folders_reviewed,
@@ -241,6 +241,9 @@ def restore_deleted_spectra(
         recorded_at = datetime.now(timezone.utc).isoformat()
         if is_bead:
             for date_name in dates:
+                bead_fingerprint = compute_bead_fingerprint(root, date_name)
+                if bead_fingerprint is not None:
+                    state.cleaning.bead_review_fingerprints[date_name] = bead_fingerprint
                 invalidate_calibration_report(shift_base, date_name)
                 state.affine_completed_dates.discard(date_name)
         else:
