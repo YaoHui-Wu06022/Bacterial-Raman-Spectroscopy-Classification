@@ -456,7 +456,9 @@ def is_folder_reviewed(record: dict[str, object]) -> bool:
     return record.get("folder_status") in {"active", "manual_deleted"}
 
 
-def record_cosmic_regeneration(payload: dict, source_id: str, *, bead: bool) -> None:
+def record_cosmic_regeneration(
+    payload: dict, source_id: str, *, bead: bool, operation: str = "cosmic_regenerated",
+) -> None:
     """普通谱重算只重开该夹审核；小球变化使整日校准失效。保留旧产物供重建。"""
     now = datetime.now(timezone.utc).isoformat()
     date_name = source_id.split("/")[0]
@@ -469,7 +471,7 @@ def record_cosmic_regeneration(payload: dict, source_id: str, *, bead: bool) -> 
         record["init_pending"] = True
         record["updated_at"] = now
         record.setdefault("history", []).append({
-            "operation": "cosmic_regenerated", "source_id": source_id, "recorded_at": now,
+            "operation": operation, "source_id": source_id, "recorded_at": now,
         })
     payload["updated_at"] = now
 

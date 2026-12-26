@@ -359,6 +359,53 @@ def test_bead_review_state_isolated_across_import_reopen_regenerate_and_disk_cha
     assert date not in after_purge.cleaning.completed_date_names
 
 
+@pytest.mark.parametrize("action", ["rescan", "rebuild", "pending", "purge"])
+def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action):
+    spec, state, state_path, _, _ = init_paths
+    date = "20240101"
+    root, shift = spec.cosmic_dir, spec.shift_dir
+    key = f"{date}/{BEAD_FOLDER_NAME}"
+    axis = np.arange(16.0)
+    write_arc_data(root / key / "first.arc_data", axis, axis)
+    folder = cleaning.ReviewFolder(key, date, BEAD_FOLDER_NAME, ())
+    cleaning.complete_folder(state.cleaning, folder, bead_fingerprint=cleaning.compute_bead_fingerprint(root, date))
+    lineage.mark_folders_reviewed(root, [f"{date}/A1", f"{date}/B1"])
+    lineage.record_affine_approval(root, date, "test", 1.0, 0.0)
+    write_arc_data(root / key / "second.arc_data", axis, axis)
+
+    if action == "purge":
+        commit_paths(root, state, state_path, [f"{key}/first.arc_data"], shift_root=shift)
+    elif action == "rescan":
+        assert cleaning.reconcile_cleaning_records(root, state)
+        assert date not in state.affine_completed_dates
+        assert not cleaning.reconcile_cleaning_records(root, state)
+    else:
+        if action == "pending":
+            # 旧版已撤销审核并清除指纹，但曾批准的报告还在。
+            state.cleaning.completed_folder_keys.remove(key)
+            state.cleaning.bead_review_fingerprints.clear()
+        write_pipeline_state(state_path, state)
+        monkeypatch.setattr(reconcile, "resolve_selection", lambda **kw: SimpleNamespace(
+            spec=spec, hierarchy=spec.hierarchy, test_root=spec.init_test_dir,
+        ))
+        for _ in range(2):
+            reconcile.rebuild_pipeline_records(root, shift, state_path=state_path, dataset_id=spec.dataset_id)
+            state = load_pipeline_state(state_path)
+            assert key not in state.cleaning.completed_folder_keys
+            assert date not in state.affine_completed_dates
+            assert date in state.dataset_builds["full_init"]["pending_dates"]
+
+    assert key not in state.cleaning.completed_folder_keys
+    record = lineage.load_folder_lineage(root)["folders"][f"{date}/A1"]
+    assert record["reviewed"] and record["affine"]["status"] == "pending"
+    cleaning.complete_folder(state.cleaning, folder, bead_fingerprint=cleaning.compute_bead_fingerprint(root, date))
+    assert calibration.load_date_affine_parameters(shift, date) is None
+    analyze = Mock(return_value={"status": "needs_review"})
+    monkeypatch.setattr(calibration, "analyze_date", analyze)
+    calibration.run_affine_calibration(root, [date], shift)
+    analyze.assert_called_once_with(root / date, shift)
+
+
 def test_reopen_preserves_legacy_bead_without_stored_fingerprint(init_paths):
     spec, state, state_path, _, _ = init_paths
     date = "20240101"

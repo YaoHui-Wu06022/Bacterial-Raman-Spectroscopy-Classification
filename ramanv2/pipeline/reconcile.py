@@ -14,7 +14,7 @@ from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.datasets import resolve_project_root_for_dataset_dir
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import resolve_selection
-from ramanv2.pipeline.cleaning import compute_bead_fingerprint, scan_date_names
+from ramanv2.pipeline.cleaning import compute_bead_fingerprint, reconcile_bead_reviews, scan_date_names
 from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.pipeline.lineage import (
     is_folder_reviewed,
@@ -24,6 +24,7 @@ from ramanv2.pipeline.lineage import (
     sync_pipeline_state_from_lineage,
 )
 from ramanv2.pipeline.state import (
+    invalidate_downstream,
     load_pipeline_state,
     pipeline_state_path_for_spec,
     write_pipeline_state,
@@ -277,6 +278,8 @@ def rebuild_pipeline_records(
     )
     recorded_at = datetime.now(timezone.utc).isoformat()
 
+    state = load_pipeline_state(target_state)
+    reconcile_bead_reviews(root, shift, state)
     payload = initialize_folder_lineage(root, mapping)
     reports = approved_affine_reports(shift)
     affine_backfilled = _sync_affine_reports(payload, reports, recorded_at)
@@ -292,9 +295,6 @@ def rebuild_pipeline_records(
     )
     catalog = _folder_catalog(payload)
     committed = _manual_deleted_paths(root)
-    state = load_pipeline_state(target_state)
-    previous_completed = set(state.cleaning.completed_folder_keys)
-    previous_bead_fingerprints = dict(state.cleaning.bead_review_fingerprints)
     state.dataset_builds["full_init"] = full_report
     folders = payload.get("folders", {})
     # 只保留走向中有依据的已审核状态，缺失记录的文件夹重新排队。
@@ -305,27 +305,29 @@ def rebuild_pipeline_records(
         if is_folder_reviewed(folders[f"{date_name}/{folder_name}"])
     }
     bead_fingerprints: dict[str, str] = {}
+    pending_beads = set()
     for date_name in scan_date_names(root):
-        bead_fingerprint = compute_bead_fingerprint(root, date_name)
+        bead_fingerprint = state.cleaning.bead_review_fingerprints.get(date_name) or compute_bead_fingerprint(root, date_name)
         if bead_fingerprint is None:
             continue
         catalog.setdefault(date_name, set()).add(BEAD_FOLDER_NAME)
         bead_key = f"{date_name}/{BEAD_FOLDER_NAME}"
-        saved_fingerprint = previous_bead_fingerprints.get(date_name)
         report = reports.get(date_name)
-        bead_approved = isinstance(report, dict) and report.get("mode") != "identity"
-        if saved_fingerprint is not None:
-            keep_bead = saved_fingerprint == bead_fingerprint
-        else:
-            keep_bead = bead_key in previous_completed or bead_approved
-        if keep_bead:
+        legacy_approved = (
+            BEAD_FOLDER_NAME not in state.cleaning.folder_catalog.get(date_name, set())
+            and report is not None and report.get("mode") != "identity"
+        )
+        if bead_key in state.cleaning.completed_folder_keys or legacy_approved:
             completed_keys.add(bead_key)
             bead_fingerprints[date_name] = bead_fingerprint
+        else:
+            pending_beads.add(date_name)
     state.cleaning.folder_catalog = catalog
     state.cleaning.committed_paths = committed
     state.cleaning.completed_folder_keys = completed_keys
     state.cleaning.bead_review_fingerprints = bead_fingerprints
     sync_pipeline_state_from_lineage(root, state)
+    invalidate_downstream(state, pending_beads)
     state.cleaning.marked_paths = set()
     state.cleaning.mark_reasons = {}
     state.cleaning.folder_page_indices = {}

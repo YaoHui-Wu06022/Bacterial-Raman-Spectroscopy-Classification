@@ -395,7 +395,7 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
 def _render_identity_affine_page(context: PageContext, state) -> None:
     """无小球数据集的 identity 校准页：直接按字节复制并发布 scale=1/offset=0。"""
     st.title("仿射校准")
-    if reconcile_cleaning_records(context.data_root, state.cleaning):
+    if reconcile_cleaning_records(context.data_root, state):
         write_page_state(context, state)
     cleaned_dates = sorted(state.cleaning.completed_date_names)
     if not cleaned_dates and context.data_root.is_dir():
@@ -474,7 +474,7 @@ def render_affine_calibration_page(context: PageContext) -> None:
     if not has_bead:
         _render_identity_affine_page(context, state)
         return
-    if reconcile_cleaning_records(context.data_root, state.cleaning):
+    if reconcile_cleaning_records(context.data_root, state):
         write_page_state(context, state)
     cleaned_dates = sorted(state.cleaning.completed_date_names)
     all_reports = cached_calibration_reports(

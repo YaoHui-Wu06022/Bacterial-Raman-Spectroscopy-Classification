@@ -15,6 +15,7 @@ from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publi
 from ramanv2.data.naming import BEAD_FOLDER_NAME, CANONICAL_FOLDER_PATTERN, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import (
+    BEAD_INVALIDATION_REASONS,
     analyze_date,
     apply_folder_affine_compensation,
     approve_and_apply_date,
@@ -212,7 +213,7 @@ def load_date_affine_parameters(shift_root: Path | str, date_name: str) -> tuple
     report = load_calibration_report(shift_root, date_name)
     if report is None:
         return None
-    if report.get("status") == "pending" and report.get("invalidated_reason") in {"restore_invalidated", "bead_regenerated"}:
+    if report.get("status") == "pending" and report.get("invalidated_reason") in BEAD_INVALIDATION_REASONS:
         return None
     if report.get("status") != "manual_approved":
         raise ValueError(f"日期仿射参数尚未通过校验：{date_name}")

@@ -39,6 +39,9 @@ RESIDUAL_LIMIT_CM = 2.0
 DISPLAY_MIN = 400.0
 DISPLAY_MAX = 1800.0
 SHIFT_DIR_NAME = "shift"
+BEAD_INVALIDATION_REASONS = frozenset({
+    "restore_invalidated", "bead_regenerated", "bead_changed", "bead_purged",
+})
 
 
 @dataclass(frozen=True)
@@ -289,7 +292,9 @@ def invalidate_calibration_report(
     payload = read_json(report_path)
     if not isinstance(payload, dict):
         raise ValueError(f"校正报告必须是 JSON 对象：{report_path}")
-    if reason != "bead_regenerated" and payload.get("status") != "manual_approved":
+    if payload.get("status") == "pending" and payload.get("invalidated_reason") in BEAD_INVALIDATION_REASONS:
+        return False
+    if reason not in BEAD_INVALIDATION_REASONS and payload.get("status") != "manual_approved":
         return False
     updated = {
         **payload,

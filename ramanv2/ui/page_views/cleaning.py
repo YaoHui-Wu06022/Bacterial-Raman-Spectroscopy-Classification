@@ -892,7 +892,8 @@ def render_cleaning_page(context: PageContext) -> None:
         st.error(str(error))
         return
     state = load_page_state(context)
-    if reconcile_cleaning_records(context.data_root, state.cleaning, physical_catalog=physical_catalog):
+    if reconcile_cleaning_records(context.data_root, state, physical_catalog=physical_catalog):
+        _clear_date_cache()
         write_page_state(context, state)
     dates = [name for name, folders in physical_catalog.items() if folders]
 
