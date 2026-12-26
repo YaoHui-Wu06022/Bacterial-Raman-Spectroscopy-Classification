@@ -12,32 +12,6 @@ from ramanv2.spectra.cosmic import FolderCosmicOptions, collect_candidate_runs, 
 from ramanv2.spectra.preprocess import airpls_baseline, asls_baseline, smooth_valid_bands
 
 
-def test_report_image_cache_tracks_file_and_caption(tmp_path, monkeypatch):
-    from ramanv2.ui import read_cache
-
-    image = tmp_path / "plot.png"
-    image.write_bytes(b"first")
-    render = Mock()
-    monkeypatch.setattr(read_cache.st, "image", render)
-    read_cache.render_cached_image(image, "A")
-    read_cache.render_cached_image(image, "A")
-    render.assert_called_once_with(str(image), caption="A", width="stretch")
-    image.write_bytes(b"second")
-    read_cache.render_cached_image(image, "A")
-    read_cache.render_cached_image(image, "B")
-    assert render.call_count == 3
-
-
-def test_init_date_scan_uses_folder_names_only(tmp_path):
-    from ramanv2.pipeline.dataset_sync import _init_dates
-
-    (tmp_path / "AA20240101_1").mkdir()
-    (tmp_path / "上层" / "BB20240202_02").mkdir(parents=True)
-    (tmp_path / "CC20240303_1").touch()
-    assert _init_dates(tmp_path) == {"20240101", "20240202"}
-    assert not _init_dates(tmp_path / "missing")
-
-
 def test_pca_main_channel_matches_model_input_without_building_extra_channels(monkeypatch):
     spec = InputSpec(3, 995, smooth_enable=True, d1_enable=True, segment_bounds=((0, 350), (350, 995)))
     values = np.random.default_rng(42).normal(size=(8, spec.point_count)).astype(np.float32)

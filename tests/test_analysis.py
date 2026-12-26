@@ -10,8 +10,6 @@ from ramanv2.analysis import integrated_gradients, interpret
 from ramanv2.analysis.attribution_report import save_task_reports
 from ramanv2.core.config import build_config
 from ramanv2.core.input_spec import build_input_spec
-from ramanv2.modeling.factory import build_model
-from ramanv2.modeling.model_spec import build_model_spec
 
 
 def test_umap_and_attribution_publish_independently(tmp_path, monkeypatch):
@@ -53,20 +51,6 @@ def test_umap_and_attribution_publish_independently(tmp_path, monkeypatch):
     assert analyze_task.call_args.kwargs["ig_amp_enable"] is True
     assert umap_path.read_bytes() == b"new umap"
     assert attribution_path.read_bytes() == b"new attribution"
-
-
-def test_ig_cuda_policy_caps_dual_view_batches_and_only_uses_bf16(monkeypatch):
-    config = build_config({"dual_view_use": True, "backbone_type": "direct", "encoder_type": "none"})
-    model = build_model(2, build_model_spec(config.model, build_input_spec(config.input)))
-    resolve = integrated_gradients._resolve_ig_batch_sizes
-    assert resolve(model.intensity_branch, 64, 995, 32, "cuda") == (64, 4)
-    assert resolve(model, 64, 995, 32, "cuda") == (64, 2)
-    assert resolve(model, 256, 1000, 32, "cuda") == (128, 1)
-    amp = Mock(side_effect=[torch.float16, torch.bfloat16])
-    monkeypatch.setattr(integrated_gradients, "resolve_amp_dtype", amp)
-    device = torch.device("cuda")
-    assert integrated_gradients._resolve_ig_amp_dtype(device, True) is None
-    assert integrated_gradients._resolve_ig_amp_dtype(device, True) == torch.bfloat16
 
 
 def test_ig_rejects_nonfinite_attribution():

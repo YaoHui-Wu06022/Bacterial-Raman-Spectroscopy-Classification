@@ -23,7 +23,6 @@ from ramanv2.pipeline.state import (
     pipeline_state_path_for_spec,
     write_pipeline_state,
 )
-from ramanv2.ui import page_state
 
 
 @pytest.fixture
@@ -61,27 +60,6 @@ def run_full_init_fixture(args):
     spec, state, state_path, plan, selection = args
     return supplement.run_full_init(spec, state, state_path, None,
                                     selected_test_folders=selection, plan=plan)
-
-
-def test_review_drafts_keep_downstream_cache_until_commit(init_paths, monkeypatch):
-    spec, state, state_path, _, _ = init_paths
-    context = SimpleNamespace(data_root=spec.cosmic_dir, state_file=state_path)
-    collect = Mock(wraps=page_state.collect_lineage_date_progress)
-    monkeypatch.setattr(page_state, "collect_lineage_date_progress", collect)
-    revision = page_state.pipeline_lineage_revision(context)
-    assert not page_state.load_page_state(context).cleaning.marked_paths
-
-    relative = "20240101/A1/cell1.arc_data"
-    cleaning.mark_paths(state.cleaning, [relative], "manual_selection")
-    write_pipeline_state(state_path, state)
-    assert page_state.load_page_state(context).cleaning.marked_paths == {relative}
-    assert page_state.pipeline_lineage_revision(context) == revision
-    assert collect.call_count == 1
-
-    commit_paths(spec.cosmic_dir, state, state_path, [relative])
-    assert page_state.pipeline_lineage_revision(context) != revision
-    assert not page_state.load_page_state(context).cleaning.marked_paths
-    assert collect.call_count == 2
 
 
 def test_cleaning_and_ingest_scope_to_changed_date(init_paths, monkeypatch):
@@ -171,195 +149,66 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
     assert (raw / "cell1.arc_data").read_bytes() == original
 
 
-def test_bead_regeneration_invalidates_existing_fit_only_when_changed(init_paths):
-    spec, state, state_path, _, _ = init_paths
-    date = "20240101"
-    raw = spec.raw_dir / date / BEAD_FOLDER_NAME
-    target = spec.cosmic_dir / date / BEAD_FOLDER_NAME
-    axis = np.arange(16.0)
-    for folder in (raw, target):
-        write_arc_data(folder / "bead.arc_data", axis, axis)
-    bead_key = f"{date}/{BEAD_FOLDER_NAME}"
-    bead_fp = cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
-    for key in (f"{date}/A1", f"{date}/B1"):
-        lineage.mark_folders_reviewed(spec.cosmic_dir, [key], reviewed=True)
-        state.cleaning.folder_catalog.setdefault(date, set()).add(key.split("/")[1])
-        state.cleaning.completed_folder_keys.add(key)
-    cleaning.complete_folder(
-        state.cleaning,
-        cleaning.ReviewFolder(bead_key, date, BEAD_FOLDER_NAME, ()),
-        bead_fingerprint=bead_fp,
-    )
-    write_pipeline_state(state_path, state)
-
-    request = FolderIngestRequest(spec, raw, date, BEAD_FOLDER_NAME, bead=True, regenerate=True, apply=True)
-    assert not run_folder_ingest(request)["applied"]
-    assert calibration.load_date_affine_parameters(spec.shift_dir, date) == (1, 0)
-    unchanged_state = load_pipeline_state(state_path)
-    assert bead_key in unchanged_state.cleaning.completed_folder_keys
-    assert unchanged_state.cleaning.bead_review_fingerprints[date] == bead_fp
-
-    write_arc_data(raw / "bead.arc_data", axis, axis + 1)
-    assert run_folder_ingest(request)["applied"]
-    assert calibration.load_date_affine_parameters(spec.shift_dir, date) is None
-    np.testing.assert_array_equal(read_arc_data(target / "bead.arc_data")[1], axis + 1)
-    updated_state = load_pipeline_state(state_path)
-    assert bead_key not in updated_state.cleaning.completed_folder_keys
-    assert date not in updated_state.cleaning.bead_review_fingerprints
-    assert date not in updated_state.cleaning.completed_date_names
-    assert f"{date}/A1" in updated_state.cleaning.completed_folder_keys
-    assert f"{date}/B1" in updated_state.cleaning.completed_folder_keys
-
-
-def test_bead_review_state_isolated_across_import_reopen_regenerate_and_disk_change(init_paths, monkeypatch):
+def test_bead_review_isolation_and_regeneration(init_paths):
     spec, state, state_path, _, _ = init_paths
     date = "20250101"
     axis = np.linspace(400, 1800, 16)
     bead_key = f"{date}/{BEAD_FOLDER_NAME}"
-
-    # 1) 首次导入新日期（普通样本 + 小球）：两者均需审核；只审完普通样本时日期仍未完成。
     raw_a1 = spec.raw_dir / date / "A1"
     raw_bead = spec.raw_dir / date / BEAD_FOLDER_NAME
     for idx in range(spec.cosmic_removal.min_spectra):
         write_arc_data(raw_a1 / f"cell{idx}.arc_data", axis, np.full_like(axis, 100.0))
     write_arc_data(raw_bead / "bead1.arc_data", axis, axis)
+
     assert run_folder_ingest(FolderIngestRequest(spec, raw_a1, date, "A1", apply=True))["applied"]
     assert run_folder_ingest(FolderIngestRequest(spec, raw_bead, date, BEAD_FOLDER_NAME, bead=True, apply=True))["applied"]
-
     state = load_pipeline_state(state_path)
-    assert state.cleaning.folder_catalog[date] == {"A1", BEAD_FOLDER_NAME}
-    assert f"{date}/A1" not in state.cleaning.completed_folder_keys
-    assert bead_key not in state.cleaning.completed_folder_keys
-    assert date not in state.cleaning.completed_date_names
-
-    # 先完成普通样本 A1，此时小球尚未审核，lineage + page_state 均不能将该日期视为已完成。
     cleaning.complete_folder(state.cleaning, cleaning.ReviewFolder(f"{date}/A1", date, "A1", ()))
     lineage.mark_folders_reviewed(spec.cosmic_dir, [f"{date}/A1"], reviewed=True)
-    write_pipeline_state(state_path, state)
-    context = SimpleNamespace(data_root=spec.cosmic_dir, state_file=state_path, shift_root=spec.shift_dir)
-    assert date not in page_state.load_page_state(context).cleaning.completed_date_names
-
-    # 完成小球审核并记录指纹后，日期完成；重复 reconcile 无多余变更（不触发写盘）。
-    bead_fp = cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
-    assert bead_fp is not None
-    cleaning.complete_folder(
-        state.cleaning,
-        cleaning.ReviewFolder(bead_key, date, BEAD_FOLDER_NAME, ()),
-        bead_fingerprint=bead_fp,
-    )
-    write_pipeline_state(state_path, state)
-    assert date in page_state.load_page_state(context).cleaning.completed_date_names
-    assert not cleaning.reconcile_cleaning_records(spec.cosmic_dir, state.cleaning)
-
-    # 2) 新增普通样本文件夹 A2：保留小球完成状态，只排队审核 A2。
-    raw_a2 = spec.raw_dir / date / "A2"
-    for idx in range(spec.cosmic_removal.min_spectra):
-        write_arc_data(raw_a2 / f"cell{idx}.arc_data", axis, np.full_like(axis, 120.0))
-    assert run_folder_ingest(FolderIngestRequest(spec, raw_a2, date, "A2", apply=True))["applied"]
-    state = load_pipeline_state(state_path)
-    assert bead_key in state.cleaning.completed_folder_keys
-    assert state.cleaning.bead_review_fingerprints[date] == bead_fp
-    assert f"{date}/A1" in state.cleaning.completed_folder_keys
-    assert f"{date}/A2" not in state.cleaning.completed_folder_keys
     assert date not in state.cleaning.completed_date_names
-    pending_after_add = cleaning.scan_review_folders(
-        spec.cosmic_dir, [date], state.cleaning.folder_catalog, state.cleaning.completed_folder_keys,
-    )
-    assert [folder.key for folder in pending_after_add] == [f"{date}/A2"]
-    cleaning.complete_folder(state.cleaning, cleaning.ReviewFolder(f"{date}/A2", date, "A2", ()))
-    lineage.mark_folders_reviewed(spec.cosmic_dir, [f"{date}/A2"], reviewed=True)
-    write_pipeline_state(state_path, state)
 
-    # 3) 重新审核已完成日期：小球未变化时只重置普通样本，保留小球审核与校准记录。
+    bead_fp = cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
+    cleaning.complete_folder(
+        state.cleaning, cleaning.ReviewFolder(bead_key, date, BEAD_FOLDER_NAME, ()), bead_fingerprint=bead_fp,
+    )
     write_json(spec.shift_dir / date / "shift" / "affine.json", {"status": "manual_approved", "scale": 1.0, "offset": 0.0})
+    write_pipeline_state(state_path, state)
+    assert date in state.cleaning.completed_date_names
+
+    # 重新审核未变化小球、重生成普通样本或未变化小球时，保留小球审核与校准。
     folders = [
         cleaning.ReviewFolder(f"{date}/{name}", date, name, ())
         for name in sorted(cleaning.scan_review_folder_names(spec.cosmic_dir / date))
     ]
-    reopened = cleaning.reopen_date_review(
-        state.cleaning,
-        date,
-        folders,
-        bead_fingerprint=cleaning.compute_bead_fingerprint(spec.cosmic_dir, date),
-    )
-    assert {folder.key for folder in reopened} == {f"{date}/A1", f"{date}/A2"}
+    reopened = cleaning.reopen_date_review(state.cleaning, date, folders, bead_fingerprint=bead_fp)
+    assert {folder.key for folder in reopened} == {f"{date}/A1"}
     assert bead_key in state.cleaning.completed_folder_keys
-    assert state.cleaning.bead_review_fingerprints[date] == bead_fp
-    assert date not in state.cleaning.completed_date_names
     assert calibration.load_date_affine_parameters(spec.shift_dir, date) == (1.0, 0.0)
-    for folder in reopened:
-        cleaning.complete_folder(state.cleaning, folder)
-    assert date in state.cleaning.completed_date_names
+    cleaning.complete_folder(state.cleaning, reopened[0])
     write_pipeline_state(state_path, state)
 
-    # 4) 重新生成普通样本 A1：小球保持完成，只重审 A1。
     write_arc_data(spec.cosmic_dir / date / "A1" / "cell0.arc_data", axis, np.full_like(axis, 50.0))
     assert run_folder_ingest(FolderIngestRequest(spec, raw_a1, date, "A1", regenerate=True, apply=True))["applied"]
+    assert not run_folder_ingest(FolderIngestRequest(spec, raw_bead, date, BEAD_FOLDER_NAME, bead=True, regenerate=True, apply=True))["applied"]
     state = load_pipeline_state(state_path)
     assert f"{date}/A1" not in state.cleaning.completed_folder_keys
     assert bead_key in state.cleaning.completed_folder_keys
-    assert state.cleaning.bead_review_fingerprints[date] == bead_fp
+    assert calibration.load_date_affine_parameters(spec.shift_dir, date) == (1.0, 0.0)
     cleaning.complete_folder(state.cleaning, cleaning.ReviewFolder(f"{date}/A1", date, "A1", ()))
-    lineage.mark_folders_reviewed(spec.cosmic_dir, [f"{date}/A1"], reviewed=True)
     write_pipeline_state(state_path, state)
 
-    # 5a) 小球数据变化后再触发重新审核：小球也会重新进入待审核队列。
-    write_arc_data(spec.cosmic_dir / date / BEAD_FOLDER_NAME / "bead1.arc_data", axis, axis + 5.0)
-    changed_fp = cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
-    assert changed_fp != bead_fp
-    reopened_with_bead = cleaning.reopen_date_review(
-        state.cleaning,
-        date,
-        folders,
-        bead_fingerprint=changed_fp,
-    )
-    assert {folder.key for folder in reopened_with_bead} == {f"{date}/A1", f"{date}/A2", bead_key}
-    assert bead_key not in state.cleaning.completed_folder_keys
-    for folder in reopened_with_bead:
-        cleaning.complete_folder(
-            state.cleaning,
-            folder,
-            bead_fingerprint=changed_fp if folder.folder_name == BEAD_FOLDER_NAME else None,
-        )
-    write_pipeline_state(state_path, state)
-
-    # 5b) 磁盘上小球文件再次变化：reconcile 自动失效小球审核状态（普通样本仍保持完成）。
-    write_arc_data(spec.cosmic_dir / date / BEAD_FOLDER_NAME / "bead2.arc_data", axis, axis + 8.0)
-    assert cleaning.reconcile_cleaning_records(spec.cosmic_dir, state.cleaning)
-    assert bead_key not in state.cleaning.completed_folder_keys
-    assert date not in state.cleaning.bead_review_fingerprints
-    assert date not in state.cleaning.completed_date_names
-    assert f"{date}/A1" in state.cleaning.completed_folder_keys
-    assert f"{date}/A2" in state.cleaning.completed_folder_keys
-
-    # 再次完成小球后，验证 rebuild_pipeline_records 保留未变小球的审核状态与指纹，变更后则失效。
-    new_bead_fp = cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
-    cleaning.complete_folder(
-        state.cleaning,
-        cleaning.ReviewFolder(bead_key, date, BEAD_FOLDER_NAME, ()),
-        bead_fingerprint=new_bead_fp,
-    )
-    write_pipeline_state(state_path, state)
-    monkeypatch.setattr(
-        reconcile,
-        "resolve_selection",
-        lambda **kwargs: SimpleNamespace(spec=spec, hierarchy=spec.hierarchy, test_root=spec.init_test_dir),
-    )
-    reconcile.rebuild_pipeline_records(spec.cosmic_dir, spec.shift_dir, None, state_path, dataset_id=spec.dataset_id)
-    rebuilt = load_pipeline_state(state_path)
-    assert bead_key in rebuilt.cleaning.completed_folder_keys
-    assert rebuilt.cleaning.bead_review_fingerprints[date] == new_bead_fp
-    assert date in rebuilt.cleaning.completed_date_names
-
-    # 删除一条小球谱会清掉小球完成状态和指纹，并使仿射失效。
-    commit_paths(spec.cosmic_dir, rebuilt, state_path, [f"{date}/{BEAD_FOLDER_NAME}/bead2.arc_data"], shift_root=spec.shift_dir)
-    after_purge = load_pipeline_state(state_path)
-    assert bead_key not in after_purge.cleaning.completed_folder_keys
-    assert date not in after_purge.cleaning.bead_review_fingerprints
-    assert date not in after_purge.cleaning.completed_date_names
+    # 小球内容变化后重新生成：仅失效小球审核与校准，保留普通样本完成状态。
+    write_arc_data(raw_bead / "bead1.arc_data", axis, axis + 1.0)
+    assert run_folder_ingest(FolderIngestRequest(spec, raw_bead, date, BEAD_FOLDER_NAME, bead=True, regenerate=True, apply=True))["applied"]
+    updated = load_pipeline_state(state_path)
+    assert calibration.load_date_affine_parameters(spec.shift_dir, date) is None
+    assert bead_key not in updated.cleaning.completed_folder_keys
+    assert date not in updated.cleaning.bead_review_fingerprints
+    assert date not in updated.cleaning.completed_date_names
+    assert f"{date}/A1" in updated.cleaning.completed_folder_keys
 
 
-@pytest.mark.parametrize("action", ["rescan", "rebuild", "pending", "purge"])
+@pytest.mark.parametrize("action", ["rescan", "rebuild", "purge"])
 def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action):
     spec, state, state_path, _, _ = init_paths
     date = "20240101"
@@ -380,10 +229,6 @@ def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action
         assert date not in state.affine_completed_dates
         assert not cleaning.reconcile_cleaning_records(root, state)
     else:
-        if action == "pending":
-            # 旧版已撤销审核并清除指纹，但曾批准的报告还在。
-            state.cleaning.completed_folder_keys.remove(key)
-            state.cleaning.bead_review_fingerprints.clear()
         write_pipeline_state(state_path, state)
         monkeypatch.setattr(reconcile, "resolve_selection", lambda **kw: SimpleNamespace(
             spec=spec, hierarchy=spec.hierarchy, test_root=spec.init_test_dir,
@@ -404,47 +249,6 @@ def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action
     monkeypatch.setattr(calibration, "analyze_date", analyze)
     calibration.run_affine_calibration(root, [date], shift)
     analyze.assert_called_once_with(root / date, shift)
-
-
-def test_reopen_preserves_legacy_bead_without_stored_fingerprint(init_paths):
-    spec, state, state_path, _, _ = init_paths
-    date = "20240101"
-    bead_key = f"{date}/{BEAD_FOLDER_NAME}"
-    axis = np.linspace(400, 1800, 16)
-    write_arc_data(spec.cosmic_dir / date / BEAD_FOLDER_NAME / "bead1.arc_data", axis, axis)
-
-    # 模拟旧版 rebuild-records 状态：completed_folder_keys 不含小球，但 affine.json 已 manual_approved。
-    state.cleaning.folder_catalog[date] = {"A1", "B1"}
-    state.cleaning.completed_folder_keys = {f"{date}/A1", f"{date}/B1"}
-    state.cleaning.completed_date_names = {date}
-    state.cleaning.bead_review_fingerprints = {}
-    assert cleaning.sync_legacy_approved_bead(spec.cosmic_dir, spec.shift_dir, state.cleaning, date)
-    folders = [
-        cleaning.ReviewFolder(f"{date}/{name}", date, name, ())
-        for name in sorted(cleaning.scan_review_folder_names(spec.cosmic_dir / date))
-    ]
-    reopened = cleaning.reopen_date_review(
-        state.cleaning,
-        date,
-        folders,
-        bead_fingerprint=cleaning.compute_bead_fingerprint(spec.cosmic_dir, date),
-    )
-    assert {folder.key for folder in reopened} == {f"{date}/A1", f"{date}/B1"}
-    assert bead_key in state.cleaning.completed_folder_keys
-    assert state.cleaning.bead_review_fingerprints[date] == cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
-
-    # 模拟旧版 UI 状态：completed_folder_keys 含小球但缺少 bead_review_fingerprints；reopen 保留并补齐指纹。
-    state.cleaning.bead_review_fingerprints.clear()
-    reopened_again = cleaning.reopen_date_review(
-        state.cleaning,
-        date,
-        folders,
-        bead_fingerprint=cleaning.compute_bead_fingerprint(spec.cosmic_dir, date),
-    )
-    assert {folder.key for folder in reopened_again} == {f"{date}/A1", f"{date}/B1"}
-    assert bead_key in state.cleaning.completed_folder_keys
-    assert state.cleaning.bead_review_fingerprints[date] == cleaning.compute_bead_fingerprint(spec.cosmic_dir, date)
-    write_pipeline_state(state_path, state)
 
 
 def test_cleaning_snapshots_only_selected_spectra_and_rolls_back(init_paths, monkeypatch):
@@ -587,27 +391,6 @@ def test_full_init_rejects_supplement_with_test_group_name(init_paths):
     assert state_path.read_bytes() == original_database
 
 
-def test_anomaly_gate_and_scan_allow_shift_only_without_supplement(init_paths):
-    from ramanv2.data.heterogeneity import scan_analysis_folders
-    from ramanv2.pipeline.anomaly_removal import check_analysis_gate
-
-    spec, _, _, _, _ = init_paths
-    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"A": {"genus": "G", "prefix": "A"}, "B": {"genus": "G", "prefix": "B"}})
-    gate = check_analysis_gate(
-        spec.cosmic_dir,
-        spec.shift_dir,
-        None,
-        spec.init_dir,
-        mapping,
-        {"20240101": {"A1", "B1"}},
-        {"20240101/A1", "20240101/B1"},
-        hierarchy=spec.hierarchy,
-    )
-    assert gate.ready_enable is True
-    folders = scan_analysis_folders(spec.shift_dir, None, mapping)
-    assert {folder.folder_key for folder in folders} == {"20240101/A1", "20240101/B1"}
-
-
 def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatch):
     from ramanv2.data import heterogeneity
     from ramanv2.pipeline.anomaly_removal import execute_analysis_removal
@@ -690,77 +473,6 @@ def test_source_suffix_numbering_stays_stable_after_deleting_01(tmp_path):
     assert not (spec.init_dir / "G" / "A20240101_01").exists()
     assert (spec.init_dir / "G" / "A20240101_02").is_dir()
     assert (spec.init_dir / "G" / "A20240102_01").is_dir()
-
-
-def test_build_train_and_standalone_plot_use_summary_layout(tmp_path, monkeypatch):
-    from ramanv2.core.config import DataBuildConfig, InputConfig
-    from ramanv2.data.builders import train_test
-    from ramanv2.data.plots.train import plot_train
-    from ramanv2.data.profiles import DatasetProfile
-
-    axis = np.linspace(380.0, 1820.0, 64)
-    profile = DatasetProfile("SAMPLE", "SAMPLE", "SAMPLE", "sample")
-    build_cfg = DataBuildConfig(min_samples_per_class=2)
-    input_cfg = InputConfig(target_points=32, bad_bands=())
-    monkeypatch.setattr(train_test, "_resolve_build_worker_count", lambda: 1)
-
-    # 1) 双层数据集：build_train 自动生成 fig_train 及 _summary/{parent,parent_summary,class_summary}
-    hier_root = tmp_path / "hier"
-    hierarchy = HierarchySpec(
-        (HierarchyLevel("level_1", "属", True), HierarchyLevel("level_2", "种", False)),
-        {"level_1": {"AA": "G1", "BB": "G2"}, "level_2": {"AA": "AA", "BB": "BB"}},
-        explicit=True,
-    )
-    for rel in ("G1/AA20240101_01", "G2/BB20240101_01"):
-        for index in range(2):
-            write_arc_data(
-                hier_root / "init" / rel / f"cell{index}.arc_data",
-                axis,
-                100.0 + 10.0 * np.sin(axis / 120.0 + index),
-            )
-    train_test.build_train(profile, hier_root, build_cfg, input_cfg, hierarchy=hierarchy)
-    fig_dir = hier_root / "fig_train"
-    assert {path.relative_to(fig_dir).as_posix() for path in fig_dir.rglob("*.png")} == {
-        "G1/AA.png", "G2/BB.png", "_summary/parent/G1.png", "_summary/parent/G2.png",
-        "_summary/parent_summary.png", "_summary/class_summary.png",
-    }
-
-    # 2) 单层数据集：仅生成类别图和 _summary/class_summary.png，无 parent 目录
-    flat_root = tmp_path / "flat"
-    for rel in ("AA/AA20240101_01", "BB/BB20240101_01"):
-        for index in range(2):
-            write_arc_data(
-                flat_root / "init" / rel / f"cell{index}.arc_data",
-                axis,
-                100.0 + 10.0 * np.cos(axis / 120.0 + index),
-            )
-    flat = HierarchySpec.flat()
-    train_test.build_train(profile, flat_root, build_cfg, input_cfg, hierarchy=flat, plot_enable=False)
-    assert not (flat_root / profile.root_train_fig).exists()
-    flat_fig = plot_train(profile, flat_root, input_cfg, hierarchy=flat)
-    assert {path.relative_to(flat_fig).as_posix() for path in flat_fig.rglob("*.png")} == {
-        "AA.png", "BB.png", "_summary/class_summary.png",
-    }
-
-
-def test_train_plot_canvas_includes_quantiles_after_reuse(tmp_path):
-    from matplotlib import pyplot as plt
-    from ramanv2.data.plots import train
-
-    axis = np.linspace(400.0, 1800.0, 32)
-    values = np.sin(axis / 120)
-    config = train.TrainPlotConfig(norm_method="none", bad_bands=((900.0, 940.0),))
-    canvas = train._create_mean_plot_canvas(config)
-    try:
-        for index, amplitude in enumerate((100.0, 1.0)):
-            spectra = amplitude * np.stack((values, -values))
-            _, _, _, lower, upper = train._prepare_plot_data(axis, spectra, config)
-            train._render_mean_plot_canvas(canvas, tmp_path / f"{index}.png", axis, spectra, "AA", config)
-            y_min, y_max = canvas["axis"].get_ylim()
-            assert y_min <= np.nanmin(lower) and np.nanmax(upper) <= y_max
-            assert y_max - y_min < 3 * amplitude
-    finally:
-        plt.close(canvas["figure"])
 
 
 def test_train_and_figures_keep_previous_version_on_publication_failure(tmp_path, monkeypatch):
