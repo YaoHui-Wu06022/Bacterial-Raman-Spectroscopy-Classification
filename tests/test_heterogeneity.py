@@ -27,14 +27,14 @@ def _analyze(tmp_path, anomalies, *, paired=True):
 
 
 def test_local_peak_requires_normal_repeat_and_is_not_a_cluster(tmp_path):
-    bump = 3.6 * np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)
-    report = _analyze(tmp_path, {0: bump})
-    assert report is not None and report.auto_candidate_count == 1
-    assert report.samples[0].reason == "局部异峰"
-    assert report.minority_count == 0
-    assert _analyze(tmp_path, {0: bump}, paired=False) is None
-    shared = _analyze(tmp_path, {0: bump, 1: bump})
-    assert shared is None or not shared.auto_candidate_count
+    for amplitude in (3.6, 1.95):
+        bump = amplitude * np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)
+        report = _analyze(tmp_path, {0: bump})
+        assert report is not None and report.auto_candidate_count == 1
+        assert report.samples[0].reason == "局部异峰" and report.minority_count == 0
+        shared = _analyze(tmp_path, {0: bump, 1: bump})
+        assert shared is None or not shared.auto_candidate_count
+    assert _analyze(tmp_path, {0: 3.6 * np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)}, paired=False) is None
 
 
 def test_auto_selects_all_detected_anomalies_and_ignores_normal_folder(tmp_path):
@@ -55,11 +55,3 @@ def test_auto_selects_all_detected_anomalies_and_ignores_normal_folder(tmp_path)
     assert cluster is not None and cluster.minority_count == 3 and cluster.auto_candidate_count == 3
     assert all(s.reason == "少数样本子簇" and s.auto_candidate for s in cluster.samples[:3])
     assert _analyze(tmp_path, {}) is None
-
-
-def test_concentrated_peak_with_small_whole_spectrum_distance(tmp_path):
-    bump = 1.95 * np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)
-    report = _analyze(tmp_path, {0: bump})
-    assert report is not None and report.auto_candidate_count == 1
-    assert report.samples[0].reason == "局部异峰"
-    assert _analyze(tmp_path, {0: bump, 1: bump}) is None

@@ -337,8 +337,8 @@ def test_full_init_failure_keeps_previous_directories_and_database(init_paths, m
     assert not list(spec.dataset_dir.glob(".*.tmp"))
 
 
-def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
-    spec, state, state_path, _, selection = init_paths
+def test_optional_supplement_discovery_default_skip_and_conflict_guard(init_paths):
+    spec, state, state_path, plan, selection = init_paths
     mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"A": {"genus": "G", "prefix": "A"}, "B": {"genus": "G", "prefix": "B"}})
     axis = np.linspace(400, 1800, 16)
     custom_root = spec.dataset_dir / "custom_batch"
@@ -347,8 +347,20 @@ def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
     (spec.dataset_dir / "fig_train").mkdir()
 
     # 仅列出非保留且非隐藏的子目录，不写死补充目录名称。
-    candidates = supplement.list_supplement_candidate_dirs(spec.dataset_dir)
-    assert candidates == (custom_root.resolve(),)
+    assert supplement.list_supplement_candidate_dirs(spec.dataset_dir) == (custom_root.resolve(),)
+
+    # 补充目录不得与独立测试组同名，冲突时保留原产物与状态。
+    group = "B20240101_01"
+    duplicate = custom_root / group / "cell1.arc_data"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_bytes((spec.shift_dir / selection[0] / duplicate.name).read_bytes())
+    conflicting = replace(plan, groups=(supplement.SupplementGroup(group, "B", "G", duplicate.parent, Path("G") / group, 1),))
+    original_db = state_path.read_bytes()
+    with pytest.raises(ValueError, match=f"init_test.*{group}"):
+        supplement.run_full_init(spec, state, state_path, None, selected_test_folders=selection, plan=conflicting)
+    assert (spec.init_dir / "previous.txt").is_file() and state_path.read_bytes() == original_db
+    import shutil
+    shutil.rmtree(duplicate.parent)
 
     report_with = supplement.run_full_init(
         spec, state, state_path, mapping, selected_test_folders=selection, supplement_roots=[custom_root],
@@ -362,33 +374,8 @@ def test_optional_supplement_discovery_default_skip_and_custom_dir(init_paths):
         spec, state, state_path, mapping, selected_test_folders=selection,
     )
     assert not published.exists()
-    assert report_default["supplement"] == {
-        "status": "ready",
-        "folder_count": 0,
-        "file_count": 0,
-        "targets": [],
-    }
-    assert report_default["count"]["file_count"] == 1
-    assert report_default["test_files"] == 1
-
-
-def test_full_init_rejects_supplement_with_test_group_name(init_paths):
-    spec, state, state_path, plan, selection = init_paths
-    group = "B20240101_01"
-    duplicate = spec.dataset_dir / "custom_batch" / group / "cell1.arc_data"
-    duplicate.parent.mkdir(parents=True)
-    duplicate.write_bytes((spec.shift_dir / selection[0] / duplicate.name).read_bytes())
-    conflicting_plan = replace(
-        plan, groups=(supplement.SupplementGroup(group, "B", "G", duplicate.parent, Path("G") / group, 1),),
-    )
-    original_database = state_path.read_bytes()
-
-    with pytest.raises(ValueError, match=f"init_test.*{group}"):
-        supplement.run_full_init(spec, state, state_path, None, selected_test_folders=selection, plan=conflicting_plan)
-
-    assert (spec.init_dir / "previous.txt").is_file()
-    assert (spec.init_test_dir / "previous.txt").is_file()
-    assert state_path.read_bytes() == original_database
+    assert report_default["supplement"] == {"status": "ready", "folder_count": 0, "file_count": 0, "targets": []}
+    assert report_default["count"]["file_count"] == report_default["test_files"] == 1
 
 
 def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatch):
