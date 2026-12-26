@@ -207,12 +207,14 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
     assert all(parameter.requires_grad and parameter.grad is None for parameter in model.parameters())
     baseline = inputs.mean(dim=0, keepdim=True)
     delta = inputs - baseline
+    nodes, weights = np.polynomial.legendre.leggauss(2)
     gradients = []
-    for alpha in (0.25, 0.75):
+    for node, weight in zip(nodes, weights):
+        alpha = 0.5 * (float(node) + 1.0)
         point = (baseline + alpha * delta).requires_grad_()
         score = model(point).gather(1, labels[:, None]).sum()
-        gradients.append(torch.autograd.grad(score, point)[0])
-    expected = (delta * torch.stack(gradients).mean(dim=0)).abs().mean(dim=(0, 2)).numpy()
+        gradients.append(0.5 * float(weight) * torch.autograd.grad(score, point)[0])
+    expected = (delta * torch.stack(gradients).sum(dim=0)).abs().mean(dim=(0, 2)).numpy()
     np.testing.assert_allclose(ig.channel_importance, expected / (expected.sum() + 1e-8), rtol=1e-4, atol=1e-5)
     layers = merge_layer_attribution_scores(compute_layer_attribution(model, inputs, labels))
     assert {"intensity.stem", "derivative.stem", "intensity.layer1", "derivative.layer1"} <= layers.keys()

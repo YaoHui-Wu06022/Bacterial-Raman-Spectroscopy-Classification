@@ -162,11 +162,11 @@ class AnalysisConfig:
     umap_min_dist: float = 0.1
     attribution_split: str = "train"
     attribution_batch_count: int = 10
-    ig_steps: int = 32
-    ig_amp_use: bool = False  # IG 默认用 FP32，只有支持原生 BF16 的 CUDA 设备可开启混合精度。
+    ig_steps: int = 8  # 使用 Gauss-Legendre 数值求积，8 步即可逼近原 32 步中点法。
+    ig_amp_use: bool = True  # 仅对支持原生 BF16 的 CUDA 设备开启混合精度，其余设备安全走 FP32。
     max_per_class: int = 50
     row_norm: str = "max"
-    separate_class_plots_use: bool = True
+    separate_class_plots_use: bool = False  # 默认跳过逐类单图，总热图与完整 CSV 照常输出。
 
 
 @dataclass(frozen=True)

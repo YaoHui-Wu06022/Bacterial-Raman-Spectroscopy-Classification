@@ -28,6 +28,8 @@ from ramanv2.spectra.affine import (
     AUXILIARY_PEAKS,
     PRIMARY_PEAKS,
     PeakFit,
+    compute_coarse_shift,
+    compute_intra_date_spread,
     fit_auxiliary_peaks,
     fit_date_affine,
     fit_primary_peaks,
@@ -36,6 +38,7 @@ from ramanv2.spectra.affine import (
 
 
 RESIDUAL_LIMIT_CM = 2.0
+SPREAD_LIMIT_CM = 1.5
 DISPLAY_MIN = 400.0
 DISPLAY_MAX = 1800.0
 SHIFT_DIR_NAME = "shift"
@@ -46,23 +49,42 @@ BEAD_INVALIDATION_REASONS = frozenset({
 
 @dataclass(frozen=True)
 class BeadResult:
-    """保存一条小球谱的主峰和辅助峰拟合结果。"""
+    """保存一条小球谱的主峰、辅助峰拟合结果及模板匹配度。"""
 
     path: Path
     primary: dict[float, PeakFit]
     auxiliary: dict[float, PeakFit]
+    template_correlation: float | None = None
+    coarse_shift_cm: float | None = None
 
 
 def _build_results(bead_paths: list[Path]) -> list[BeadResult]:
-    """读取小球谱并保存每条谱的主峰拟合结果。"""
-    return [
-        BeadResult(path, fit_primary_peaks(*read_arc_data(path)), {})
-        for path in bead_paths
-    ]
+    """读取小球谱，先做互相关粗定位与非小球过滤，再保存主峰拟合结果。"""
+    results: list[BeadResult] = []
+    for path in bead_paths:
+        wavenumbers, intensities = read_arc_data(path)
+        coarse = compute_coarse_shift(wavenumbers, intensities)
+        primary = fit_primary_peaks(wavenumbers, intensities, coarse=coarse)
+        results.append(
+            BeadResult(
+                path,
+                primary,
+                {},
+                template_correlation=coarse.correlation,
+                coarse_shift_cm=coarse.shift_cm,
+            )
+        )
+    return results
 
 
 def _result_payload(result: BeadResult) -> dict[str, object]:
-    payload: dict[str, object] = {"file": result.path.name, "primary": {}, "auxiliary": {}}
+    payload: dict[str, object] = {
+        "file": result.path.name,
+        "template_correlation": result.template_correlation,
+        "coarse_shift_cm": result.coarse_shift_cm,
+        "primary": {},
+        "auxiliary": {},
+    }
     for group, fits in (("primary", result.primary), ("auxiliary", result.auxiliary)):
         payload[group] = {
             str(target): {
@@ -132,6 +154,8 @@ def _failure_payload(date_name: str, error: str) -> dict[str, object]:
         "primary_peaks_cm-1": list(PRIMARY_PEAKS),
         "auxiliary_peaks_cm-1": list(AUXILIARY_PEAKS),
         "residual_limit_cm-1": RESIDUAL_LIMIT_CM,
+        "intra_date_spread_limit_cm-1": SPREAD_LIMIT_CM,
+        "intra_date_spread_cm-1": None,
         "primary_residuals_cm-1": {},
         "auxiliary_residuals_cm-1": {},
         "primary_centers_cm-1": {},
@@ -218,10 +242,21 @@ def analyze_date(date_dir: Path | str, output_root: Path | str) -> dict[str, obj
             str(target): float(np.median([result.auxiliary[target].center for result in valid_results]))
             for target in AUXILIARY_PEAKS
         } if valid_results else {}
-        passes = bool(valid_results) and all(
+        intra_date_spread = compute_intra_date_spread([result.primary for result in results])
+        residuals_ok = bool(valid_results) and all(
             abs(value) <= RESIDUAL_LIMIT_CM
             for value in (*primary_residuals.values(), *auxiliary_residuals.values())
         )
+        spread_ok = intra_date_spread is None or intra_date_spread <= SPREAD_LIMIT_CM
+        passes = residuals_ok and spread_ok
+        errors: list[str] = []
+        if not residuals_ok:
+            errors.append("峰拟合或残差未通过日期级验收")
+        if not spread_ok:
+            errors.append(
+                f"同日小球 {PRIMARY_PEAKS[1]} cm-1 峰位极差超限："
+                f"{intra_date_spread:.2f} > {SPREAD_LIMIT_CM:.2f} cm-1（疑似日内漂移或混入旧状态小球）"
+            )
         valid_count = len(valid_results)
         status = "needs_review"
         if passes:
@@ -242,11 +277,13 @@ def analyze_date(date_dir: Path | str, output_root: Path | str) -> dict[str, obj
             "primary_peaks_cm-1": list(PRIMARY_PEAKS),
             "auxiliary_peaks_cm-1": list(AUXILIARY_PEAKS),
             "residual_limit_cm-1": RESIDUAL_LIMIT_CM,
+            "intra_date_spread_limit_cm-1": SPREAD_LIMIT_CM,
+            "intra_date_spread_cm-1": intra_date_spread,
             "primary_residuals_cm-1": {str(target): value for target, value in primary_residuals.items()},
             "auxiliary_residuals_cm-1": {str(target): value for target, value in auxiliary_residuals.items()},
             "primary_centers_cm-1": primary_centers,
             "auxiliary_centers_cm-1": auxiliary_centers,
-            "errors": [] if passes else ["峰拟合或残差未通过日期级验收"],
+            "errors": errors,
             "bead_results": [_result_payload(result) for result in results],
         }
         plot_scale = diagnostic_scale if valid_count else None

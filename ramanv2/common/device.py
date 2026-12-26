@@ -33,4 +33,18 @@ def resolve_amp_dtype(device: torch.device, amp_enable: bool) -> torch.dtype | N
     return torch.bfloat16 if _is_native_bf16_supported() else torch.float16
 
 
-__all__ = ["resolve_amp_dtype", "resolve_device"]
+def configure_cuda_backend(deterministic_enable: bool) -> None:
+    """统一配置 cuDNN benchmark 与 TF32，供训练与归因分析共用。"""
+    torch.backends.cudnn.deterministic = deterministic_enable
+    torch.backends.cudnn.benchmark = not deterministic_enable
+    allow_tf32_enable = not deterministic_enable
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision") and hasattr(torch.backends.cudnn, "conv"):
+        precision = "tf32" if allow_tf32_enable else "ieee"
+        torch.backends.cuda.matmul.fp32_precision = precision
+        torch.backends.cudnn.conv.fp32_precision = precision
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32_enable
+        torch.backends.cudnn.allow_tf32 = allow_tf32_enable
+
+
+__all__ = ["configure_cuda_backend", "resolve_amp_dtype", "resolve_device"]

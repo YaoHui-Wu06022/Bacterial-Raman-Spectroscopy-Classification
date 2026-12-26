@@ -24,7 +24,7 @@ from ramanv2.experiments.run_manifest import (
     write_hierarchy_meta,
 )
 from ramanv2.core.input_spec import build_input_spec
-from ramanv2.common.device import resolve_device
+from ramanv2.common.device import configure_cuda_backend, resolve_device
 from ramanv2.common.paths import PROJECT_ROOT, resolve_path
 from ramanv2.experiments.run_context import (
     CHECKPOINT_FILE_NAME,
@@ -219,16 +219,7 @@ def _set_random_seed(seed: int, deterministic_enable: bool) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = deterministic_enable
-    torch.backends.cudnn.benchmark = not deterministic_enable
-    allow_tf32_enable = not deterministic_enable
-    if hasattr(torch.backends.cuda.matmul, "fp32_precision") and hasattr(torch.backends.cudnn, "conv"):
-        precision = "tf32" if allow_tf32_enable else "ieee"
-        torch.backends.cuda.matmul.fp32_precision = precision
-        torch.backends.cudnn.conv.fp32_precision = precision
-    else:
-        torch.backends.cuda.matmul.allow_tf32 = allow_tf32_enable
-        torch.backends.cudnn.allow_tf32 = allow_tf32_enable
+    configure_cuda_backend(deterministic_enable)
 
 
 def _validate_task_samples(train_task: TrainTask) -> None:

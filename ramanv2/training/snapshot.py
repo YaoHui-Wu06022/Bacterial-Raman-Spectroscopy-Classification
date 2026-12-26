@@ -12,11 +12,11 @@ import numpy as np
 from ramanv2.data.arc_data import read_arc_data
 from ramanv2.common.file_ops import create_temporary_path, publish_file
 from ramanv2.common.paths import normalize_relpath
-from ramanv2.experiments.run_context import ExperimentContext
-
-
-TRAIN_ARCHIVE_NAME = "train_data.npz"
-ARCHIVE_VERSION = 3
+from ramanv2.experiments.run_context import (
+    ExperimentContext,
+    TRAIN_ARCHIVE_NAME,
+    TRAIN_ARCHIVE_VERSION,
+)
 
 
 def save_or_validate_train_archive(
@@ -38,7 +38,7 @@ def save_or_validate_train_archive(
         with temporary.open("wb") as stream:
             np.savez_compressed(
                 stream,
-                version=np.asarray(ARCHIVE_VERSION),
+                version=np.asarray(TRAIN_ARCHIVE_VERSION),
                 sample_count=np.asarray(len(paths)),
                 samples=np.asarray(paths, dtype=np.str_),
                 wavenumbers=wavenumbers,
@@ -95,7 +95,7 @@ def _validate_archive(path: Path, paths: list[str]) -> None:
             intensities = archive["intensities"]
     except (KeyError, ValueError, OSError, BadZipFile) as error:
         raise ValueError(f"训练数据快照无效：{path}") from error
-    if version != ARCHIVE_VERSION:
+    if version != TRAIN_ARCHIVE_VERSION:
         raise ValueError(f"训练数据快照版本不兼容：{path}")
     if sample_count != len(paths) or sorted(actual_paths) != sorted(paths):
         raise ValueError(f"训练数据快照与当前切分不一致：{path}")

@@ -175,8 +175,18 @@ def _evaluate_results(run_dir: Path, *, baseline_enable: bool = False):
 
 def _compute_analysis(run_dir: Path, *, umap_enable: bool = False):
     from ramanv2.analysis.interpret import interpret_slot, umap_slot
+    from ramanv2.core.config import AnalysisConfig
 
-    return umap_slot(run_dir) if umap_enable else interpret_slot(run_dir, umap_enable=False)
+    if umap_enable:
+        return umap_slot(run_dir)
+    defaults = AnalysisConfig()
+    return interpret_slot(
+        run_dir,
+        umap_enable=False,
+        ig_amp_enable=defaults.ig_amp_use,
+        ig_steps=defaults.ig_steps,
+        separate_class_plots_enable=defaults.separate_class_plots_use,
+    )
 
 
 _RESULT_SECTIONS = (

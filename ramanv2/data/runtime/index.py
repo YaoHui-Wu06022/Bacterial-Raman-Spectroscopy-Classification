@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
 
+from ramanv2.common.paths import normalize_relpath
 from ramanv2.data.labels import parts_to_key
 from ramanv2.data.arc_data import iter_arc_dirs, load_arc_intensity
 from ramanv2.data.hierarchy_spec import HierarchySpec
@@ -33,9 +35,9 @@ class DatasetIndex:
         self.label_maps_by_level: list[dict[str, int]] = []
         self._scan_samples()
         # 页面预检只需要目录层级和样本数量，避免无谓读取全部光谱数值。
-        self._raw_intensities = (
-            self._load_all_raw_intensities() if load_intensity_enable else {}
-        )
+        self._raw_intensities: dict[Path, np.ndarray] = {}
+        if load_intensity_enable:
+            self.load_missing_raw_intensities()
 
     @property
     def level_names(self) -> list[str]:
@@ -58,6 +60,33 @@ class DatasetIndex:
             level_name: len(self.label_maps_by_level[level_index])
             for level_index, level_name in enumerate(self.head_names)
         }
+
+    def preload_raw_intensities(self, intensities_by_relpath: Mapping[str, np.ndarray]) -> int:
+        """按相对路径批量预填充只读强度缓存，返回命中的样本数。"""
+        matched = 0
+        for sample in self.samples:
+            path = Path(sample)
+            if path in self._raw_intensities:
+                continue
+            values = intensities_by_relpath.get(normalize_relpath(path.relative_to(self.root_dir)))
+            if values is None:
+                continue
+            array = np.asarray(values, dtype=np.float32)
+            if array.flags.writeable:
+                array = array.copy()
+                array.setflags(write=False)
+            self._raw_intensities[path] = array
+            matched += 1
+        return matched
+
+    def load_missing_raw_intensities(self) -> None:
+        """补读尚未缓存的光谱强度文件，并冻结数组避免增强原地修改。"""
+        for sample in self.samples:
+            path = Path(sample)
+            if path not in self._raw_intensities:
+                values = load_arc_intensity(path)
+                values.setflags(write=False)
+                self._raw_intensities[path] = values
 
     def get_raw_intensity(self, index: int) -> np.ndarray:
         """返回指定样本的只读原始强度数组；未预加载时按需读取并缓存。"""
@@ -119,13 +148,3 @@ class DatasetIndex:
         self.samples = np.asarray(samples, dtype=object)
         self.level_labels = np.asarray(labels, dtype=np.int64)
         self.hier_names = np.asarray(hierarchies, dtype=object)
-
-    def _load_all_raw_intensities(self) -> dict[Path, np.ndarray]:
-        """一次性读取全部样本强度，并冻结数组以避免增强原地修改。"""
-        intensities: dict[Path, np.ndarray] = {}
-        for sample in self.samples:
-            path = Path(sample)
-            values = load_arc_intensity(path)
-            values.setflags(write=False)
-            intensities[path] = values
-        return intensities

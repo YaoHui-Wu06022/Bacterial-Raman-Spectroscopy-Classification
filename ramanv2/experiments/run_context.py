@@ -17,6 +17,8 @@ from ramanv2.experiments.snapshot import (
 
 TRAIN_SPLIT_FILE_NAME = "train_split.json"
 VALIDATION_SPLIT_FILE_NAME = "val_split.json"
+TRAIN_ARCHIVE_NAME = "train_data.npz"
+TRAIN_ARCHIVE_VERSION = 3
 HIERARCHY_META_FILE_NAME = "hierarchy_meta.json"
 RUN_LOG_FILE_NAME = "run.log"
 METRICS_LOG_FILE_NAME = "training_metrics.jsonl"

@@ -572,6 +572,11 @@ def render_affine_calibration_page(context: PageContext) -> None:
             }
             if residuals:
                 st.write("残差：" + "；".join(f"{key}={float(value):.3f}" for key, value in residuals.items()))
+            spread = report.get("intra_date_spread_cm-1")
+            if spread is not None:
+                spread_limit = report.get("intra_date_spread_limit_cm-1")
+                limit_text = f"（上限 {float(spread_limit):.2f} cm⁻¹）" if spread_limit is not None else ""
+                st.write(f"同日小球极差（1001.4）：{float(spread):.2f} cm⁻¹{limit_text}")
             st.write(f"有效重复数：{report.get('valid_repeat_count', 0)}")
             if report.get("errors"):
                 st.warning("；".join(str(error) for error in report["errors"]))
