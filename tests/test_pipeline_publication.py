@@ -608,6 +608,47 @@ def test_anomaly_gate_and_scan_allow_shift_only_without_supplement(init_paths):
     assert {folder.folder_key for folder in folders} == {"20240101/A1", "20240101/B1"}
 
 
+def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatch):
+    from ramanv2.data import heterogeneity
+    from ramanv2.pipeline.anomaly_removal import execute_analysis_removal
+
+    spec, state, state_path, _, _ = init_paths
+    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {
+        label: {"genus": "G", "prefix": label} for label in ("A", "B")
+    })
+    key = "20240101/A1"
+    names = [f"cell{i // 2 + 2}_Area01_{i % 2:03}.arc_data" for i in range(20)]
+    for root in (spec.cosmic_dir, spec.shift_dir):
+        for name in names:
+            (root / key / name).write_text("1 2", encoding="utf-8")
+    axis = heterogeneity.expected_wavenumbers(heterogeneity.INPUT_CONFIG)
+    base = np.sin(axis / 15) + np.cos(axis / 25)
+    bump = 3.6 * np.exp(-0.5 * ((axis - 755) / 6) ** 2)
+    preprocess = Mock(side_effect=lambda p, cfg: base + bump if p.name == names[0] else base.copy())
+    monkeypatch.setattr(heterogeneity, "preprocess_sample", preprocess)
+
+    def scan():
+        return heterogeneity.analyze_library(spec.shift_dir, None, mapping, cosmic_folder_keys={key})
+
+    report = scan()
+    assert report.scanned_samples == 21 and report.folders[0].auto_candidate_count == 1
+    (spec.shift_dir / key / names[1]).write_text("1 200", encoding="utf-8")
+    selected = [f"{key}/{names[0]}"]
+    args = spec.cosmic_dir, spec.shift_dir, None, state, state_path
+    with pytest.raises(ValueError, match="重新分析"):
+        execute_analysis_removal(*args, report, selected)
+    refreshed = scan()
+    assert preprocess.call_count == 22
+    result = execute_analysis_removal(*args, refreshed, selected)
+    assert result["shift_removed_count"] == 1
+    archive = spec.dataset_dir / "analysis_delete" / selected[0]
+    assert archive.is_file() and archive.with_suffix(".png").is_file()
+    assert (spec.cosmic_dir / key / names[1]).is_file()
+    assert not (spec.shift_dir / selected[0]).exists()
+    entry = lineage.load_folder_lineage(spec.cosmic_dir)["folders"][key]["files"][names[0]]
+    assert entry["reason"] == "局部异峰"
+
+
 def test_source_suffix_numbering_stays_stable_after_deleting_01(tmp_path):
     hierarchy = HierarchySpec(
         (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),

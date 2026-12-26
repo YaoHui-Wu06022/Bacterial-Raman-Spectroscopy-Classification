@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 import os
 import shutil
@@ -26,6 +27,19 @@ from ramanv2.common.file_ops import create_temporary_path, publish_directories, 
 
 
 MAX_BUILD_WORKERS = 8
+
+ProgressCallback = Callable[[str, int, int], None]
+
+
+def _report_build_progress(
+    progress_callback: ProgressCallback | None,
+    stage: str,
+    done: int,
+    total: int,
+) -> None:
+    """在调用方提供回调时上报阶段名与完成条目数。"""
+    if progress_callback is not None:
+        progress_callback(stage, done, total)
 
 
 def _iter_init_groups(input_dir: Path | str):
@@ -173,6 +187,7 @@ def build_train(
     *,
     hierarchy: HierarchySpec,
     plot_enable: bool = True,
+    progress_callback: ProgressCallback | None = None,
 ):
     """从 init 构建训练集，默认将 train 和 fig_train 一并发布。"""
     config = resolve_build_config(config)
@@ -190,6 +205,9 @@ def build_train(
     try:
         worker_count = _resolve_build_worker_count()
         print(f"- Preprocess workers: {worker_count}")
+        total_spectra = sum(len(filenames) for _, filenames in iter_arc_dirs(input_path))
+        processed_spectra = 0
+        _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
         for relative_dir, leaf_name, physical_samples in _iter_physical_clean_groups(
             profile,
             input_config,
@@ -200,11 +218,15 @@ def build_train(
             target_relative = hierarchy.init_class_relative(relative_dir, leaf_name)
             renamed_samples = _prefix_spectra(leaf_name, physical_samples)
             merged.setdefault(target_relative.as_posix(), []).extend(renamed_samples)
+            processed_spectra += len(physical_samples)
+            _report_build_progress(progress_callback, "预处理光谱", processed_spectra, total_spectra)
 
         built_groups = 0
         plot_groups: list[tuple[tuple[str, ...], np.ndarray, np.ndarray]] = []
-        for relative_text, samples in sorted(merged.items()):
+        merged_items = sorted(merged.items())
+        for write_index, (relative_text, samples) in enumerate(merged_items, 1):
             if len(samples) < config.min_samples_per_class:
+                _report_build_progress(progress_callback, "写出训练集", write_index, len(merged_items))
                 continue
             _write_group(temp_output, Path(relative_text), samples)
             if plot_enable:
@@ -213,6 +235,7 @@ def build_train(
                 spectra = np.vstack([np.asarray(intensities, dtype=np.float64) for _, _, intensities in samples])
                 plot_groups.append((parts, wavenumbers, spectra))
             built_groups += 1
+            _report_build_progress(progress_callback, "写出训练集", write_index, len(merged_items))
 
         if built_groups == 0:
             raise RuntimeError("训练集构建未生成任何类别，拒绝发布空产物")
@@ -221,7 +244,13 @@ def build_train(
             temp_figure = create_temporary_path(figure_path)
             temp_figure.mkdir(parents=True, exist_ok=False)
             staged_dirs[figure_path] = temp_figure
-            render_train_plots(plot_groups, temp_figure, input_config, hierarchy=hierarchy)
+            render_train_plots(
+                plot_groups,
+                temp_figure,
+                input_config,
+                hierarchy=hierarchy,
+                progress_callback=progress_callback,
+            )
         with publish_directories(staged_dirs):
             pass
     finally:
@@ -244,6 +273,7 @@ def build_test(
     test_root: Path | str | None = None,
     *,
     hierarchy: HierarchySpec,
+    progress_callback: ProgressCallback | None = None,
 ):
     """从 profile 专属的 ``<base_dir>/init_test`` 构建独立 test。
 
@@ -265,6 +295,9 @@ def build_test(
     groups_built = 0
     spectra_built = 0
     target_level = hierarchy.level_names[-1]
+    total_spectra = sum(len(filenames) for _, filenames in iter_arc_dirs(input_path))
+    processed_spectra = 0
+    _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
     try:
         for relative_dir, leaf_name, raw_samples in _iter_init_groups(input_path):
             cleaned = _physical_clean_group(
@@ -274,6 +307,8 @@ def build_test(
                 raw_samples,
                 reference_wavenumbers,
             )
+            processed_spectra += len(raw_samples)
+            _report_build_progress(progress_callback, "预处理光谱", processed_spectra, total_spectra)
             if not cleaned:
                 continue
             class_name = hierarchy.resolve_values(leaf_name)[target_level]

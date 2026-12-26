@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from io import BytesIO
 from pathlib import Path
 
 import streamlit as st
@@ -617,7 +618,7 @@ def _save_restore_selection(grid_key: str, page_paths: set[str]) -> None:
 
 
 ANALYSIS_EDITOR_KEY = "analysis_removal_editor"
-ANALYSIS_REPORT_KEY = "analysis_removal_report"
+ANALYSIS_REPORT_KEY = "analysis_removal_report_v3"
 
 
 def _clear_analysis_editor_state() -> None:
@@ -645,8 +646,7 @@ def _run_analysis_removal_analysis(context: PageContext, mapping, gate) -> None:
             )
             status.update(
                 label=(
-                    f"分析完成：{len(report.folders)} 个文件夹 / "
-                    f"{report.sample_count} 条光谱"
+                    f"已扫描 {report.scanned_folders} 个文件夹 / {report.scanned_samples} 条光谱"
                 ),
                 state="complete",
                 expanded=False,
@@ -675,8 +675,8 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
     if not st.checkbox("全库高异常剔除", key="analysis_removal_open"):
         return
     import pandas as pd
-    from ramanv2.data.heterogeneity import AUTO_MIN_SEPARATION, HeterogeneityReport
-    from ramanv2.pipeline.anomaly_removal import check_analysis_gate, execute_analysis_removal
+    from ramanv2.data.heterogeneity import HeterogeneityReport
+    from ramanv2.pipeline.anomaly_removal import check_analysis_gate, execute_analysis_removal, plot_analysis_evidence
 
     try:
         mapping = context.dataset_mapping()
@@ -729,22 +729,21 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
         if report is None:
             return
 
+        st.caption(f"已扫描 {report.scanned_folders} 个文件夹，共 {report.scanned_samples} 条光谱")
         if not report.folders:
-            st.info("未发现符合条件的少数子簇")
+            st.info("未发现需复核的异常谱")
             _render_skipped_spectra(report.errors)
             return
 
         folder_frame = pd.DataFrame(report.folder_records())
         sample_frame = pd.DataFrame(report.sample_records())
         auto_count = int(sample_frame["auto_candidate"].sum())
+        candidates = sample_frame[sample_frame["reason"] != ""]
         metrics = st.columns(3)
         metrics[0].metric("入选文件夹", len(folder_frame))
-        metrics[1].metric("自动候选光谱", auto_count)
+        metrics[1].metric("检出异常谱", auto_count)
         metrics[2].metric("跳过光谱", len(report.errors))
-        st.caption(
-            "入选条件：少数簇占比 ≤ 20% 或去除最远 10% 后离散度比 ≤ 0.70，"
-            f"且两簇质心距离 ≥ {AUTO_MIN_SEPARATION:.2f}"
-        )
+        st.caption("已默认勾选全部检出异常谱（少数样本子簇、局部异峰、成对偏离、整谱偏离），可按需取消后确认归档。")
         _render_skipped_spectra(report.errors)
 
         with st.expander("文件夹级判定", expanded=False):
@@ -769,19 +768,13 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                 width="stretch",
             )
 
-        review_frame = sample_frame[sample_frame["auto_candidate"]].copy()
         show_all = st.checkbox(
-            "显示全部样本（含多数簇样本）",
+            "显示入选文件夹的全部样本",
             value=False,
             key=f"analysis_show_all_{report.generated_at}",
         )
-        if show_all:
-            review_frame = sample_frame.copy()
-        if review_frame.empty:
-            st.info("没有可剔除的少数样本")
-            return
-        review_frame = review_frame.sort_values(
-            ["distance_to_centroid", "auto_candidate"],
+        review_frame = (sample_frame if show_all else candidates).sort_values(
+            ["auto_candidate", "distance_to_centroid"],
             ascending=[False, False],
         )
         editor_frame = pd.DataFrame(
@@ -789,8 +782,10 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                 "剔除": review_frame["auto_candidate"].astype(bool).to_numpy(),
                 "文件夹": review_frame["folder_key"].to_numpy(),
                 "样本": review_frame["file_name"].to_numpy(),
-                "来源": review_frame["source_kind"].to_numpy(),
-                "子簇": review_frame["cluster"].to_numpy(),
+                "判定": review_frame["reason"].to_numpy(),
+                "最大偏差位置 (cm⁻¹)": pd.to_numeric(review_frame["peak_wn"]).round(1).to_numpy(),
+                "偏差 (SNV)": pd.to_numeric(review_frame["peak_delta"]).round(2).to_numpy(),
+                "稳健 Z": pd.to_numeric(review_frame["robust_z"]).round(1).to_numpy(),
                 "到质心": review_frame["distance_to_centroid"].round(3).to_numpy(),
             },
             index=review_frame["sample_id"].to_numpy(),
@@ -811,6 +806,15 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
             for sample_id, remove in zip(edited.index, edited["剔除"].astype(bool))
             if remove
         ]
+        preview_id = st.selectbox(
+            "光谱对照", editor_frame.index.tolist(), index=None, placeholder="选择一条光谱查看对照图",
+            key=f"analysis_preview_{report.generated_at}_{int(show_all)}",
+        )
+        if preview_id:
+            sample = report.samples_by_id[preview_id]
+            image = BytesIO()
+            plot_analysis_evidence(report.folders_by_key[sample.folder_key], sample, image, report.feature_axis)
+            st.image(image.getvalue(), width="stretch")
         selected_frame = sample_frame[sample_frame["sample_id"].isin(selected_ids)]
         cosmic_count = int((selected_frame["source_kind"] == "cosmic").sum())
         extra_count = int((selected_frame["source_kind"] == "extra").sum())
@@ -825,7 +829,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
         confirm = st.checkbox(
             "确认归档并移除选中光谱，init 标记待重建",
             value=False,
-            key=f"analysis_confirm_{report.generated_at}",
+            key=f"analysis_confirm_{report.generated_at}_{int(show_all)}",
         )
         if st.button(
             "执行剔除",

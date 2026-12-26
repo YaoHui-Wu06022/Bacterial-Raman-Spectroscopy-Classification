@@ -641,6 +641,7 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
         f"预处理区间 {input_config.cut_min:g}–{input_config.cut_max:g} cm⁻¹，"
         f"插值网格 {input_config.target_points} 点。"
     )
+    render_flash("processed_build")
     columns = st.columns(2)
     for column, (label, target, source_count) in zip(columns, (
         ("生成训练集", profile.root_train_clean, train_source_count),
@@ -649,15 +650,33 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
         if not column.button(f"{label}（{target}）", key=f"build_processed_{target}", disabled=not source_count, width="stretch"):
             continue
         try:
-            with st.spinner(f"正在{label}…"):
+            with st.status(f"正在{label}…", expanded=True) as status:
+                progress = st.progress(0.0, text="正在扫描源文件夹…")
+
+                def report_progress(stage: str, done: int, total: int) -> None:
+                    """按构建阶段与完成条目数刷新进度条。"""
+                    progress.progress(
+                        progress_ratio(done, total),
+                        text=f"{stage}（{done}/{total}）",
+                    )
+
                 from ramanv2.data.builders.train_test import build_test, build_train
 
                 builder = build_train if target == profile.root_train_clean else build_test
-                builder(profile, base_dir, input_config=input_config, hierarchy=context.hierarchy)
+                builder(
+                    profile,
+                    base_dir,
+                    input_config=input_config,
+                    hierarchy=context.hierarchy,
+                    progress_callback=report_progress,
+                )
+                progress.progress(1.0, text="产物写入完成")
+                status.update(label=f"{label}完成", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_TRAINING)
             count = count_arc_data(base_dir / target, recursive=True)
             extra = f"，已同步更新 {profile.root_train_fig}" if target == profile.root_train_clean else ""
-            st.success(f"已写入 {target}，共 {count} 条光谱{extra}。")
+            set_flash("processed_build", f"已写入 {target}，共 {count} 条光谱{extra}")
+            st.rerun()
         except UI_ACTION_ERRORS as error:
             render_action_error(label, error)
 
@@ -705,15 +724,16 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     test_summary = cached_dataset_summary(str(context.init_test_root.resolve()), version)
     hierarchy_levels = full_summary.get("levels") or []
     class_count = int(hierarchy_levels[-1]["count"]) if hierarchy_levels else 0
-    metrics = st.columns(5)
+    metrics = st.columns(6)
     metrics[0].metric(
         "状态",
         "已生成" if full_init_ready else "待重建" if full_summary["exists"] else "未生成",
     )
     metrics[1].metric("类别数", f"{class_count} 个")
-    metrics[2].metric("来源组数", f"{full_summary['folder_count']} 个")
-    metrics[3].metric("init 光谱", f"{full_summary['file_count']} 条")
-    metrics[4].metric("init_test 光谱", f"{test_summary['file_count']} 条")
+    metrics[2].metric("init 来源组", f"{full_summary['folder_count']} 个")
+    metrics[3].metric("init_test 来源组", f"{test_summary['folder_count']} 个")
+    metrics[4].metric("init 光谱", f"{full_summary['file_count']} 条")
+    metrics[5].metric("init_test 光谱", f"{test_summary['file_count']} 条")
     supplement = full_report.get("supplement") if has_report else None
     if isinstance(supplement, dict) and supplement.get("targets"):
         published = sum(
@@ -789,14 +809,14 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             invalidate_ui_cache(*INVALIDATE_DATASET)
             supplement = report["supplement"]
             supplement_note = (
-                f"已写入 {supplement['folder_count']} 个补充文件夹（{supplement['file_count']} 条光谱）"
+                f"。已写入 {supplement['folder_count']} 个补充文件夹（{supplement['file_count']} 条光谱）"
                 if supplement["folder_count"]
-                else "仅使用 shift_data"
+                else ""
             )
             set_flash(
                 "dataset",
                 f"init 生成完成，共 {report['count']['file_count']} 条光谱，"
-                f"{report['test_folder_count']} 个测试组。{supplement_note}",
+                f"{report['test_folder_count']} 个测试组{supplement_note}",
             )
             st.rerun()
         except UI_ACTION_ERRORS as error:

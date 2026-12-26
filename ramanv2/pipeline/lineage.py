@@ -282,6 +282,7 @@ def record_folder_move(
 def record_analysis_removal(
     data_root: Path | str,
     removed: dict[str, str],
+    reasons: dict[str, str],
 ) -> dict[str, object]:
     """记录分析剔除，保留该谱此前的走向字段。"""
     with _edit_file_records(data_root, removed) as (payload, now, entries):
@@ -292,7 +293,7 @@ def record_analysis_removal(
                 status="analysis_deleted",
                 source_path=normalized,
                 analysis_deleted_path=str(removed[source]).replace("\\", "/"),
-                reason="analysis_subcluster_removal",
+                reason=reasons[source],
                 recorded_at=now,
             )
             entry.pop("deleted_path", None)

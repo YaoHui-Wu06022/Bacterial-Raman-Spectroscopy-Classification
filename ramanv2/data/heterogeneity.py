@@ -1,17 +1,13 @@
 """init 生成前的全库异质性分析。
 
-只识别一种可自动剔除的情形：来源文件夹内部存在一个可分的少数样本子簇。
-同时读取 ``shift_data``（cosmic 来源）及可选补充目录，用与训练一致的
-单谱预处理链得到 SNV 特征，对每个文件夹做 average-linkage 二聚类；只保留
-“少数簇占比 ≤ 20% 或去除最远 10% 后离散度比 ≤ 0.70，且两簇质心分离度 ≥ 0.05”
-的文件夹。本模块只做数值分析，不移动文件、不写流水线状态。
+每个来源夹独立筛查少数子簇、局部异峰、成对偏离和整谱偏离。
+所有检出光谱默认勾选，仅生成分析报告，不移动文件、不写流水线状态。
 """
 
 from __future__ import annotations
 
 import math
 import re
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -23,7 +19,7 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
 from ramanv2.data.arc_data import iter_arc_data_paths, read_arc_data
-from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_supplement_source_dir, parse_folder_prefix
+from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_supplement_source_dir, parse_folder_prefix, parse_training_source
 from ramanv2.common.paths import build_natural_key
 from ramanv2.core.config import DataBuildConfig, InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping
@@ -35,7 +31,7 @@ from ramanv2.spectra.preprocess import preprocess_single_spectrum, smooth_valid_
 
 INPUT_CONFIG = InputConfig()
 BUILD_CONFIG = DataBuildConfig()
-PREPROCESS_WORKERS = 8
+MIN_REVIEW_SAMPLES = 10
 MIN_FOLDER_SAMPLES = 5
 MIN_CLUSTER_SIZE = 3
 N_CLUSTERS = 2
@@ -50,6 +46,9 @@ EXTRA_SOURCE_PREFIX = "extra"
 COSMIC_SOURCE = "cosmic"
 EXTRA_SOURCE = "extra"
 VERDICT_MINORITY = "少数样本子簇"
+LOCAL_PEAK = "局部异峰"
+PAIR_DEVIATION = "成对偏离"
+SPECTRUM_DEVIATION = "整谱偏离"
 
 ProgressCallback = Callable[[str, int, int], None]
 
@@ -88,11 +87,17 @@ class SampleReport:
     cluster: str = "majority"
     distance_to_centroid: float = float("nan")
     auto_candidate: bool = False
+    reason: str = ""
+    robust_z: float | None = None
+    peak_wn: float | None = None
+    peak_delta: float | None = None
+    peer_name: str = ""
+    source_version: tuple[Path, int, int, int] | None = None
 
 
 @dataclass
 class FolderReport:
-    """单个入选文件夹的夹内结构；只保存少数样本子簇成立的结果。"""
+    """单个入选夹的二聚类统计与逐谱复核结果。"""
 
     folder_key: str
     date_name: str
@@ -106,16 +111,13 @@ class FolderReport:
     dispersion_ratio: float
     minority_count: int
     minority_fraction: float
-    cluster_separation: float
+    cluster_separation: float | None
+    source_names: tuple[str, ...]
     bands: tuple[tuple[float, float, float], ...] = ()
     majority_mean: np.ndarray | None = None
     majority_low: np.ndarray | None = None
     majority_high: np.ndarray | None = None
     samples: tuple[SampleReport, ...] = field(default_factory=tuple)
-
-    @property
-    def verdict(self) -> str:
-        return VERDICT_MINORITY
 
     @property
     def auto_candidate_count(self) -> int:
@@ -124,16 +126,14 @@ class FolderReport:
 
 @dataclass(frozen=True)
 class HeterogeneityReport:
-    """全库分析结果；只包含少数样本子簇成立的文件夹。"""
+    """全库分析结果；只保留有候选或需复核的文件夹。"""
 
     folders: tuple[FolderReport, ...]
     generated_at: str
     errors: tuple[str, ...] = ()
+    scanned_folders: int = 0
+    scanned_samples: int = 0
     feature_axis: np.ndarray = field(default_factory=lambda: expected_wavenumbers(INPUT_CONFIG))
-
-    @property
-    def sample_count(self) -> int:
-        return sum(folder.n_samples for folder in self.folders)
 
     @property
     def folders_by_key(self) -> dict[str, FolderReport]:
@@ -179,6 +179,11 @@ class HeterogeneityReport:
                 "cluster": sample.cluster,
                 "distance_to_centroid": sample.distance_to_centroid,
                 "auto_candidate": sample.auto_candidate,
+                "reason": sample.reason,
+                "robust_z": sample.robust_z,
+                "peak_wn": sample.peak_wn,
+                "peak_delta": sample.peak_delta,
+                "peer_name": sample.peer_name,
             }
             for folder in self.folders
             for sample in folder.samples
@@ -319,14 +324,20 @@ def preprocess_sample(path: Path, input_config: InputConfig = INPUT_CONFIG) -> n
     return normalize_spectrum(smooth, "snv").astype(np.float32)
 
 
-def _preprocess_guarded(path: Path, input_config: InputConfig) -> tuple[np.ndarray | None, str | None]:
-    try:
-        features = preprocess_sample(path, input_config)
-    except (OSError, ValueError, RuntimeError, TypeError) as error:
-        return None, f"{path}: {error}"
-    if features is None:
-        return None, f"{path}: 预处理后没有有效数据"
-    return features, None
+def spectrum_version(path: Path) -> tuple[Path, int, int, int]:
+    """特征复用及归档前校验共用同一文件标识。"""
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+@lru_cache(maxsize=16384)
+def _cached_features(version: tuple[Path, int, int, int], input_config: InputConfig) -> np.ndarray:
+    """只缓存成功的只读特征，文件替换、修改或输入规格变化时重算。"""
+    features = preprocess_sample(version[0], input_config)
+    if features is None or not np.isfinite(features).all() or not features.any():
+        raise ValueError("预处理后没有有效数据")
+    features.setflags(write=False)
+    return features
 
 
 def _build_samples(
@@ -339,22 +350,17 @@ def _build_samples(
         for folder in folders
         for file_name in folder.file_names
     ]
-    results: list[tuple[np.ndarray | None, str | None]] = [None] * len(jobs)  # type: ignore[list-item]
-    with ThreadPoolExecutor(max_workers=PREPROCESS_WORKERS) as executor:
-        futures = {
-            executor.submit(_preprocess_guarded, folder.source_dir / file_name, input_config): index
-            for index, (folder, file_name) in enumerate(jobs)
-        }
-        for done, (future, index) in enumerate(futures.items(), start=1):
-            results[index] = future.result()
-            if progress_callback is not None and done % 50 == 0:
-                progress_callback("预处理光谱", done, len(jobs))
-
     samples: list[SampleReport] = []
     errors: list[str] = []
-    for (folder, file_name), (features, error) in zip(jobs, results):
-        if error is not None or features is None:
-            errors.append(error or f"{folder.folder_key}/{file_name}: 预处理失败")
+    for index, (folder, file_name) in enumerate(jobs):
+        if progress_callback is not None and index % 100 == 0:
+            progress_callback("预处理光谱", index, len(jobs))
+        path = folder.source_dir / file_name
+        try:
+            version = spectrum_version(path)
+            features = _cached_features(version, input_config)
+        except (OSError, ValueError, RuntimeError, TypeError) as error:
+            errors.append(f"{path}: {error}")
             continue
         samples.append(
             SampleReport(
@@ -367,6 +373,7 @@ def _build_samples(
                 genus=folder.genus,
                 file_name=file_name,
                 features=features,
+                source_version=version,
             )
         )
     if progress_callback is not None:
@@ -455,13 +462,75 @@ def _is_minority_subcluster(
     return math.isfinite(cluster_separation) and cluster_separation >= AUTO_MIN_SEPARATION
 
 
+def _review_spectra(
+    samples: list[SampleReport],
+    features: np.ndarray,
+    pairwise: np.ndarray,
+    axis: np.ndarray,
+    segment_bounds: tuple[tuple[int, int], ...],
+) -> None:
+    """补充单谱、成对与局部异峰判定；所有命中的异常谱都会默认勾选。"""
+    if len(samples) < MIN_REVIEW_SAMPLES:
+        return
+    reference = np.median(features, axis=0)
+    residual = features - reference
+    distances = 1.0 - _normalize_rows(features) @ _normalize_rows(reference[None, :])[0]
+    median = np.median(distances)
+    scale = max(1.4826 * np.median(np.abs(distances - median)), 1e-6)
+    scores = (distances - median) / scale
+    peaks = np.argmax(np.abs(residual), axis=1)
+    cells: dict[tuple[str, str], list[int]] = {}
+    for i, sample in enumerate(samples):
+        cell = parse_training_source(sample.file_name)
+        cells.setdefault(cell, []).append(i)
+        peak = peaks[i]
+        sample.peak_wn = float(axis[peak])
+        sample.peak_delta = float(residual[i, peak])
+        sample.robust_z = float(scores[i])
+        if distances[i] >= 0.05 and scores[i] >= 8 and not sample.reason:
+            sample.reason = SPECTRUM_DEVIATION
+
+    for indices in cells.values():
+        if len(indices) != 2:
+            continue
+        left, right = indices
+        samples[left].peer_name = samples[right].file_name
+        samples[right].peer_name = samples[left].file_name
+        if (
+            pairwise[left, right] <= 0.03
+            and min(scores[indices]) >= 5
+            and min(distances[indices]) >= 0.05
+        ):
+            if not any(samples[i].reason == VERDICT_MINORITY for i in indices):
+                for i in indices:
+                    samples[i].reason = PAIR_DEVIATION
+            continue
+        for i, j in ((left, right), (right, left)):
+            sample = samples[i]
+            if scores[i] < 2.5 or distances[i] < 0.01 or scores[j] > 3 or distances[j] > 0.6 * distances[i]:
+                continue
+            peak = peaks[i]
+            amplitude = abs(residual[i, peak])
+            if amplitude < 1.7 or abs(residual[j, peak]) > amplitude / 4:
+                continue
+            # 限制到异常峰所在有效段，避免把坏段两侧的起伏合并成一个峰。
+            start, stop = next((a, b) for a, b in segment_bounds if a <= peak < b)
+            window = np.abs(axis[start:stop] - axis[peak]) <= 14
+            energy = np.square(residual[i])
+            fraction = energy[start:stop][window].sum() / energy.sum()
+            # 残差集中在一处时，单个窄峰也可能只造成很小的整谱距离。
+            strong_peak = scores[i] >= 4 and distances[i] >= 0.025 and amplitude >= 2
+            if fraction >= 0.40 or (strong_peak and fraction >= 0.25):
+                sample.reason = LOCAL_PEAK
+
+
 def _analyze_folder_structure(
     folder: AnalysisFolder,
     samples: list[SampleReport],
     feature_axis: np.ndarray,
     segment_bounds: tuple[tuple[int, int], ...],
 ) -> FolderReport | None:
-    """分析单个文件夹；少数样本子簇不成立时返回 None。"""
+    """保留独立的子簇判定，补充单谱和成对复核，合并同一条谱的提示。"""
     if len(samples) < MIN_FOLDER_SAMPLES:
         return None
 
@@ -486,33 +555,32 @@ def _analyze_folder_structure(
     )
 
     labels = _split_clusters(pairwise, distance_to_centroid)
-    if labels.max() == 0:
-        return None
     minority_count = int(labels.sum())
-    minority_fraction = float(minority_count / count)
-    majority_centroid = features[labels == 0].mean(axis=0)
-    minority_centroid = features[labels == 1].mean(axis=0)
-    cluster_separation = 1.0 - float(
-        np.dot(
-            _normalize_rows(minority_centroid.reshape(1, -1)).ravel(),
-            _normalize_rows(majority_centroid.reshape(1, -1)).ravel(),
-        )
-    )
-    if not _is_minority_subcluster(
-        minority_count,
-        minority_fraction,
-        dispersion_ratio,
-        cluster_separation,
-    ):
+    minority_fraction = minority_count / count
+    cluster_separation = None
+    bands = ()
+    if minority_count:
+        majority = features[labels == 0].mean(axis=0)
+        minority = features[labels == 1].mean(axis=0)
+        a, b = _normalize_rows(np.stack([majority, minority]))
+        cluster_separation = float(1 - a @ b)
+        if _is_minority_subcluster(minority_count, minority_fraction, dispersion_ratio, cluster_separation):
+            difference = minority - majority
+            top_index = np.argsort(-np.abs(difference))[: max(TOP_BANDS * 3, 12)]
+            bands = _merge_top_bands(top_index, feature_axis, difference, segment_bounds)
+            for i in np.flatnonzero(labels):
+                samples[i].reason = VERDICT_MINORITY
+
+    for i, sample in enumerate(samples):
+        sample.cluster = "minority" if labels[i] else "majority"
+        sample.distance_to_centroid = float(distance_to_centroid[i])
+    _review_spectra(samples, features, pairwise, feature_axis, segment_bounds)
+    for sample in samples:
+        sample.auto_candidate = bool(sample.reason)
+    normal = np.array([not sample.reason for sample in samples])
+    if normal.all():
         return None
-
-    for index, sample in enumerate(samples):
-        sample.cluster = "minority" if labels[index] == 1 else "majority"
-        sample.distance_to_centroid = float(distance_to_centroid[index])
-        sample.auto_candidate = sample.cluster == "minority"
-
-    difference = minority_centroid - majority_centroid
-    top_index = np.argsort(-np.abs(difference))[: max(TOP_BANDS * 3, 12)]
+    reference = features[normal] if normal.sum() >= MIN_CLUSTER_SIZE else features[labels == 0]
     return FolderReport(
         folder_key=folder.folder_key,
         date_name=folder.date_name,
@@ -527,10 +595,11 @@ def _analyze_folder_structure(
         minority_count=minority_count,
         minority_fraction=minority_fraction,
         cluster_separation=cluster_separation,
-        bands=_merge_top_bands(top_index, feature_axis, difference, segment_bounds),
-        majority_mean=features[labels == 0].mean(axis=0),
-        majority_low=np.percentile(features[labels == 0], 25, axis=0),
-        majority_high=np.percentile(features[labels == 0], 75, axis=0),
+        source_names=folder.file_names,
+        bands=bands,
+        majority_mean=reference.mean(axis=0),
+        majority_low=np.percentile(reference, 25, axis=0),
+        majority_high=np.percentile(reference, 75, axis=0),
         samples=tuple(samples),
     )
 
@@ -545,7 +614,7 @@ def analyze_library(
     progress_callback: ProgressCallback | None = None,
     input_config: InputConfig = INPUT_CONFIG,
 ) -> HeterogeneityReport:
-    """扫描、预处理并分析全库；只返回少数样本子簇成立的文件夹。"""
+    """扫描并分析全库，区分实际扫描量与入选文件夹。"""
     if progress_callback is not None:
         progress_callback("扫描来源文件夹", 0, 1)
     folders = scan_analysis_folders(
@@ -582,6 +651,8 @@ def analyze_library(
         folders=tuple(folder_reports),
         generated_at=datetime.now(timezone.utc).isoformat(),
         errors=tuple(errors),
+        scanned_folders=len(folders),
+        scanned_samples=len(samples) + len(errors),
         feature_axis=feature_axis,
     )
 
@@ -597,4 +668,5 @@ __all__ = [
     "analyze_library",
     "preprocess_sample",
     "scan_analysis_folders",
+    "spectrum_version",
 ]

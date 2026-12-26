@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -225,6 +225,7 @@ def render_train_plots(
     input_config: InputConfig,
     *,
     hierarchy: HierarchySpec | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> tuple[int, int, int]:
     """在调用方指定的目录绘制类别及总览图，发布由调用方负责。"""
     from matplotlib import pyplot as plt
@@ -255,6 +256,8 @@ def render_train_plots(
             _append_group(class_groups, parts, wavenumbers, spectra)
             if len(parts) == 2:
                 _append_group(parent_groups, (parts[0],), wavenumbers, spectra)
+            if progress_callback is not None:
+                progress_callback("生成训练审图", leaf_count, len(groups))
         summary_root = figure_dir / "_summary"
         if parent_groups:
             parent_dir = summary_root / "parent"

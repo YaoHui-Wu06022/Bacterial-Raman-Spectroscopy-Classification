@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Callable
 
-import matplotlib
-
-matplotlib.use("Agg", force=True)
-from matplotlib import pyplot as plt
 import numpy as np
 
 from ramanv2.data.heterogeneity import (
@@ -18,10 +15,13 @@ from ramanv2.data.heterogeneity import (
     FolderReport,
     HeterogeneityReport,
     SampleReport,
+    VERDICT_MINORITY,
+    spectrum_version,
 )
 from ramanv2.data.arc_data import iter_arc_data_paths
 from ramanv2.data.naming import ANALYSIS_DELETE_RELATIVE, BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
+from ramanv2.common.plotting import load_pyplot
 from ramanv2.common.file_ops import (
     append_json_line,
     move_files,
@@ -46,7 +46,6 @@ from ramanv2.pipeline.supplement import scan_supplement_plan
 
 
 ANALYSIS_REMOVAL_LOG_NAME = "analysis_removal_log.jsonl"
-ANALYSIS_REMOVAL_REASON = "analysis_subcluster_removal"
 ProgressCallback = Callable[[str, int, int], None]
 
 
@@ -218,10 +217,19 @@ def build_removal_targets(
             )
     if not targets:
         raise ValueError("没有选中任何样本")
+    checked_folders = set()
     for target in targets:
         for source in (target.cosmic_source, target.shift_source, target.extra_source):
             if source is not None and not source.is_file():
                 raise FileNotFoundError(f"源文件不存在：{source}")
+        if target.folder.folder_key not in checked_folders:
+            source_dir = (target.shift_source or target.extra_source).parent
+            if _arc_data_names(source_dir) != set(target.folder.source_names):
+                raise ValueError(f"{target.folder.folder_key} 光谱清单已变化，请重新分析")
+            for sample in target.folder.samples:
+                if sample.source_version != spectrum_version(source_dir / sample.file_name):
+                    raise ValueError(f"{target.folder.folder_key} 数据已变化，请重新分析")
+            checked_folders.add(target.folder.folder_key)
         if target.archive_path.exists():
             raise FileExistsError(f"归档目标已存在：{target.archive_path}")
         figure_path = target.archive_path.with_suffix(".png")
@@ -241,13 +249,13 @@ def _insert_axis_gap(
     return axis_with_gap, np.insert(values, gaps, np.nan, axis=-1)
 
 
-def _plot_evidence(
+def plot_analysis_evidence(
     folder: FolderReport,
     sample: SampleReport,
-    output_path: Path,
+    output_path: Path | BytesIO,
     feature_axis: np.ndarray,
 ) -> None:
-    """上图为多数样本均值与 IQR 对照，下图为该样本的差值谱。"""
+    """页面预览与归档共用同一份对照图，成对测量同时展示另一条谱。"""
     if folder.majority_mean is None or folder.majority_low is None or folder.majority_high is None:
         raise ValueError(f"{sample.sample_id} 缺少多数样本统计")
     x_axis, majority_curves = _insert_axis_gap(
@@ -260,6 +268,7 @@ def _plot_evidence(
         sample.features - folder.majority_mean,
     )
 
+    plt = load_pyplot()
     figure, (top_axis, bottom_axis) = plt.subplots(
         2,
         1,
@@ -280,32 +289,41 @@ def _plot_evidence(
         majority_curves[0],
         color="#2b6cb0",
         linewidth=1.1,
-        label="majority mean, IQR shaded",
+        label="reference mean, IQR shaded",
     )
+    if sample.peer_name:
+        peer = next(s for s in folder.samples if s.file_name == sample.peer_name)
+        _, peer_curve = _insert_axis_gap(feature_axis, peer.features)
+        top_axis.plot(x_axis, peer_curve, color="#008580", linewidth=1, label=peer.file_name)
     top_axis.plot(x_axis, sample_curve, color="#c53030", linewidth=1.1, label="sample")
     top_axis.set_ylabel("SNV intensity", fontsize=8)
     top_axis.set_title(
-        f"{folder.folder_key} | {sample.file_name} | {folder.verdict}",
+        f"{folder.folder_key} | {sample.file_name} | {sample.reason or '人工选择'}",
         fontsize=10,
     )
     top_axis.legend(fontsize=7, frameon=False, loc="upper right")
     top_axis.tick_params(labelsize=7)
 
-    limit = float(np.percentile(np.abs(sample.features - folder.majority_mean), 99.5))
+    limit = float(np.max(np.abs(sample.features - folder.majority_mean)))
     limit = max(limit * 1.15, 1e-6)
-    for low, high, _ in folder.bands:
-        bottom_axis.axvspan(low, high, color="#f6ad55", alpha=0.35, linewidth=0)
+    if sample.reason == VERDICT_MINORITY:
+        for low, high, _ in folder.bands:
+            bottom_axis.axvspan(low, high, color="#f6ad55", alpha=0.35, linewidth=0)
+    elif sample.peak_wn is not None:
+        bottom_axis.axvline(sample.peak_wn, color="#d97706", linestyle="--", linewidth=1)
     bottom_axis.plot(x_axis, difference_curve, color="#2d3748", linewidth=1.0)
     bottom_axis.axhline(0.0, color="#a0aec0", linewidth=0.8, linestyle="--")
     bottom_axis.set_ylim(-limit, limit)
     bottom_axis.set_xlim(float(feature_axis.min()), float(feature_axis.max()))
     bottom_axis.set_xlabel("Raman shift (cm$^{-1}$)", fontsize=8)
-    bottom_axis.set_ylabel("sample - majority", fontsize=8)
+    bottom_axis.set_ylabel("sample - reference", fontsize=8)
     bottom_axis.tick_params(labelsize=7)
 
-    figure.tight_layout()
-    figure.savefig(output_path, dpi=170, bbox_inches="tight")
-    plt.close(figure)
+    try:
+        figure.tight_layout()
+        figure.savefig(output_path, format="png", dpi=170, bbox_inches="tight")
+    finally:
+        plt.close(figure)
 
 
 def execute_analysis_removal(
@@ -368,7 +386,7 @@ def execute_analysis_removal(
             progress_callback("写入证据图", 0, total)
         for index, target in enumerate(targets, start=1):
             figure_path = target.archive_path.with_suffix(".png")
-            _plot_evidence(target.folder, target.sample, figure_path, report.feature_axis)
+            plot_analysis_evidence(target.folder, target.sample, figure_path, report.feature_axis)
             if progress_callback is not None:
                 progress_callback("写入证据图", index, total)
 
@@ -387,8 +405,12 @@ def execute_analysis_removal(
             for target in targets
             if target.cosmic_source is not None
         }
+        reasons = {
+            target.sample.sample_id: target.sample.reason or "人工选择"
+            for target in targets if target.cosmic_source is not None
+        }
         if cosmic_removed:
-            record_analysis_removal(root, cosmic_removed)
+            record_analysis_removal(root, cosmic_removed, reasons)
         dates = sorted(
             {
                 target.sample.date_name
@@ -420,7 +442,7 @@ def execute_analysis_removal(
             "operation": "analysis_anomaly_removal",
             "paths": commit_paths,
             "extra_paths": extra_paths,
-            "reasons": {path: [ANALYSIS_REMOVAL_REASON] for path in commit_paths},
+            "reasons": {path: [reasons[path]] for path in commit_paths},
             "derived_removed": {
                 "shift_data": removed_shifts,
                 "extra_data": len(extra_paths),
@@ -431,7 +453,7 @@ def execute_analysis_removal(
         removal_payload = {
             "committed_at": timestamp,
             "operation": "analysis_anomaly_removal",
-            "reason": ANALYSIS_REMOVAL_REASON,
+            "reason": "analysis_anomaly_removal",
             "sample_count": total,
             "cosmic_count": len(commit_paths),
             "extra_count": len(extra_paths),
@@ -441,7 +463,12 @@ def execute_analysis_removal(
                     "sample_id": target.sample.sample_id,
                     "source_kind": target.sample.source_kind,
                     "archive_path": target.archive_path.relative_to(root.parent).as_posix(),
-                    "verdict": target.folder.verdict,
+                    "verdict": target.sample.reason or "人工选择",
+                    "auto_candidate": target.sample.auto_candidate,
+                    "robust_z": target.sample.robust_z,
+                    "peak_wn": target.sample.peak_wn,
+                    "peak_delta": target.sample.peak_delta,
+                    "peer_name": target.sample.peer_name,
                     "cluster": target.sample.cluster,
                     "cluster_separation": target.folder.cluster_separation,
                 }
@@ -471,4 +498,5 @@ __all__ = [
     "build_removal_targets",
     "check_analysis_gate",
     "execute_analysis_removal",
+    "plot_analysis_evidence",
 ]
