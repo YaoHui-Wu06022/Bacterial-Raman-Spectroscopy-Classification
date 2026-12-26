@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from ramanv2.data.naming import parse_training_source
 from ramanv2.experiments.split import load_split_files, save_split_files
 
 
@@ -57,29 +58,39 @@ def build_split_indices(
     train_ratio: float,
     seed: int,
 ) -> tuple[list[int], list[int]]:
-    """按最细类别随机切分，返回按原始索引排序的训练与验证样本。"""
+    """按最细类别与来源文件夹分层，并在来源内按测量编号（cell）成组随机切分。
+
+    无来源前缀时以所在目录为来源，仍将同一 cell 的重复谱分到同一侧。
+    来源内每个测量编号都唯一时，等价于按单谱切分。仅有一个编号时全部进训练集，
+    其余按编号数和训练比例取整，两侧至少各保留一个编号。
+    """
     lowest_level = dataset.level_names[-1]
     random_state = np.random.RandomState(int(seed))
     train_ratio = float(train_ratio)
-    indices_by_group: dict[Any, list[int]] = {}
+    measurements_by_source: dict[tuple[Any, str], dict[str, list[int]]] = {}
     for index in range(len(dataset)):
-        group_key = dataset.get_level_key(index, lowest_level)
-        if group_key is None:
+        class_key = dataset.get_level_key(index, lowest_level)
+        if class_key is None:
             raise ValueError(f"样本缺少 {lowest_level} 类别：{dataset.samples[index]}")
-        indices_by_group.setdefault(group_key, []).append(index)
+        source, measurement = parse_training_source(dataset.samples[index])
+        measurements_by_source.setdefault((class_key, source), {}).setdefault(
+            measurement, []
+        ).append(index)
 
     train_indices: list[int] = []
     val_indices: list[int] = []
-    for indices in indices_by_group.values():
-        group_indices = np.array(indices)
-        random_state.shuffle(group_indices)
-        if len(group_indices) == 1:
-            train_indices.append(group_indices[0])
+    for measurements in measurements_by_source.values():
+        measurement_groups = list(measurements.values())
+        if len(measurement_groups) == 1:
+            train_indices.extend(measurement_groups[0])
             continue
-        train_count = max(1, int(len(group_indices) * train_ratio))
-        train_count = min(train_count, len(group_indices) - 1)
-        train_indices.extend(group_indices[:train_count])
-        val_indices.extend(group_indices[train_count:])
+        order = random_state.permutation(len(measurement_groups))
+        train_count = max(1, int(round(len(measurement_groups) * train_ratio)))
+        train_count = min(train_count, len(measurement_groups) - 1)
+        for group_pos in order[:train_count]:
+            train_indices.extend(measurement_groups[group_pos])
+        for group_pos in order[train_count:]:
+            val_indices.extend(measurement_groups[group_pos])
     return sorted(map(int, train_indices)), sorted(map(int, val_indices))
 
 
