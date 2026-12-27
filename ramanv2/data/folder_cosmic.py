@@ -59,6 +59,10 @@ def _validate_options(options: FolderCosmicOptions) -> None:
         raise ValueError("cosmic_removal.reference_smooth_window 必须至少为 3")
     if options.local_window < 3:
         raise ValueError("cosmic_removal.local_window 必须至少为 3")
+    if options.plateau_run_max < 1 or options.neighbor_points < 1:
+        raise ValueError("平台宽度上限与插值邻点数必须为正")
+    if not 1 < options.plateau_outside_ratio <= options.plateau_inside_ratio:
+        raise ValueError("平台外侧比值须大于 1 且不超过内侧比值")
     if options.max_iterations < 1:
         raise ValueError("cosmic_removal.max_iterations 必须至少为 1")
     if options.min_spectra < 2:
@@ -122,7 +126,7 @@ def clean_spectrum_folder(
     max_z = float(max((stat.max_z for stat in result.stats), default=0.0))
     file_rows = []
     for name, stat in zip(folder.names, result.stats):
-        if not stat.removed_points and not stat.edge_skipped_runs:
+        if not stat.removed_points and not stat.edge_skipped_runs and not stat.residual_ranges:
             continue
         file_rows.append({
             "name": name,
@@ -132,6 +136,7 @@ def clean_spectrum_folder(
             "guard_repaired_points": stat.guard_repaired_points,
             "max_z": float(stat.max_z),
             "edge_skipped_runs": int(stat.edge_skipped_runs),
+            "residual_ranges": ", ".join(f"{a}–{b}" for a, b in stat.residual_ranges),
         })
     reference = result.reference
     report = {
@@ -145,6 +150,7 @@ def clean_spectrum_folder(
         "removed_runs": removed_runs,
         "plateau_runs": plateau_runs,
         "guard_repaired_points": sum(stat.guard_repaired_points for stat in result.stats),
+        "residual_runs": sum(len(stat.residual_ranges) for stat in result.stats),
         "removed_spectra": removed_spectra,
         "max_z": max_z,
         "guard_peak_count": int(reference.guard_mask.sum()) if reference is not None else 0,
@@ -170,6 +176,7 @@ def build_bead_folder_report(folder: SpectrumFolder) -> dict:
         "removed_runs": 0,
         "plateau_runs": 0,
         "guard_repaired_points": 0,
+        "residual_runs": 0,
         "removed_spectra": 0,
         "max_z": 0.0,
         "guard_peak_count": 0,

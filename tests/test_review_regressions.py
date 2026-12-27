@@ -47,7 +47,7 @@ def test_cosmic_guard_repairs_isolated_outliers_and_preserves_peak_shape():
     background[:, 49:52] = [130, 160, 130]
     background[0] *= 1.5
     background[1, 50] = 210
-    background[3, 48:52] = 600  # 四点宽的整段抬高不能截成三点补检
+    background[3, 36:65] = 600  # 超宽异常不能沿保护峰切成两段分别修复
     spectra = background.copy()
     spectra[0, 50] += 2000
     spectra[2, 49:52] += 900
@@ -58,6 +58,29 @@ def test_cosmic_guard_repairs_isolated_outliers_and_preserves_peak_shape():
     assert result.stats[2].removed_points == 3
     assert sum(stat.guard_repaired_points for stat in result.stats) == 4
     assert spectra[0, 50] == 2240
+    assert result.stats[3].residual_ranges == ((36, 64),)
+
+
+def test_cosmic_wide_runs_preserve_real_peaks_and_reject_dirty_anchors():
+    background = np.full((12, 150), 100.0)
+    background[:, 73:78] = [115, 140, 175, 140, 115]
+    background[1] *= 1.3
+    spectra = background.copy()
+    spectra[0, 20:40] += 180
+    spectra[1, 68:84] += 300
+    spectra[2, 20:24] += 35
+    spectra[2, 24:32] += 250
+    spectra[2, 32:36] += 35
+    spectra[3, :12] += 300  # 无左侧锚点，仅标记
+    spectra[4, 67:83] += 45  # 正常幅度差异不应被模板覆盖
+    spectra[5, -6:] += 300  # 短段仍可利用干净的单侧邻点
+    result = remove_folder_cosmic_rays(spectra, FolderCosmicOptions())
+    np.testing.assert_allclose(result.cleaned[:3], background[:3])
+    np.testing.assert_allclose(result.cleaned[3:5], spectra[3:5])
+    np.testing.assert_allclose(result.cleaned[5:], background[5:])
+    assert result.stats[1].guard_repaired_points == 16
+    assert result.stats[3].residual_ranges == ((0, 11),)
+    assert not result.stats[4].residual_ranges
 
 
 def test_asls_default_config_and_dc_invariance(monkeypatch):

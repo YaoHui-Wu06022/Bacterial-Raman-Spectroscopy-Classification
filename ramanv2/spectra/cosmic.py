@@ -10,10 +10,7 @@ from ramanv2.spectra.filters import median_filter_1d
 
 
 _EPS = 1e-9
-# 平台段外侧比值使用固定 3 点，与已验证的批处理脚本一致。
-_PLATEAU_OUTSIDE_POINTS = 3
 _GUARD_REPAIR_WINDOW = 6
-_GUARD_REPAIR_MAX_WIDTH = 3
 _GUARD_REPAIR_RATIO = 1.6
 _GUARD_REPAIR_Z = 12.0
 
@@ -28,7 +25,7 @@ class FolderCosmicOptions:
     guard_mad_factor: float = 3.0
     guard_ptp_fraction: float = 0.03
     plateau_z_threshold: float = 6.0
-    plateau_run_max: int = 8
+    plateau_run_max: int = 24
     plateau_inside_ratio: float = 1.5
     plateau_outside_ratio: float = 1.25
     run_gap: int = 1
@@ -62,6 +59,7 @@ class SpectrumCosmicStats:
     max_z: float = 0.0
     iterations: int = 0
     edge_skipped_runs: int = 0
+    residual_ranges: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -150,23 +148,39 @@ def _run_neighbors(values, start: int, stop: int, width: int):
     return values[max(start - width, 0):start], values[stop + 1:stop + 1 + width]
 
 
-def _fill_run(values, start: int, stop: int, neighbor_points: int) -> bool:
-    """用两侧中值线性插值替换一段；无可用邻点时返回 True 表示跳过。"""
-    count = stop - start + 1
-    left, right = _run_neighbors(values, start, stop, neighbor_points)
-    if left.size and right.size:
-        values[start:stop + 1] = np.linspace(
-            float(np.median(left)),
-            float(np.median(right)),
-            count + 2,
-        )[1:-1]
+def _compute_plateau_signal(values, reference, options):
+    """返回跨谱相对强度、稳健 z 分数以及同时满足两项阈值的核心点。"""
+    base = float(np.median(values))
+    if base <= _EPS:
+        return None
+    normalized = values / base
+    ratio = normalized / np.maximum(reference.normalized_median, _EPS)
+    z = (normalized - reference.normalized_median) / reference.normalized_mad
+    core = (z > options.plateau_z_threshold) & (ratio >= options.plateau_inside_ratio)
+    return ratio, z, core
+
+
+def _fill_run(values, start, stop, anchors, width, template=None, *, edge_enable=False) -> bool:
+    """仅短段允许单侧补边，跨保护峰时用两侧干净邻点估计参考谱缩放系数。"""
+    left, right = _run_neighbors(anchors, start, stop, width)
+    left = left[np.isfinite(left)]
+    right = right[np.isfinite(right)]
+    if edge_enable and (start == 0 or stop == values.size - 1):
+        side = left if left.size else right
+        if not side.size:
+            return False
+        values[start:stop + 1] = np.median(side)
+        return True
+    if min(left.size, right.size) < (3 if template is not None else 1):
         return False
-    if left.size:
-        values[start:stop + 1] = float(np.median(left))
-        return False
-    if right.size:
-        values[start:stop + 1] = float(np.median(right))
-        return False
+    band = slice(start, stop + 1)
+    if template is None:
+        fill = np.linspace(np.median(left), np.median(right), stop - start + 3)[1:-1]
+    else:
+        fill = np.median(np.concatenate((left, right))) * template[band]
+        if np.any(fill <= 0) or not np.any(values[band] > _GUARD_REPAIR_RATIO * fill):
+            return False
+    values[band] = fill
     return True
 
 
@@ -199,96 +213,83 @@ def _remove_candidate_runs(
 ) -> SpectrumCosmicStats:
     """原位修复异常段。两种检测共用保护区、插值和停止条件。"""
     guard = reference.guard_mask
-    guarded_hit = np.zeros(cleaned.shape, dtype=bool)
-    removed_points = removed_runs = edge_skipped = iterations = 0
+    guarded_hit = np.zeros_like(guard)
+    removed_points = removed_runs = edge_skipped = iterations = repaired = 0
     max_z = 0.0
 
     for _ in range(int(options.max_iterations)):
         if plateau_enable:
-            base = float(np.median(cleaned))
-            if base <= _EPS:
+            signal = _compute_plateau_signal(cleaned, reference, options)
+            if signal is None:
                 break
-            normalized = cleaned / base
-            z = (normalized - reference.normalized_median) / np.maximum(reference.normalized_mad, _EPS)
+            ratio, z, core = signal
             above = z > options.plateau_z_threshold
+            # 跨谱高值作核心，沿两侧延伸至回落。先确定全宽，再判断是否跨越保护峰。
+            if not core.any():
+                break
+            candidates = (above & (ratio > 1.0)) | (ratio > options.plateau_outside_ratio)
+            runs = collect_candidate_runs(candidates, gap=options.run_gap, blocked_mask=guard & ~candidates)
+            anchors = np.where(candidates, np.nan, cleaned)
         else:
             local = median_filter_1d(cleaned, options.local_window, dtype=np.float64)
             z = compute_robust_z(cleaned - local)
             if z is None:
                 break
             above = z > options.z_threshold
+            runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard)
+            anchors = cleaned
 
         guarded_hit |= above & guard
-        runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard)
         if not runs:
             break
-        if plateau_enable:
-            ratio = normalized / np.maximum(reference.normalized_median, _EPS)
         iterations += 1
         changed = False
         for start, stop in runs:
-            # max_z 记录所有候选段，包括随后因宽度或邻域限制被跳过的段。
-            max_z = max(max_z, float(np.max(z[start:stop + 1])))
-            if plateau_enable:
-                if stop - start + 1 > options.plateau_run_max:
+            band = slice(start, stop + 1)
+            width = stop - start + 1
+            max_z = max(max_z, float(z[band].max()))
+            if plateau_enable and (width > options.plateau_run_max or not core[band].any()):
+                continue
+            if plateau_enable and guard[band].any():
+                # 禁止用直线削平真实峰，也不对缺少异常证据的保护点插值。
+                if not np.any((ratio[band] > _GUARD_REPAIR_RATIO) & (z[band] > _GUARD_REPAIR_Z)):
                     continue
-                if float(np.max(ratio[start:stop + 1])) < options.plateau_inside_ratio:
-                    continue
-                outside = np.concatenate(_run_neighbors(ratio, start, stop, _PLATEAU_OUTSIDE_POINTS))
-                if outside.size and float(np.max(outside)) > options.plateau_outside_ratio:
-                    continue
-            if _fill_run(cleaned, start, stop, options.neighbor_points):
+                template = reference.normalized_median
+                scales = np.full_like(anchors, np.nan)
+                np.divide(anchors, template, out=scales, where=template > _EPS)
+                filled = _fill_run(cleaned, start, stop, scales, _GUARD_REPAIR_WINDOW, template)
+                if filled:
+                    repaired += width
+            else:
+                filled = _fill_run(
+                    cleaned, start, stop, anchors, options.neighbor_points,
+                    edge_enable=not plateau_enable or width <= 2 * options.neighbor_points,
+                )
+            if not filled:
                 edge_skipped += 1
                 continue
-            removed_points += stop - start + 1
+            removed_points += width
             removed_runs += 1
             changed = True
         if not changed:
             break
 
+    residual_ranges = ()
+    if plateau_enable:
+        signal = _compute_plateau_signal(cleaned, reference, options)
+        if signal is not None:
+            residual_ranges = tuple(collect_candidate_runs(signal[2], gap=options.run_gap))
     return SpectrumCosmicStats(
         removed_points=removed_points,
         removed_runs=removed_runs,
         plateau_runs=removed_runs if plateau_enable else 0,
         guarded_points=int(guarded_hit.sum()),
+        guard_repaired_points=repaired,
         max_z=max_z,
         iterations=iterations,
         edge_skipped_runs=edge_skipped,
+        residual_ranges=residual_ranges,
     )
-
-
-def _repair_guarded_spikes(cleaned: np.ndarray, reference: FolderCosmicReference) -> tuple[int, int, float]:
-    """原位补检叠加在保护峰上的极窄强异常，用两侧邻点缩放同夹峰形，避免削平峰顶。"""
-    base = float(np.median(cleaned))
-    if base <= _EPS:
-        return 0, 0, 0.0
-    template = reference.normalized_median
-    normalized = cleaned / base
-    z = (normalized - template) / reference.normalized_mad
-    extreme = (template > _EPS) & (normalized > _GUARD_REPAIR_RATIO * template) & (z > _GUARD_REPAIR_Z)
-    if not np.any(extreme & reference.guard_mask):
-        return 0, 0, 0.0
-
-    # 先按整段异常判宽，不能只截取落在保护区内的部分。
-    ratios = np.full_like(cleaned, np.nan)
-    np.divide(cleaned, template, out=ratios, where=(template > _EPS) & ~extreme)
-    points = runs = 0
-    max_z = 0.0
-    for start, stop in collect_candidate_runs(extreme, gap=0):
-        band = slice(start, stop + 1)
-        if stop - start + 1 > _GUARD_REPAIR_MAX_WIDTH or not reference.guard_mask[band].any():
-            continue
-        left, right = _run_neighbors(ratios, start, stop, _GUARD_REPAIR_WINDOW)
-        if np.isfinite(left).sum() < 3 or np.isfinite(right).sum() < 3:
-            continue
-        scale = float(np.nanmedian(np.concatenate((left, right))))
-        if scale <= 0 or np.max(cleaned[band] / template[band]) <= _GUARD_REPAIR_RATIO * scale:
-            continue
-        cleaned[band] = scale * template[band]
-        points += stop - start + 1
-        runs += 1
-        max_z = max(max_z, float(z[band].max()))
-    return points, runs, max_z
 
 
 def remove_folder_cosmic_rays(
@@ -311,15 +312,15 @@ def remove_folder_cosmic_rays(
     for row in cleaned:
         spike_stats = _remove_candidate_runs(row, reference, options, plateau_enable=False)
         plateau_stats = _remove_candidate_runs(row, reference, options, plateau_enable=True)
-        repaired, runs, guard_z = _repair_guarded_spikes(row, reference)
         stats.append(replace(
             spike_stats,
-            removed_points=spike_stats.removed_points + plateau_stats.removed_points + repaired,
-            removed_runs=spike_stats.removed_runs + plateau_stats.removed_runs + runs,
-            guard_repaired_points=repaired,
+            removed_points=spike_stats.removed_points + plateau_stats.removed_points,
+            removed_runs=spike_stats.removed_runs + plateau_stats.removed_runs,
+            guard_repaired_points=plateau_stats.guard_repaired_points,
+            residual_ranges=plateau_stats.residual_ranges,
             plateau_runs=plateau_stats.plateau_runs,
             guarded_points=spike_stats.guarded_points + plateau_stats.guarded_points,
-            max_z=max(spike_stats.max_z, plateau_stats.max_z, guard_z),
+            max_z=max(spike_stats.max_z, plateau_stats.max_z),
             iterations=spike_stats.iterations + plateau_stats.iterations,
             edge_skipped_runs=spike_stats.edge_skipped_runs + plateau_stats.edge_skipped_runs,
         ))

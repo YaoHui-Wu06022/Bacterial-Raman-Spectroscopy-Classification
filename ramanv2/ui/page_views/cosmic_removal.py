@@ -78,6 +78,11 @@ def _render_preview(report: dict) -> None:
         return
     if report.get("blocked_reason"):
         st.warning(report["blocked_reason"])
+    if report.get("residual_runs"):
+        st.warning(
+            f"仍有 {report['residual_runs']} 个疑似异常段需复核，未自动删除。"
+            "下表 residual_ranges 为从 0 开始的采样点编号，含两端。"
+        )
     rows = report.get("files") or []
     if rows:
         st.dataframe(rows)
