@@ -44,15 +44,13 @@ class SEBlock1D(nn.Module):
 
     def build_scale(self, values: torch.Tensor) -> torch.Tensor:
         """根据当前 batch 的通道响应生成缩放系数。"""
-        batch_size, channels, _ = values.size()
-        return self.fc(self.pool(values).view(batch_size, channels))
+        return self.fc(self.pool(values).squeeze(-1))
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         if not self.se_enable:
             return values
-        batch_size, channels, length = values.size()
-        scale = self.build_scale(values).unsqueeze(-1).expand(batch_size, channels, length)
-        return values * scale
+        # 每个通道的缩放系数沿整条谱轴广播。
+        return values * self.build_scale(values).unsqueeze(-1)
 
 
 def resolve_mid_channels(out_channels: int, block_type: str, cardinality: int | None = None, base_width: int | None = None, bottleneck_ratio: int | None = None) -> int:

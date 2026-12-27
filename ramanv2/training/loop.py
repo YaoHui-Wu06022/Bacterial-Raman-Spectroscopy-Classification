@@ -303,28 +303,12 @@ def _update_ema_class_weights(
 def _compute_auxiliary_weights(train_spec: TrainingSpec, epoch: int) -> tuple[float, float]:
     """计算 Align 与 SupCon 启用后在当前 epoch 实际参与的权重。"""
     spec = train_spec.loss
-    align_weight = (
-        compute_linear_weight(
-            epoch,
-            spec.align_start_epoch,
-            spec.align_end_epoch,
-            0.0,
-            spec.align_weight,
-        )
-        if spec.align_enable
-        else 0.0
-    )
-    supcon_weight = (
-        compute_linear_weight(
-            epoch,
-            spec.supcon_start_epoch,
-            spec.supcon_end_epoch,
-            0.0,
-            spec.supcon_weight,
-        )
-        if spec.supcon_enable
-        else 0.0
-    )
+    align_weight = compute_linear_weight(
+        epoch, spec.align_start_epoch, spec.align_end_epoch, 0.0, spec.align_weight,
+    ) if spec.align_enable else 0.0
+    supcon_weight = compute_linear_weight(
+        epoch, spec.supcon_start_epoch, spec.supcon_end_epoch, 0.0, spec.supcon_weight,
+    ) if spec.supcon_enable else 0.0
     epochs = train_spec.epochs
     decay_start = int(spec.auxiliary_decay_start_ratio * epochs)
     if epoch <= decay_start:
@@ -587,164 +571,72 @@ def _forward_and_compute_losses(
     all_valid_enable: bool = False,
     parent_all_valid_enable: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    """执行单塔或双塔前向并计算批次损失，同时返回用于异常诊断的关键张量。"""
-    amp_enable = amp_dtype is not None
-    if isinstance(model, DualViewRamanClassifier):
-        forward_branches = model.forward_branches if compiled_forward is None else compiled_forward
-        with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=amp_enable):
-            (logits_int, emb_int), (logits_d1, emb_d1) = forward_branches(inputs)
-        loss_int = _compute_batch_losses(
-            logits_int.float(),
-            emb_int.float(),
-            labels,
-            criterion,
-            supcon_criterion,
-            train_task,
-            align_weight,
-            supcon_weight,
-            parent_loss,
-            parent_loss_weight,
-            source_ids=source_ids,
-            valid_count=valid_count,
-            all_valid_enable=all_valid_enable,
-            parent_all_valid_enable=parent_all_valid_enable,
-        )
-        loss_d1 = _compute_batch_losses(
-            logits_d1.float(),
-            emb_d1.float(),
-            labels,
-            criterion,
-            supcon_criterion,
-            train_task,
-            align_weight,
-            supcon_weight,
-            parent_loss,
-            parent_loss_weight,
-            valid_count=valid_count,
-            all_valid_enable=all_valid_enable,
-            parent_all_valid_enable=parent_all_valid_enable,
-        )
-        fused_logits = model.fuse_logits(logits_int.float(), logits_d1.float()).detach()
-        valid_mask = loss_int["valid_mask"]
-        if all_valid_enable:
-            fused_valid_logits = fused_logits
-        elif valid_count is not None:
-            fused_valid_logits = fused_logits[valid_mask] if valid_count > 0 else fused_logits[:0]
-        else:
-            fused_valid_logits = fused_logits[valid_mask] if valid_mask.any() else fused_logits[:0]
-        loss_values = {
-            key: 0.5 * (loss_int[key] + loss_d1[key])
-            for key in ("classification", "align", "supcon", "parent", "total")
-        }
-        loss_values["valid_mask"] = valid_mask
-        loss_values["logits"] = fused_valid_logits
-        loss_values["targets"] = loss_int["targets"]
-        tensors = {
-            "intensity_logits": logits_int,
-            "intensity_embedding": emb_int,
-            "derivative_logits": logits_d1,
-            "derivative_embedding": emb_d1,
-        }
-        return loss_values, tensors
-
-    forward_model = model if compiled_forward is None else compiled_forward
-    with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=amp_enable):
-        logits, embeddings = forward_model(inputs, return_embedding_enable=True)
-    loss_values = _compute_batch_losses(
-        logits.float(),
-        embeddings.float(),
-        labels,
-        criterion,
-        supcon_criterion,
-        train_task,
-        align_weight,
-        supcon_weight,
-        parent_loss,
-        parent_loss_weight,
-        source_ids=source_ids,
-        valid_count=valid_count,
-        all_valid_enable=all_valid_enable,
-        parent_all_valid_enable=parent_all_valid_enable,
-    )
-    return loss_values, {"logits": logits, "embedding": embeddings}
-
-
-def _compute_batch_losses(
-    logits: torch.Tensor,
-    embeddings: torch.Tensor,
-    labels: torch.Tensor,
-    criterion: FocalLoss,
-    supcon_criterion: SupConLoss,
-    train_task: TrainTask,
-    align_weight: float,
-    supcon_weight: float,
-    parent_loss: tuple[torch.Tensor, FocalLoss] | None,
-    parent_loss_weight: float,
-    *,
-    source_ids: torch.Tensor | None = None,
-    valid_count: int | None = None,
-    all_valid_enable: bool = False,
-    parent_all_valid_enable: bool = False,
-) -> dict[str, torch.Tensor]:
-    """计算末层分类损失和启用的辅助项；整批有效时跳过设备端掩码同步。"""
+    """单塔和双塔共用标签筛选，返回批次损失与异常诊断所需的原始输出。"""
+    # 训练循环已在 CPU 统计有效数，避免在 GPU 上重复同步。
     level_targets = select_level_targets(labels, train_task.level_index)
     valid_mask = None if all_valid_enable else level_targets >= 0
-    if all_valid_enable:
-        effective_valid_count = level_targets.numel()
-        has_valid_enable = effective_valid_count > 0
-        valid_logits = logits
-        valid_targets = level_targets
-    elif valid_count is not None:
-        effective_valid_count = valid_count
-        has_valid_enable = effective_valid_count > 0
-        valid_logits = logits[valid_mask] if has_valid_enable else logits[:0]
-        valid_targets = level_targets[valid_mask] if has_valid_enable else level_targets[:0]
-    else:
-        has_valid_enable = bool(valid_mask.any().item())
-        effective_valid_count = int(valid_mask.sum().item()) if has_valid_enable else 0
-        valid_logits = logits[valid_mask] if has_valid_enable else logits[:0]
-        valid_targets = level_targets[valid_mask] if has_valid_enable else level_targets[:0]
 
-    if has_valid_enable:
-        classification_loss = criterion(
-            valid_logits, valid_targets, all_valid_enable=all_valid_enable,
-        ).mean()
-    else:
-        classification_loss = _zero_loss(embeddings)
-    align_loss = (
-        compute_align_loss(embeddings, level_targets, train_task.num_classes)
-        if align_weight > 0
-        else _zero_loss(embeddings)
-    )
-    if supcon_weight > 0 and effective_valid_count > 1:
-        supcon_embeddings = embeddings if all_valid_enable else embeddings[valid_mask]
-        if source_ids is not None and not all_valid_enable:
-            source_ids = source_ids[valid_mask]
-        supcon_loss = supcon_criterion(supcon_embeddings, valid_targets, source_ids)
-    else:
-        supcon_loss = _zero_loss(embeddings)
-    total_loss = classification_loss + align_weight * align_loss + supcon_weight * supcon_loss
-    parent_classification_loss = _zero_loss(logits)
-    if parent_loss is not None and has_valid_enable:
+    def select_valid_rows(values: torch.Tensor) -> torch.Tensor:
+        if valid_mask is None:
+            return values
+        return values[:0] if valid_count == 0 else values[valid_mask]
+
+    targets = select_valid_rows(level_targets)
+    count = targets.numel()
+    if parent_loss is not None and count:
         parent_child_mask, parent_criterion = parent_loss
-        parent_targets = select_level_targets(labels, train_task.level_index - 1)
-        if not all_valid_enable:
-            parent_targets = parent_targets[valid_mask]
-        parent_logits = compute_parent_logits(valid_logits, parent_child_mask)
-        parent_classification_loss = parent_criterion(
-            parent_logits, parent_targets, all_valid_enable=parent_all_valid_enable,
-        ).mean()
-        total_loss = total_loss + parent_loss_weight * parent_classification_loss
-    return {
-        "classification": classification_loss,
-        "align": align_loss,
-        "supcon": supcon_loss,
-        "parent": parent_classification_loss,
-        "total": total_loss,
-        "valid_mask": valid_mask,
-        "logits": valid_logits,
-        "targets": valid_targets,
-    }
+        parent_targets = select_valid_rows(select_level_targets(labels, train_task.level_index - 1))
+    zero = inputs.new_zeros((), dtype=torch.float32)
+
+    def compute_branch_losses(logits, embeddings, sources=None):
+        """每塔独立计算 FP32 损失，Align 保留完整批次，其余损失只看有效标签。"""
+        logits = select_valid_rows(logits.float())
+        embeddings = embeddings.float()
+        classification = criterion(logits, targets, all_valid_enable=all_valid_enable).mean() if count else zero
+        align = compute_align_loss(embeddings, level_targets, train_task.num_classes) if align_weight > 0 else zero
+        supcon = zero
+        if supcon_weight > 0 and count > 1:
+            supcon = supcon_criterion(
+                select_valid_rows(embeddings), targets, select_valid_rows(sources) if sources is not None else None,
+            )
+        total = classification + align_weight * align + supcon_weight * supcon
+        parent = zero
+        if parent_loss is not None and count:
+            parent = parent_criterion(
+                compute_parent_logits(logits, parent_child_mask), parent_targets,
+                all_valid_enable=parent_all_valid_enable,
+            ).mean()
+            total = total + parent_loss_weight * parent
+        return {
+            "classification": classification, "align": align, "supcon": supcon,
+            "parent": parent, "total": total, "logits": logits,
+        }
+
+    dual_view_enable = isinstance(model, DualViewRamanClassifier)
+    if compiled_forward is None:
+        compiled_forward = model.forward_branches if dual_view_enable else model
+    with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=amp_dtype is not None):
+        if dual_view_enable:
+            (logits, embeddings), (logits_d1, emb_d1) = compiled_forward(inputs)
+        else:
+            logits, embeddings = compiled_forward(inputs, return_embedding_enable=True)
+
+    losses = compute_branch_losses(logits, embeddings, source_ids)
+    if dual_view_enable:
+        # 沿用原训练口径：仅强度塔使用跨来源权重，融合概率只用于统计和 EMA。
+        derivative = compute_branch_losses(logits_d1, emb_d1)
+        for key in ("classification", "align", "supcon", "parent", "total"):
+            losses[key] = 0.5 * (losses[key] + derivative[key])
+        losses["logits"] = select_valid_rows(model.fuse_logits(logits.detach(), logits_d1.detach()))
+        tensors = {
+            "intensity_logits": logits, "intensity_embedding": embeddings,
+            "derivative_logits": logits_d1, "derivative_embedding": emb_d1,
+        }
+    else:
+        tensors = {"logits": logits, "embedding": embeddings}
+    losses["valid_mask"] = valid_mask
+    losses["targets"] = targets
+    return losses, tensors
 
 
 def _apply_gradient_step(
@@ -943,11 +835,6 @@ def _raise_if_model_parameters_are_nonfinite(model: torch.nn.Module, epoch: int)
         finite_mask = check if finite_mask is None else finite_mask & check
     if finite_mask is not None and not bool(finite_mask.item()):
         raise FloatingPointError(f"model parameters are non-finite after epoch={epoch}")
-
-
-def _zero_loss(values: torch.Tensor) -> torch.Tensor:
-    """创建与当前计算图设备一致的零损失张量。"""
-    return torch.zeros((), device=values.device, dtype=values.dtype)
 
 
 def write_nonfinite_diagnostic(

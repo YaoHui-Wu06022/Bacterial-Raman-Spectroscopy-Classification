@@ -131,6 +131,19 @@ def publish_directory(temp_path: Path | str, target_path: Path | str) -> Path:
 
 
 @contextmanager
+def stage_directory(target: Path):
+    """先写同级临时目录，全部成功后再发布，构建失败时保留旧结果。"""
+    temporary = create_temporary_path(target)
+    temporary.mkdir()
+    try:
+        yield temporary
+        publish_directory(temporary, target)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+
+
+@contextmanager
 def publish_directories(directories: dict[Path, Path | None]):
     """发布目录或移除指定目录，在登记完成前保留原目录备份。"""
     pairs = [(target.resolve(), temp.resolve() if temp is not None else None) for target, temp in directories.items()]

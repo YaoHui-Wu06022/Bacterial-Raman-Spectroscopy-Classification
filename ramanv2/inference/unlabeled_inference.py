@@ -7,14 +7,12 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from ramanv2.data.arc_data import has_arc_data, read_arc_data
-from ramanv2.common.file_ops import create_temporary_path, publish_directory, write_json
+from ramanv2.common.file_ops import stage_directory, write_json
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import analyze_date, build_corrected_folder
-from ramanv2.core.config import DataBuildConfig
 from ramanv2.data.datasets import DatasetSpec
 from ramanv2.spectra.cosmic import FolderCosmicOptions
 from ramanv2.data.folder_cosmic import (
@@ -22,9 +20,7 @@ from ramanv2.data.folder_cosmic import (
     read_spectrum_folder,
     write_spectrum_folder,
 )
-from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.inference.votes import aggregate_top1_votes
-from ramanv2.spectra.axis import build_wn_ref
 
 if TYPE_CHECKING:
     from ramanv2.inference.predictor import Predictor
@@ -80,6 +76,7 @@ def run_unlabeled_inference(
     from ramanv2.common.device import resolve_device
     from ramanv2.data.runtime.input import InputPreprocessor
     from ramanv2.inference.predictor import load_predictor
+    from ramanv2.inference.spectrum_input import build_inference_options
 
     source = Path(date_dir).resolve()
     if not source.is_dir():
@@ -88,9 +85,8 @@ def run_unlabeled_inference(
     if not input_dirs:
         raise RuntimeError(f"{source} 中没有含 .arc_data 的样本 raw_data 或 cosmic_data 目录")
     result_root = source.parent / UNLABELED_RESULT_DIR_NAME
-    target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
-        predictor = load_predictor(experiment_dir, target_device)
+        predictor = load_predictor(experiment_dir, resolve_device(device))
     parent_labels = predictor.parent_labels
 
     affine = analyze_date(source, result_root)
@@ -106,23 +102,12 @@ def run_unlabeled_inference(
         raise RuntimeError(f"{source.name} 仿射参数缺失")
     cosmic_options = dataset_spec.cosmic_removal if dataset_spec is not None else FolderCosmicOptions()
 
-    input_config = predictor.input_config
-    reference_axis = build_wn_ref(
-        input_config.cut_min,
-        input_config.cut_max,
-        input_config.target_points,
-    )
-    options = build_preprocess_kwargs(
-        input_config,
-        DataBuildConfig(),
-        reference_axis,
-    )
+    top_k = max(int(top_k), 1)
+    options = build_inference_options(predictor.input_config)
     preprocessor = InputPreprocessor(predictor.input_spec, predictor.device)
 
     result_dir = result_root / source.name
-    temporary = result_root / f".{source.name}_building_{uuid4().hex}"
-    temporary.mkdir(parents=True)
-    try:
+    with stage_directory(result_dir) as temporary:
         shift_dir = result_dir / "shift"
         if shift_dir.is_dir():
             shutil.copytree(shift_dir, temporary / "shift")
@@ -141,56 +126,33 @@ def run_unlabeled_inference(
                 predictor=predictor,
                 preprocessor=preprocessor,
                 options=options,
-                top_k=max(int(top_k), 1),
+                top_k=top_k,
             )
             _write_folder_outputs(temporary / folder.name, report)
-            folder_reports.append(
-                {
-                    key: report[key]
-                    for key in (
-                        "folder",
-                        "status",
-                        "predicted_label",
-                        "majority_count",
-                        "total_count",
-                        "failed_count",
-                        "majority_ratio",
-                        "mean_top1_probability",
-                        "label_votes",
-                    )
-                }
-            )
-            if parent_labels is not None:
-                folder_reports[-1]["parent_vote"] = report["parent_vote"]
+            # 日期汇总保留投票结果，逐谱明细和失败原因只写入样本目录。
+            folder_reports.append({k: v for k, v in report.items() if k not in ("rows", "failures")})
+        succeeded = sum(report["status"] == "ok" for report in folder_reports)
         summary = {
             "date": source.name,
             "experiment_dir": str(Path(experiment_dir).resolve()),
             "target_level": predictor.predict_level,
             "model_class_count": len(predictor.resolve_target_class_names()),
-            "top_k": max(int(top_k), 1),
+            "top_k": top_k,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "affine": {
                 key: affine.get(key)
                 for key in ("status", "scale", "offset", "valid_repeat_count", "errors")
             },
             "folder_count": len(folder_reports),
-            "succeeded_folder_count": sum(
-                1 for report in folder_reports if report["status"] == "ok"
-            ),
-            "failed_folder_count": sum(
-                1 for report in folder_reports if report["status"] != "ok"
-            ),
+            "succeeded_folder_count": succeeded,
+            "failed_folder_count": len(folder_reports) - succeeded,
             "result_dir": str(result_dir),
             "folders": folder_reports,
         }
         if parent_labels is not None:
             summary["mapped_parent_level"] = parent_labels.level_name
         _write_summary(temporary, summary)
-        publish_directory(temporary, result_dir)
-        return summary
-    except Exception:
-        shutil.rmtree(temporary, ignore_errors=True)
-        raise
+    return summary
 
 
 def _sample_input_dirs(date_dir: Path) -> list[Path]:
@@ -226,23 +188,11 @@ def _build_folder_derived(
         if report["status"] != "applied":
             raise RuntimeError(f"{folder.name} 去宇宙射线未完成：{report['status']}")
 
-        temporary = create_temporary_path(cosmic_dir)
-        temporary.mkdir(parents=True, exist_ok=False)
-        try:
+        with stage_directory(cosmic_dir) as temporary:
             write_spectrum_folder(spectrum_folder, cleaned, temporary)
-            publish_directory(temporary, cosmic_dir)
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary, ignore_errors=True)
 
-    temporary = create_temporary_path(shift_dir)
-    temporary.mkdir(parents=True, exist_ok=False)
-    try:
+    with stage_directory(shift_dir) as temporary:
         build_corrected_folder(cosmic_dir, temporary, scale, offset)
-        publish_directory(temporary, shift_dir)
-    finally:
-        if temporary.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
     return shift_dir
 
 

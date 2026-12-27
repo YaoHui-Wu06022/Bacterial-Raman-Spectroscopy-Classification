@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from functools import partial
 
 import torch
 
@@ -31,32 +31,15 @@ def register_se_scale_hooks(
     model: torch.nn.Module,
     batch_scales: dict[str, torch.Tensor],
 ) -> list[torch.utils.hooks.RemovableHandle]:
-    """注册前向 hook，在每个 SE 模块处缓存当前 batch 的通道缩放系数。"""
-    hooks: list[torch.utils.hooks.RemovableHandle] = []
-    for name, module in model.named_modules():
-        if not isinstance(module, SEBlock1D) or not module.se_enable:
-            continue
-        hooks.append(module.register_forward_hook(_build_scale_hook(name, batch_scales)))
-    return hooks
+    """直接缓存 SE 全连接层的输出，避免统计时重算池化和通道权重。"""
+    def cache_scale(name, _module, _inputs, output):
+        batch_scales[name] = output.detach().to(torch.float64)
 
-
-def _build_scale_hook(
-    module_name: str,
-    batch_scales: dict[str, torch.Tensor],
-) -> Callable[[torch.nn.Module, tuple[torch.Tensor, ...], torch.Tensor], None]:
-    """构造一个从 SE 模块输入计算缩放系数的前向 hook。"""
-    def cache_scale(
-        module: torch.nn.Module,
-        inputs: tuple[torch.Tensor, ...],
-        _: torch.Tensor,
-    ) -> None:
-        if not inputs:
-            return
-        if not isinstance(module, SEBlock1D):
-            return
-        batch_scales[module_name] = module.build_scale(inputs[0]).detach().to(torch.float64)
-
-    return cache_scale
+    return [
+        module.fc.register_forward_hook(partial(cache_scale, name))
+        for name, module in model.named_modules()
+        if isinstance(module, SEBlock1D) and module.se_enable
+    ]
 
 
 def accumulate_se_stats(
@@ -70,10 +53,12 @@ def accumulate_se_stats(
     """
     if not batch_scales:
         return
+    # 各层共享样本顺序，掩码只转换一次，整批有效时省去索引复制。
+    indices = valid_mask.nonzero(as_tuple=True)[0]
+    if not indices.numel():
+        return
     for name, scales in batch_scales.items():
-        valid_scales = scales[valid_mask]
-        if valid_scales.numel() == 0:
-            continue
+        valid_scales = scales if indices.numel() == scales.size(0) else scales.index_select(0, indices)
         stats = accumulators[name]
         stats["sample_count"] = int(stats["sample_count"]) + int(valid_scales.size(0))
         stats["channel_sum"] = stats["channel_sum"] + valid_scales.sum(dim=0)

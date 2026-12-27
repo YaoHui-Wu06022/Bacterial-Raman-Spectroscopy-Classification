@@ -11,13 +11,22 @@ import torch
 
 from ramanv2.data.arc_data import list_arc_data_paths, read_arc_data
 from ramanv2.common.paths import build_natural_key
+from ramanv2.core.config import DEFAULT_BUILD_CONFIG, InputConfig
+from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.data.runtime.input import InputPreprocessor
+from ramanv2.spectra.axis import build_wn_ref
 from ramanv2.spectra.bad_bands import build_valid_mask
 from ramanv2.spectra.preprocess import preprocess_single_spectrum
 
 
 INFERENCE_SAMPLES_PER_FOLDER = 10
 _CELL_NAME_PATTERN = re.compile(r"(?:^|_)cell(\d+)", re.IGNORECASE)
+
+
+def build_inference_options(config: InputConfig) -> dict[str, object]:
+    """独立测试和无标签推理共用实验波数轴与离线处理参数。"""
+    axis = build_wn_ref(config.cut_min, config.cut_max, config.target_points)
+    return build_preprocess_kwargs(config, DEFAULT_BUILD_CONFIG, axis)
 
 
 def _cell_key(file_name: str) -> str:

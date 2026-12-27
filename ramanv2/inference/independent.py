@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import csv
-import shutil
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import numpy as np
 import torch
 
-from ramanv2.core.config import DEFAULT_BUILD_CONFIG
-from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
-from ramanv2.common.file_ops import publish_directory
+from ramanv2.common.file_ops import stage_directory
 from ramanv2.experiments.run_context import (
     INFERENCE_RESULT_DIR_NAME,
     TEST_RESULT_DIR_NAME,
@@ -32,8 +29,9 @@ from ramanv2.inference.folder_report import (
     write_summary_report,
 )
 from ramanv2.inference.predictor import Predictor, load_predictor, predict_spectrum
-from ramanv2.spectra.axis import build_wn_ref, expected_wavenumbers
+from ramanv2.spectra.axis import expected_wavenumbers
 from ramanv2.inference.spectrum_input import (
+    build_inference_options,
     list_spectrum_paths,
     preprocess_spectrum_path,
     resolve_input_dirs,
@@ -70,10 +68,9 @@ def run_independent_inference(
     每个文件夹按 cell 分组随机抽取最多 ``INFERENCE_SAMPLES_PER_FOLDER`` 条，
     同一 cell 至多一条。
     """
-    target_device = predictor.device if predictor is not None else resolve_device(device)
     if predictor is None:
-        predictor = load_predictor(source_dir, target_device)
-    preprocessor = InputPreprocessor(predictor.input_spec, target_device)
+        predictor = load_predictor(source_dir, resolve_device(device))
+    preprocessor = InputPreprocessor(predictor.input_spec, predictor.device)
     test_dir = _resolve_test_dir(predictor, input_dir)
     input_dirs = resolve_input_dirs(test_dir, one_dir)
     available_names = [path.name for path in input_dirs]
@@ -94,27 +91,22 @@ def run_independent_inference(
         raise FileNotFoundError(f"没有属于当前模型标签空间的推理文件夹：{test_dir}")
     if seed is None:
         seed = load_run_snapshot(predictor.experiment_dir).execution.seed
-    expected_by_folder = {
-        str(row["folder"]): (str(row["expected_label"]) if row.get("expected_label") else None)
-        for row in selection_rows
-    }
+    expected = {row["folder"]: row["expected_label"] or None for row in selection_rows}
     target_dir = output_dir or predictor.run_dir / TEST_RESULT_DIR_NAME / INFERENCE_RESULT_DIR_NAME
-    temp_dir = target_dir.parent / f".{target_dir.name}_building_{uuid4().hex[:8]}"
-    temp_dir.mkdir(parents=True)
-    try:
+    train_mean_bank = _build_train_mean_bank(predictor) if plot_train_mean_enable else {}
+    options = build_inference_options(predictor.input_config)
+    rows = []
+    with stage_directory(target_dir) as temp_dir:
         write_input_selection(temp_dir / "input_selection.csv", selection_rows)
-        rows = _run_folder_predictions(
-            input_dirs,
-            temp_dir,
-            predictor,
-            preprocessor,
-            top_k,
-            evaluate_enable,
-            plot_train_mean_enable,
-            expected_by_folder,
-            sample_limit,
-            seed,
-        )
+        for folder in input_dirs:
+            items = [(path.name, path) for path in list_spectrum_paths(folder)]
+            selected = sample_folder_spectra(items, sample_limit, seed=seed, folder_name=folder.name)
+            if selected:
+                rows.append(_run_single_folder(
+                    folder.name, selected, temp_dir, predictor, preprocessor,
+                    expected.get(folder.name) if evaluate_enable else None,
+                    top_k, train_mean_bank, options,
+                ))
         summary = write_summary_report(temp_dir / SUMMARY_TEXT_NAME, rows, evaluate_enable)
         parent_rows = [row["parent_vote"] for row in rows if "parent_vote" in row]
         if parent_rows:
@@ -123,58 +115,8 @@ def run_independent_inference(
             )
         summary["input_dir"] = str(test_dir)
         write_summary_json(temp_dir / SUMMARY_JSON_NAME, summary)
-        publish_directory(temp_dir, target_dir)
-    except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
     print(f"[Saved] inference results -> {target_dir}")
     return target_dir
-
-
-def _run_folder_predictions(
-    input_dirs: list[Path],
-    output_dir: Path,
-    predictor: Predictor,
-    preprocessor,
-    top_k: int,
-    evaluate_enable: bool,
-    plot_train_mean_enable: bool,
-    expected_by_folder: dict[str, str | None],
-    sample_limit: int | None,
-    seed: int,
-) -> list[dict[str, Any]]:
-    """遍历所有输入文件夹，写入逐谱结果并返回有效汇总行。"""
-    train_mean_bank = (
-        _build_train_mean_bank(predictor, preprocessor)
-        if plot_train_mean_enable
-        else {}
-    )
-    class_names = predictor.resolve_target_class_names()
-    rows: list[dict[str, Any]] = []
-    options = build_preprocess_kwargs(
-        predictor.input_config, DEFAULT_BUILD_CONFIG, build_wn_ref(
-            predictor.input_config.cut_min, predictor.input_config.cut_max, predictor.input_config.target_points,
-        ),
-    )
-    for folder in input_dirs:
-        folder_name = folder.name
-        spectrum_items = [(path.name, path) for path in list_spectrum_paths(folder)]
-        row = _run_single_folder(
-            folder_name,
-            sample_folder_spectra(spectrum_items, sample_limit, seed=seed, folder_name=folder_name),
-            output_dir,
-            predictor,
-            preprocessor,
-            class_names,
-            expected_by_folder.get(folder_name) if evaluate_enable else None,
-            evaluate_enable,
-            top_k,
-            train_mean_bank,
-            options,
-        )
-        if row is not None:
-            rows.append(row)
-    return rows
 
 
 def write_input_selection(output_path: Path, rows: list[dict[str, str | bool]]) -> None:
@@ -199,14 +141,12 @@ def _run_single_folder(
     spectrum_items: list[tuple[str, Path]],
     output_dir: Path,
     predictor: Predictor,
-    preprocessor,
-    class_names: list[str],
+    preprocessor: InputPreprocessor,
     expected_label: str | None,
-    evaluate_enable: bool,
     top_k: int,
     train_mean_bank: dict[str, np.ndarray],
     preprocess_options: dict[str, object],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """预测一个文件夹的全部光谱，并保存文本和对照图。"""
     predictions: list[dict[str, Any]] = []
     signals: list[np.ndarray] = []
@@ -219,8 +159,7 @@ def _run_single_folder(
         prediction["top1_label"] = prediction["predictions"][0]["label"]
         predictions.append(prediction)
         signals.append(inputs[0, 0].detach().cpu().numpy().astype(np.float32, copy=False))
-    if not predictions:
-        return None
+    class_names = predictor.resolve_target_class_names()
     row = build_folder_summary(folder_name, expected_label, class_names, predictions)
     if (parent_labels := predictor.parent_labels) is not None:
         expected_parent = None
@@ -236,7 +175,7 @@ def _run_single_folder(
     row["file_predictions"] = predictions
     folder_output_dir = output_dir / folder_name
     folder_output_dir.mkdir(parents=True)
-    evaluation_row = row if evaluate_enable and row["expected_in_model"] else None
+    evaluation_row = row if row["expected_in_model"] else None
     write_file_report(
         folder_output_dir / f"{folder_name}_file.txt",
         folder_name,
@@ -269,8 +208,10 @@ def _resolve_test_dir(predictor: Predictor, input_dir: Path | str | None) -> Pat
     return test_dir if test_dir.is_dir() else selection.test_root
 
 
-def _build_train_mean_bank(predictor: Predictor, preprocessor) -> dict[str, np.ndarray]:
-    """按目标层级汇总训练集每个类别的均值输入谱。"""
+def _build_train_mean_bank(predictor: Predictor) -> dict[str, np.ndarray]:
+    """训练均谱只绘制归一化主通道，无需逐谱计算平滑和导数。"""
+    main_spec = replace(predictor.input_spec, in_channels=1, smooth_enable=False, d1_enable=False)
+    preprocessor = InputPreprocessor(main_spec, predictor.device)
     selection = resolve_selection(predictor.dataset_id, predictor.profile_id)
     train_dir = selection.dataset_dir / selection.profile.root_train_clean
     if not train_dir.is_dir():
@@ -285,14 +226,8 @@ def _build_train_mean_bank(predictor: Predictor, preprocessor) -> dict[str, np.n
         label = index.get_level_key(sample_index, predictor.predict_level)
         if label is None:
             continue
-        inputs = preprocess_spectrum_path(
-            Path(spectrum_path),
-            preprocessor,
-            predictor.input_config.bad_bands,
-        )
-        values_by_label[label].append(
-            inputs[0, 0].detach().cpu().numpy().astype(np.float32, copy=False)
-        )
+        inputs = preprocess_spectrum_path(spectrum_path, preprocessor, predictor.input_config.bad_bands)
+        values_by_label[label].append(inputs[0, 0].cpu().numpy())
     return {
         label: np.mean(np.stack(values, axis=0), axis=0)
         for label, values in values_by_label.items()

@@ -16,12 +16,8 @@ from ramanv2.modeling.model_spec import ModelSpec
 
 def _is_cuda_bf16_autocast_active() -> bool:
     """判断当前是否处于 CUDA bfloat16 自动混合精度上下文。"""
-    try:
-        if not torch.is_autocast_enabled("cuda"):
-            return False
-    except TypeError:
-        if not torch.is_autocast_enabled():
-            return False
+    if not torch.is_autocast_enabled():
+        return False
     if hasattr(torch, "get_autocast_dtype"):
         return torch.get_autocast_dtype("cuda") == torch.bfloat16
     return torch.get_autocast_gpu_dtype() == torch.bfloat16
@@ -90,18 +86,8 @@ class RamanClassifier1D(nn.Module):
             "activation_negative_slope": model_spec.activation_negative_slope,
         }
         self.stem_branches = nn.ModuleList(
-            [
-                build_conv_block(
-                    self.in_channels,
-                    channels,
-                    kernel_size,
-                    make_activation,
-                )
-                for kernel_size, channels in zip(
-                    kernel_sizes,
-                    self.split_channels(64, len(kernel_sizes)),
-                )
-            ]
+            build_conv_block(self.in_channels, channels, kernel, make_activation)
+            for kernel, channels in zip(kernel_sizes, self.split_channels(64, len(kernel_sizes)))
         )
         self.layer1 = self.build_stage(64, 64, pool_stages[0], block_kwargs)
         self.layer2 = self.build_stage(64, 128, pool_stages[1], block_kwargs)
@@ -121,6 +107,7 @@ class RamanClassifier1D(nn.Module):
     def build_sequence_encoder(self, model_spec: ModelSpec) -> None:
         """创建 Transformer、LSTM 或空序列编码器。"""
         self.seq_dim = self.proj_dim
+        self.pos_encoder = self.transformer = self.lstm = None
         if self.transformer_enable:
             self.pos_encoder = PositionalEncoding1D(self.proj_dim)
             layer = nn.TransformerEncoderLayer(
@@ -137,25 +124,15 @@ class RamanClassifier1D(nn.Module):
                 num_layers=model_spec.transformer_layers,
                 enable_nested_tensor=False,
             )
-            self.lstm = None
-        else:
-            self.pos_encoder = None
-            self.transformer = None
-            if self.lstm_enable:
-                hidden = model_spec.lstm_hidden
-                layers = model_spec.lstm_layers
-                bidirectional_enable = model_spec.lstm_bidirectional_enable
-                self.lstm = nn.LSTM(
-                    self.proj_dim,
-                    hidden,
-                    layers,
-                    dropout=model_spec.lstm_dropout if layers > 1 else 0.0,
-                    bidirectional=bidirectional_enable,
-                    batch_first=True,
-                )
-                self.seq_dim = hidden * (2 if bidirectional_enable else 1)
-            else:
-                self.lstm = None
+        elif self.lstm_enable:
+            layers = model_spec.lstm_layers
+            self.lstm = nn.LSTM(
+                self.proj_dim, model_spec.lstm_hidden, layers,
+                dropout=model_spec.lstm_dropout if layers > 1 else 0.0,
+                bidirectional=model_spec.lstm_bidirectional_enable,
+                batch_first=True,
+            )
+            self.seq_dim = model_spec.lstm_hidden * (2 if model_spec.lstm_bidirectional_enable else 1)
 
     def build_pooling(self) -> None:
         """创建注意力或统计池化，并设置最终特征维度。"""
@@ -176,20 +153,14 @@ class RamanClassifier1D(nn.Module):
     def build_classifier_head(self, cosine_scale: float) -> None:
         """创建余弦或线性分类头。"""
         self.head = (
-            CosineClassifier(
-                self.feat_dim,
-                self.num_classes,
-                cosine_scale,
-            )
+            CosineClassifier(self.feat_dim, self.num_classes, cosine_scale)
             if self.cosine_head_enable
             else nn.Linear(self.feat_dim, self.num_classes)
         )
 
     def load_state_dict(self, state_dict, *args, **kwargs):
         """加载权重时丢弃旧 checkpoint 中的位置编码表；该表由公式重建。"""
-        filtered = {
-            name: value for name, value in state_dict.items() if name != "pos_encoder.pe"
-        }
+        filtered = {name: value for name, value in state_dict.items() if name != "pos_encoder.pe"}
         return super().load_state_dict(filtered, *args, **kwargs)
 
     def forward_features(self, values: torch.Tensor) -> torch.Tensor:
@@ -273,11 +244,7 @@ class DualViewRamanClassifier(nn.Module):
 
     def load_state_dict(self, state_dict, *args, **kwargs):
         """加载权重时丢弃旧 checkpoint 中的位置编码表；该表由公式重建。"""
-        filtered = {
-            name: value
-            for name, value in state_dict.items()
-            if not name.endswith("pos_encoder.pe")
-        }
+        filtered = {name: value for name, value in state_dict.items() if not name.endswith("pos_encoder.pe")}
         return super().load_state_dict(filtered, *args, **kwargs)
 
     def forward(self, values: torch.Tensor, return_embedding_enable: bool = False):

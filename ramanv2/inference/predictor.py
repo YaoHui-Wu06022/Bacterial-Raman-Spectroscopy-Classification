@@ -72,10 +72,10 @@ class Predictor:
             probabilities = self.model(values.to(self.device)).softmax(dim=1)[0]
         class_names = self.resolve_target_class_names()
         count = min(max(int(top_k), 1), len(class_names))
-        return [
-            Prediction(class_names[index], float(probabilities[index]), index)
-            for index in probabilities.argsort(descending=True)[:count].tolist()
-        ]
+        # 一次排序同时取出概率和索引，保留设备端平票顺序，避免逐个候选同步 GPU。
+        scores, indices = probabilities.sort(descending=True)
+        ranked = zip(indices[:count].tolist(), scores[:count].tolist())
+        return [Prediction(class_names[i], score, i) for i, score in ranked]
 
     def predict_batch_class_ids(
         self, values: torch.Tensor, *, probability_order_enable: bool = False,
