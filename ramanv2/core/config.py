@@ -70,7 +70,8 @@ class ModelConfig:
     # 聚合方式与分类头形式
     pooling_type: str = "attn"
     head_dropout: float = 0.2
-    intensity_fusion_weight: float = 0.7  # 双塔预测中强度塔的概率权重，导数塔取补数；训练损失仍等权。
+    intensity_fusion_weight: float = 0.7  # 双塔预测中强度塔的权重，导数塔取补数；训练损失仍等权。
+    logit_fusion_use: bool = True  # 默认先加权两塔 logits 再归一化，关闭时加权概率。
     cosine_head: bool = False
     cosine_scale: float = 25.0
     stem_kernel_sizes: tuple[int, ...] = (3, 7, 15)

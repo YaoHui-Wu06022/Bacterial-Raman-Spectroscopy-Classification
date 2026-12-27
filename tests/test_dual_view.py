@@ -26,6 +26,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     assert default_cfg.input.smooth_use is True
     assert default_cfg.input.d1_use is True
     assert default_cfg.model.intensity_fusion_weight == 0.7
+    assert default_cfg.model.logit_fusion_use is True
     assert default_cfg.training.supcon_cross_source_weight == 2.0
 
     # 关闭双塔时，即使开启 d1_use 也仍构建原单塔 3 通道模型。
@@ -49,7 +50,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     legacy_values = build_config({"dual_view_use": False}).to_dict()
     for key in (
         "supcon_cross_source_weight", "head_dropout", "dual_view_use",
-        "cuda_graph_use", "ig_amp_use", "intensity_fusion_weight",
+        "cuda_graph_use", "ig_amp_use", "intensity_fusion_weight", "logit_fusion_use",
     ):
         legacy_values.pop(key)
     legacy_values["source_balanced_sampling_use"] = True
@@ -59,6 +60,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     assert restored.training.supcon_cross_source_weight == 1.0
     assert restored.model.head_dropout == 0.0
     assert restored.model.intensity_fusion_weight == 0.5
+    assert not restored.model.logit_fusion_use
     assert restored.input.dual_view_use is False
     assert restored.execution.cuda_graph_use is False
     assert restored.analysis.ig_amp_use is False
@@ -72,17 +74,21 @@ def test_dual_view_fusion_weights(tmp_path):
 
     a = torch.tensor([[10, -10]], dtype=torch.float16)
     b = -a
-    for weight in (0.0, 0.35, 0.5, 1.0):
+    for weight in (0.0, 0.35, 0.5, 0.7, 1.0):
         cfg = build_config({"intensity_fusion_weight": weight, "backbone_type": "direct", "encoder_type": "none"})
-        write_yaml_dict(tmp_path / SHARED_CONFIG_NAME, cfg.to_dict())
-        restored = load_run_snapshot(tmp_path)
-        model = build_model(2, build_model_spec(restored.model, build_input_spec(restored.input)))
-        fused = model.fuse_logits(a, b)
-        expected = weight * a.float().softmax(1) + (1 - weight) * b.float().softmax(1)
-        torch.testing.assert_close(fused, expected.log())
+        for logit_fusion_use in (False, True):
+            snapshot = {**cfg.to_dict(), "logit_fusion_use": logit_fusion_use}
+            write_yaml_dict(tmp_path / SHARED_CONFIG_NAME, snapshot)
+            restored = load_run_snapshot(tmp_path)
+            model = build_model(2, build_model_spec(restored.model, build_input_spec(restored.input)))
+            if logit_fusion_use:
+                expected = (weight * a.float() + (1 - weight) * b.float()).log_softmax(1)
+            else:
+                expected = (weight * a.float().softmax(1) + (1 - weight) * b.float().softmax(1)).log()
+            torch.testing.assert_close(model.fuse_logits(a, b), expected)
 
 
-def test_dual_view_probability_fusion_gradient_isolation_and_optimizer_groups():
+def test_dual_view_default_fusion_gradient_isolation_and_optimizer_groups():
     cfg = build_config({
         "dual_view_use": True,
         "target_points": 32,
@@ -108,8 +114,8 @@ def test_dual_view_probability_fusion_gradient_isolation_and_optimizer_groups():
     x = torch.randn(4, 3, 32)
     (logits_int, emb_int), (logits_d1, emb_d1) = model.forward_branches(x)
     fused_log_probs, joint_emb = model(x, return_embedding_enable=True)
-    expected_probs = 0.7 * logits_int.softmax(dim=1) + 0.3 * logits_d1.softmax(dim=1)
-    torch.testing.assert_close(fused_log_probs.softmax(dim=1), expected_probs, atol=1e-6, rtol=1e-5)
+    expected = (0.7 * logits_int + 0.3 * logits_d1).log_softmax(dim=1)
+    torch.testing.assert_close(fused_log_probs, expected)
     assert joint_emb.shape == (4, emb_int.size(1) + emb_d1.size(1))
 
     # 验证训练期独立损失反传时，两塔梯度完全隔离。

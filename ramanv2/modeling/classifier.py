@@ -210,6 +210,7 @@ class DualViewRamanClassifier(nn.Module):
         self.num_classes = int(num_classes)
         self.in_channels = model_spec.in_channels
         self.intensity_fusion_weight = model_spec.intensity_fusion_weight
+        self.logit_fusion_enable = model_spec.logit_fusion_enable
         branch_spec = replace(model_spec, in_channels=2, dual_view_enable=False)
         self.intensity_branch = RamanClassifier1D(self.num_classes, branch_spec)
         self.derivative_branch = RamanClassifier1D(self.num_classes, branch_spec)
@@ -232,13 +233,16 @@ class DualViewRamanClassifier(nn.Module):
         intensity_logits: torch.Tensor,
         derivative_logits: torch.Tensor,
     ) -> torch.Tensor:
-        """在 FP32 对数空间加权两塔概率，端点直接取对应塔以避开 log(0)。"""
+        """按快照加权两塔概率或 logits，统一返回 FP32 对数概率。"""
         weight = self.intensity_fusion_weight
         if weight == 0.0:
             return functional.log_softmax(derivative_logits.float(), dim=1)
-        log_p_int = functional.log_softmax(intensity_logits.float(), dim=1)
         if weight == 1.0:
-            return log_p_int
+            return functional.log_softmax(intensity_logits.float(), dim=1)
+        if self.logit_fusion_enable:
+            fused = weight * intensity_logits.float() + (1 - weight) * derivative_logits.float()
+            return functional.log_softmax(fused, dim=1)
+        log_p_int = functional.log_softmax(intensity_logits.float(), dim=1)
         log_p_d1 = functional.log_softmax(derivative_logits.float(), dim=1)
         return torch.logaddexp(log_p_int + math.log(weight), log_p_d1 + math.log1p(-weight))
 
