@@ -20,8 +20,9 @@ from ramanv2.data.runtime import index
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation.independent_test import evaluate_test_set
 from ramanv2.evaluation.model_eval import evaluate_model_run
+from ramanv2.evaluation.pca_svm import BaselineSpec, evaluate_baseline_slot
 from ramanv2.evaluation.slot_flow import format_test_report
-from ramanv2.experiments.data_context import load_experiment_data_context
+from ramanv2.experiments.data_context import load_experiment_data_context, resolve_run_entry
 from ramanv2.experiments.run_context import METRICS_LOG_FILE_NAME
 from ramanv2.experiments.run_manifest import find_experiment_dirs, resolve_parent_labels
 from ramanv2.inference.independent import run_independent_inference
@@ -159,6 +160,15 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
         assert int(row["label_pred"]) == predicted
         assert int(parent_row["label_pred"]) == parent_labels.child_to_parent[predicted]
     assert "上层映射独立测试" in format_test_report(report)
+
+    # 同名训练谱被重建后，独测仍需复用验证基线拟合时的实验快照。
+    spec = BaselineSpec(pca_components=2)
+    val_dir = evaluate_baseline_slot(context, resolve_run_entry(context), spec)
+    train_sample = Path(context.dataset_index.samples[context.train_indices[0]])
+    write_arc_data(train_sample, axis, np.cos(axis))
+    baseline = evaluate_test_set(slot, "cpu", test_dir, train_dir=train_dir, baseline_spec=spec)
+    val_key = read_json(val_dir / "metrics.json")["baseline"]["fit_key"]
+    assert read_json(Path(baseline["baseline_result_dir"]) / "metrics.json")["baseline"]["fit_key"] == val_key
 
     inference_dir = run_independent_inference(slot, device="cpu", input_dir=test_dir)
     assert inference_dir == slot / "test_result/inference_result"

@@ -26,9 +26,11 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     assert default_cfg.input.smooth_use is True
     assert default_cfg.input.d1_use is True
     assert default_cfg.model.intensity_fusion_weight == 0.7
+    assert default_cfg.training.supcon_cross_source_weight == 2.0
 
     # 关闭双塔时，即使开启 d1_use 也仍构建原单塔 3 通道模型。
     single_d1 = build_config({"d1_use": True, "dual_view_use": False, "target_points": 32})
+    assert single_d1.training.supcon_cross_source_weight == 2.0
     single_spec = build_model_spec(single_d1.model, build_input_spec(single_d1.input))
     assert single_spec.in_channels == 3
     assert single_spec.dual_view_enable is False

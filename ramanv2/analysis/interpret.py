@@ -250,8 +250,10 @@ def _analyze_task(
             amp_enable=analysis_config.ig_amp_use,
         )
     with _record_timing(timings, "layer_attribution", device):
-        # 层归因同样需要保存激活与梯度，沿用 IG 限制后的光谱批量。
-        layer_scores = compute_layer_attribution(model, inputs[:result.batch_size], labels[:result.batch_size])
+        # 保留首批样本，IG 降级只改变单次计算量。
+        layer_scores = compute_layer_attribution(
+            model, inputs[:batch_size], labels[:batch_size], batch_size=result.batch_size,
+        )
     with _record_timing(timings, "plots_and_csv"):
         save_task_reports(
             figure_dir,
@@ -329,12 +331,6 @@ def _write_analysis_log(
     channel = ig_result.channel_importance
     sampled_classes = np.count_nonzero(ig_result.sample_counts)
     precision = "BF16 AMP" if ig_result.amp_dtype == torch.bfloat16 else "FP32"
-    ig_steps = getattr(ig_result, "ig_steps", None)
-    quadrature_line = (
-        f"IG quadrature: Gauss-Legendre ({ig_steps} steps)"
-        if ig_steps is not None
-        else "IG quadrature: Gauss-Legendre"
-    )
     lines = [
         f"Analysis target: {level_name}",
         "Using device: "
@@ -343,7 +339,8 @@ def _write_analysis_log(
         f"deterministic={execution_config.deterministic})",
         "",
         "=== Computing input channel importance and band importance ===",
-        quadrature_line,
+        f"IG quadrature: Gauss-Legendre ({ig_result.ig_steps} steps)",
+        f"IG batch size: {ig_result.batch_size}",
         f"IG precision: {precision}",
         f"IG coverage: {sampled_classes}/{len(ig_result.sample_counts)} classes, {ig_result.sample_count} spectra",
         f"Using channel names: {list(channel_names[: len(channel)])}",

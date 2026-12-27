@@ -114,7 +114,7 @@ class TrainingConfig:
     use_supcon_loss: bool = True
     supcon_loss_weight: float = 0.01
     supcon_tau: float = 0.12
-    supcon_cross_source_weight: float = 1.0
+    supcon_cross_source_weight: float = 2.0  # 单塔和双塔强度塔的跨来源同类正对权重，导数塔保持等权。
     supcon_start: int = 25
     supcon_end: int = 45
     decay_start_ratio: float = 0.6

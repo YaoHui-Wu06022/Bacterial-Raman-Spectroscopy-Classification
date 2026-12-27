@@ -1,4 +1,5 @@
 import csv
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,16 +9,14 @@ import torch
 
 from ramanv2.analysis import integrated_gradients, interpret
 from ramanv2.analysis.attribution_report import save_task_reports
+from ramanv2.analysis.layer_attribution import compute_layer_attribution
 from ramanv2.core.config import build_config
 from ramanv2.core.input_spec import build_input_spec
 from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.runtime import index
 from ramanv2.data.runtime.index import DatasetIndex
-from ramanv2.experiments.data_context import (
-    _preload_train_archive_intensities,
-    load_experiment_data_context,
-)
+from ramanv2.experiments.data_context import load_experiment_data_context
 from ramanv2.experiments.run_context import (
     HIERARCHY_META_FILE_NAME,
     TRAIN_ARCHIVE_NAME,
@@ -61,6 +60,7 @@ def test_umap_and_attribution_publish_independently(tmp_path, monkeypatch):
             channel_importance=np.ones(1),
             sample_counts=np.array([1]),
             sample_count=1,
+            batch_size=1,
             amp_dtype=None,
             ig_steps=analysis_config.ig_steps,
         ), {}
@@ -78,7 +78,7 @@ def test_umap_and_attribution_publish_independently(tmp_path, monkeypatch):
     assert attribution_path.read_bytes() == b"new attribution"
 
 
-def test_ig_fusion_oom_recovery_and_numerical_guards(monkeypatch):
+def test_ig_fusion_and_numerical_guards(monkeypatch):
     # Conv1d + BatchNorm1d 融合在输出与输入梯度上与原模型等价，且不修改原模型。
     torch.manual_seed(0)
     cfg = build_config({
@@ -116,25 +116,6 @@ def test_ig_fusion_oom_recovery_and_numerical_guards(monkeypatch):
         assert integrated_gradients._resolve_ig_amp_dtype(torch.device("cuda"), True) is None
         assert integrated_gradients._resolve_ig_amp_dtype(torch.device("cuda"), True) == torch.bfloat16
 
-    # CUDA OOM 时自动缩步块与微批拆分，归因结果与无 OOM 一致。
-    class OomAboveTwo(torch.nn.Module):
-        def __init__(self, fail_enable: bool) -> None:
-            super().__init__()
-            self.fail_enable = fail_enable
-
-        def forward(self, values):
-            if self.fail_enable and values.size(0) > 2:
-                raise torch.OutOfMemoryError("CUDA out of memory")
-            score = values.sum(dim=(1, 2))
-            return torch.stack((score, -score), dim=1)
-
-    inputs = torch.arange(24.0).reshape(4, 2, 3)
-    labels = torch.zeros(4, dtype=torch.long)
-    expected = integrated_gradients.compute_integrated_gradients(OomAboveTwo(False), inputs, labels, 4, 4, 10, 2)
-    recovered = integrated_gradients.compute_integrated_gradients(OomAboveTwo(True), inputs, labels, 4, 4, 10, 2)
-    np.testing.assert_allclose(recovered.channel_importance, expected.channel_importance, atol=1e-6)
-    np.testing.assert_allclose(recovered.band_importance, expected.band_importance, atol=1e-6)
-
     # 非有限梯度必须报错终止。
     class NonfiniteGradient(torch.nn.Module):
         def forward(self, values):
@@ -144,6 +125,47 @@ def test_ig_fusion_oom_recovery_and_numerical_guards(monkeypatch):
         integrated_gradients.compute_integrated_gradients(
             NonfiniteGradient(), torch.arange(8.0).reshape(2, 1, 4), torch.zeros(2, dtype=torch.long), 2, 2, 2, 1,
         )
+
+
+def test_attribution_releases_failed_forward_and_preserves_uneven_batches():
+    class LimitedModel(torch.nn.Module):
+        limit = 10
+        failed = None
+
+        def __init__(self):
+            super().__init__()
+            self.conv1 = torch.nn.Identity()
+            self.input_proj = torch.nn.Identity()
+
+        def forward(self, values):
+            assert self.failed is None or self.failed() is None
+            hidden = self.conv1(values + 1)
+            if len(values) > self.limit:
+                scratch = torch.empty(1)
+                self.failed = weakref.ref(scratch)
+                raise torch.OutOfMemoryError()
+            return self.input_proj(hidden.square() + 2).mean(dim=2)
+
+    model = LimitedModel()
+    inputs = torch.arange(30.0).reshape(5, 2, 3)
+    labels = torch.zeros(5, dtype=torch.long)
+    expected = compute_layer_attribution(model, inputs, labels)
+    model.limit = 2
+    assert compute_layer_attribution(model, inputs, labels) == pytest.approx(expected)
+
+    # 同一模型同时检查 OOM 重试后的数值和末尾不足一批时的累计样本数。
+    for size in (4, 5):
+        model.limit = size * 4
+        args = inputs[:size], labels[:size], size, 4, 10, 2
+        reference = integrated_gradients.compute_integrated_gradients(model, *args)
+        model.limit = 2
+        result = integrated_gradients.compute_integrated_gradients(model, *args)
+        assert result.batch_size == 2 and result.sample_count == size
+        np.testing.assert_allclose(result.channel_importance, reference.channel_importance, atol=1e-6)
+        np.testing.assert_allclose(result.band_importance, reference.band_importance, atol=1e-6)
+    model.limit = 0
+    with pytest.raises(torch.OutOfMemoryError):
+        compute_layer_attribution(model, inputs[:1], labels[:1])
 
 
 def test_small_ig_budget_selects_distinct_classes_and_only_reports_sampled_classes(tmp_path):
@@ -168,7 +190,7 @@ def test_small_ig_budget_selects_distinct_classes_and_only_reports_sampled_class
 def test_preload_train_archive_respects_flag_and_validates_split(tmp_path, monkeypatch):
     train_root, exp_dir = tmp_path / "train", tmp_path / "exp"
     exp_dir.mkdir()
-    wn = np.array([400.0, 500.0, 600.0], dtype=np.float32)
+    wn = np.array([400.0, 1100.0, 1800.0], dtype=np.float32)
     sp0, sp1 = np.array([1.0, 2.0, 3.0], dtype=np.float32), np.array([4.0, 5.0, 6.0], dtype=np.float32)
     write_arc_data(train_root / "S1" / "a.arc_data", wn, sp0)
     write_arc_data(train_root / "S1" / "b.arc_data", wn, sp1)
@@ -181,12 +203,14 @@ def test_preload_train_archive_respects_flag_and_validates_split(tmp_path, monke
         build_hierarchy_meta(hierarchy, dataset_index.get_class_names("level_1")),
     )
     save_split_files(dataset_index, [0], [1], exp_dir)
-    np.savez_compressed(
-        exp_dir / TRAIN_ARCHIVE_NAME,
-        version=np.asarray(TRAIN_ARCHIVE_VERSION), sample_count=np.asarray(1),
-        samples=np.asarray(["S1/a.arc_data"], dtype=np.str_), wavenumbers=wn, intensities=sp0[None, :],
-    )
 
+    def write_archive(axis, values):
+        np.savez_compressed(
+            exp_dir / TRAIN_ARCHIVE_NAME, version=TRAIN_ARCHIVE_VERSION, sample_count=1,
+            samples=["S1/a.arc_data"], wavenumbers=axis, intensities=values[None, :],
+        )
+
+    write_archive(wn, sp0)
     assert load_experiment_data_context(exp_dir, train_dir=train_root, load_intensity_enable=False).dataset_index._raw_intensities == {}
 
     ctx = load_experiment_data_context(
@@ -200,6 +224,13 @@ def test_preload_train_archive_respects_flag_and_validates_split(tmp_path, monke
     load.assert_called_once()
     assert load.call_args.args[0].name == "b.arc_data"
 
-    mismatch = DatasetIndex(train_root, hierarchy=hierarchy, load_intensity_enable=False)
-    assert _preload_train_archive_intensities(exp_dir, mismatch, np.array([1], dtype=np.int64)) == 0
-    assert mismatch._raw_intensities == {}
+    save_split_files(dataset_index, [1], [0], exp_dir)
+    with pytest.warns(UserWarning, match="切分不一致"):
+        load_experiment_data_context(exp_dir, train_dir=train_root)
+    save_split_files(dataset_index, [0], [1], exp_dir)
+
+    for axis, values in [(wn + 2, sp0), (wn, sp0[:2]), (wn, sp0 * np.nan)]:
+        write_archive(axis, values)
+        with pytest.warns(UserWarning, match="train_data.npz"):
+            fallback = load_experiment_data_context(exp_dir, train_dir=train_root)
+        np.testing.assert_array_equal(fallback.dataset_index.get_raw_intensity(0), sp0)

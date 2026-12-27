@@ -64,7 +64,10 @@ def evaluate_test_set(
     ``train_dir`` 用于非注册表数据集显式指定训练根。
     传入 ``baseline_spec`` 时，PCA-SVM 在相同测试谱上评估并返回其结果目录。
     """
-    context = load_experiment_data_context(source_dir, train_dir, load_intensity_enable=False)
+    context = load_experiment_data_context(
+        source_dir, train_dir, load_intensity_enable=False,
+        preload_train_archive_enable=baseline_spec is not None,
+    )
     run_entry = resolve_run_entry(context)
     level_name = run_entry.level_name
     target_device = resolve_device(device)

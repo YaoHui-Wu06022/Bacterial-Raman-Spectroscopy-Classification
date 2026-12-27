@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
-from ramanv2.common.device import resolve_amp_dtype
+from ramanv2.common.device import is_out_of_memory_error, resolve_amp_dtype
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.modeling.classifier import DualViewRamanClassifier
 
@@ -191,48 +191,6 @@ def _compute_chunk_gradient(
     return (grad * chunk_weights.view(chunk_steps, 1, 1, 1)).sum(dim=0)
 
 
-def _compute_batch_gradients(
-    model: torch.nn.Module,
-    baseline: torch.Tensor,
-    delta: torch.Tensor,
-    targets: torch.Tensor,
-    alphas: torch.Tensor,
-    weights: torch.Tensor,
-    step_chunk: int,
-    amp_dtype: torch.dtype | None,
-) -> tuple[torch.Tensor, int]:
-    """累计单个 batch 的完整加权梯度；CUDA OOM 时自动缩小步长或拆分微批重试。"""
-    gradients = torch.zeros_like(delta)
-    alpha_start = 0
-    while alpha_start < alphas.numel():
-        chunk_alphas = alphas[alpha_start : alpha_start + step_chunk]
-        chunk_weights = weights[alpha_start : alpha_start + step_chunk]
-        try:
-            gradients += _compute_chunk_gradient(
-                model, baseline, delta, targets, chunk_alphas, chunk_weights, amp_dtype,
-            )
-            alpha_start += chunk_alphas.numel()
-        except RuntimeError as error:
-            if not (isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()):
-                raise
-            if delta.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            if step_chunk > 1:
-                step_chunk = max(1, step_chunk // 2)
-                continue
-            if delta.size(0) == 1:
-                raise
-            mid = delta.size(0) // 2
-            left, step_chunk = _compute_batch_gradients(
-                model, baseline, delta[:mid], targets[:mid], alphas, weights, 1, amp_dtype,
-            )
-            right, step_chunk = _compute_batch_gradients(
-                model, baseline, delta[mid:], targets[mid:], alphas, weights, 1, amp_dtype,
-            )
-            return torch.cat((left, right), dim=0), step_chunk
-    return gradients, step_chunk
-
-
 def compute_integrated_gradients(
     model: torch.nn.Module,
     inputs: torch.Tensor,
@@ -275,13 +233,30 @@ def compute_integrated_gradients(
             parameter.requires_grad_(False)
     try:
         with grad_context:
-            for start in range(0, len(inputs), batch_size):
+            start = 0
+            while start < len(inputs):
                 values = inputs[start : start + batch_size]
                 targets = labels[start : start + batch_size]
                 delta = values - baseline
-                gradients, step_chunk = _compute_batch_gradients(
-                    ig_model, baseline, delta, targets, alphas, weights, step_chunk, amp_dtype,
-                )
+                gradients = torch.zeros_like(delta)
+                try:
+                    for offset in range(0, ig_steps, step_chunk):
+                        chunk = slice(offset, offset + step_chunk)
+                        gradients += _compute_chunk_gradient(
+                            ig_model, baseline, delta, targets, alphas[chunk], weights[chunk], amp_dtype,
+                        )
+                except RuntimeError as error:
+                    if not is_out_of_memory_error(error):
+                        raise
+                    if step_chunk > 1:
+                        step_chunk //= 2
+                    elif len(values) > 1:
+                        batch_size = len(values) // 2
+                    else:
+                        raise
+                    # 离开异常栈后从当前批首个节点重算，后续批次沿用缩小后的预算。
+                    continue
+                start += len(values)
                 attribution = delta * gradients
                 channel_total += attribution.abs().mean(dim=2).sum(dim=0)
                 bands = attribution.abs().mean(dim=1).detach().cpu().numpy()

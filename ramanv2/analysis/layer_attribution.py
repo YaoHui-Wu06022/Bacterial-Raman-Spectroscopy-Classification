@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import torch
 import torch.nn as nn
 
+from ramanv2.common.device import is_out_of_memory_error
 from ramanv2.modeling.layers import ResidualBottleneck1D
 
 
@@ -14,10 +15,35 @@ def compute_layer_attribution(
     model: torch.nn.Module,
     inputs: torch.Tensor,
     labels: torch.Tensor,
+    *,
+    batch_size: int | None = None,
 ) -> dict[str, float]:
-    """计算可分析层的归一化 ``mean(abs(activation × gradient))`` 分数。"""
+    """按样本数累积层归因，显存不足时缩小微批，全部完成后再归一化。"""
     model.eval()
     modules = _collect_attribution_modules(model)
+    batch_size = len(inputs) if batch_size is None else max(1, batch_size)
+    totals: dict[str, float] = {}
+    start = 0
+    while start < len(inputs):
+        values = inputs[start : start + batch_size]
+        try:
+            scores = _compute_layer_scores(model, modules, values, labels[start : start + batch_size])
+        except RuntimeError as error:
+            if not is_out_of_memory_error(error) or len(values) == 1:
+                raise
+            batch_size = len(values) // 2
+            continue
+        for name, score in scores.items():
+            totals[name] = totals.get(name, 0.0) + score * len(values)
+        start += len(values)
+    total = sum(totals.values()) + 1e-8 * len(inputs)
+    return {name: value / total for name, value in totals.items()}
+
+
+def _compute_layer_scores(
+    model: nn.Module, modules: dict[str, nn.Module], inputs: torch.Tensor, labels: torch.Tensor,
+) -> dict[str, float]:
+    """单个微批只对输入求导，失败时也要卸载钩子并释放本批激活。"""
     activations: dict[str, torch.Tensor] = {}
     gradients: dict[str, torch.Tensor] = {}
     hooks = []
@@ -30,18 +56,17 @@ def compute_layer_attribution(
         with grad_context:
             values = inputs.detach().requires_grad_(True)
             logits = model(values)
-            model.zero_grad(set_to_none=True)
-            logits.gather(1, labels[:, None]).sum().backward()
-        scores = {
-            name: float((activations[name] * gradients[name]).abs().mean().item())
-            for name in activations
-            if name in gradients
-        }
+            torch.autograd.grad(logits.gather(1, labels[:, None]).sum(), values)
+        names = [name for name in activations if name in gradients]
+        if not names:
+            return {}
+        scores = torch.stack([(activations[name] * gradients[name]).abs().mean() for name in names])
+        return dict(zip(names, scores.tolist(), strict=True))
     finally:
         for hook in hooks:
             hook.remove()
-    total = sum(scores.values())
-    return {name: value / (total + 1e-8) for name, value in scores.items()}
+        activations.clear()
+        gradients.clear()
 
 
 def merge_layer_attribution_scores(layer_scores: dict[str, float]) -> dict[str, float]:
@@ -105,7 +130,7 @@ def _resolve_layer_group_name(name: str) -> str:
 def _build_forward_hook(storage: dict[str, torch.Tensor], name: str):
     """构建保存层输出的临时 hook。"""
     def store_output(_module, _inputs, output) -> None:
-        storage[name] = output[0] if isinstance(output, tuple) else output
+        storage[name] = (output[0] if isinstance(output, tuple) else output).detach()
 
     return store_output
 

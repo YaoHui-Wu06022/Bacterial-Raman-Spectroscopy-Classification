@@ -325,11 +325,10 @@ def reconcile_bead_reviews(root: Path, shift_root: Path, pipeline: PipelineState
 
 
 def reconcile_cleaning_records(
-    root_dir: Path | str, state: CleaningState | PipelineState, *, physical_catalog: dict[str, set[str]] | None = None,
+    root_dir: Path | str, pipeline: PipelineState, *, physical_catalog: dict[str, set[str]] | None = None,
 ) -> bool:
     """按当前磁盘清理已删除日期和文件夹的历史审核记录，并校验小球数据变化。"""
     root = Path(root_dir).resolve()
-    pipeline = state if isinstance(state, PipelineState) else PipelineState(cleaning=state)
     changed = reconcile_bead_reviews(root, root.parent / "shift_data", pipeline)
     state = pipeline.cleaning
     for date_name in list(state.folder_catalog):

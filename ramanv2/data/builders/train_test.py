@@ -42,12 +42,9 @@ def _report_build_progress(
         progress_callback(stage, done, total)
 
 
-def _iter_init_groups(input_dir: Path | str):
-    """按叶子目录分组迭代目录形式的 init 数据。"""
-    input_path = Path(input_dir).resolve()
-    if not input_path.is_dir():
-        raise FileNotFoundError(f"Missing init directory: {input_path}")
-    for leaf_dir, filenames in iter_arc_dirs(input_path):
+def _iter_init_groups(input_path: Path, folders):
+    """复用进度统计的文件清单，逐夹读取光谱。"""
+    for leaf_dir, filenames in folders:
         samples = [
             (filename, *read_arc_data(leaf_dir / filename))
             for filename in filenames
@@ -205,20 +202,22 @@ def build_train(
     try:
         worker_count = _resolve_build_worker_count()
         print(f"- Preprocess workers: {worker_count}")
-        total_spectra = sum(len(filenames) for _, filenames in iter_arc_dirs(input_path))
+        folders = list(iter_arc_dirs(input_path))
+        total_spectra = sum(len(names) for _, names in folders)
         processed_spectra = 0
         _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
-        for relative_dir, leaf_name, physical_samples in _iter_physical_clean_groups(
+        cleaned_groups = _iter_physical_clean_groups(
             profile,
             input_config,
             config,
-            _iter_init_groups(input_path),
+            _iter_init_groups(input_path, folders),
             reference_wavenumbers,
-        ):
+        )
+        for (_, names), (relative_dir, leaf_name, physical_samples) in zip(folders, cleaned_groups, strict=True):
             target_relative = hierarchy.init_class_relative(relative_dir, leaf_name)
             renamed_samples = _prefix_spectra(leaf_name, physical_samples)
             merged.setdefault(target_relative.as_posix(), []).extend(renamed_samples)
-            processed_spectra += len(physical_samples)
+            processed_spectra += len(names)
             _report_build_progress(progress_callback, "预处理光谱", processed_spectra, total_spectra)
 
         built_groups = 0
@@ -295,11 +294,12 @@ def build_test(
     groups_built = 0
     spectra_built = 0
     target_level = hierarchy.level_names[-1]
-    total_spectra = sum(len(filenames) for _, filenames in iter_arc_dirs(input_path))
-    processed_spectra = 0
-    _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
     try:
-        for relative_dir, leaf_name, raw_samples in _iter_init_groups(input_path):
+        folders = list(iter_arc_dirs(input_path))
+        total_spectra = sum(len(names) for _, names in folders)
+        processed_spectra = 0
+        _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
+        for _, leaf_name, raw_samples in _iter_init_groups(input_path, folders):
             cleaned = _physical_clean_group(
                 profile,
                 input_config,

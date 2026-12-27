@@ -31,6 +31,7 @@ from ramanv2.experiments.run_context import (
     HIERARCHY_META_FILE_NAME,
     open_experiment_context,
 )
+from ramanv2.experiments.train_archive import save_or_validate_train_archive
 from ramanv2.data.runtime.augmentation import build_augmentation_spec
 from ramanv2.data.runtime.dataset import RamanDataset
 from ramanv2.data.runtime.index import DatasetIndex
@@ -42,7 +43,6 @@ from ramanv2.training.loop import TrainArtifacts, TrainResult, run_train_loop
 from ramanv2.training.optimizer import build_loader
 from ramanv2.training.run_context import RunContext, open_run_context
 from ramanv2.training.sampler import SourceBalancedBatchSampler
-from ramanv2.training.snapshot import save_or_validate_train_archive
 from ramanv2.training.split import (
     TrainTask,
     build_train_task,
@@ -134,7 +134,7 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
         experiment_context.experiment_dir,
     )
     if request.train_archive_enable:
-        save_or_validate_train_archive(experiment_context, dataset_index, train_indices)
+        save_or_validate_train_archive(experiment_context, dataset_index, train_indices, config.input)
     train_task = build_train_task(dataset_index, train_indices, validation_indices)
 
     train_dataset = RamanDataset(

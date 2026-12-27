@@ -5,18 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from zipfile import BadZipFile
+from warnings import warn
 
 import numpy as np
 
-from ramanv2.common.paths import normalize_relpath
 from ramanv2.core.config import Config
 from ramanv2.experiments.snapshot import load_run_snapshot
 from ramanv2.experiments.run_context import (
     HIERARCHY_META_FILE_NAME,
     TRAIN_ARCHIVE_NAME,
-    TRAIN_ARCHIVE_VERSION,
 )
+from ramanv2.experiments.train_archive import load_train_archive
 from ramanv2.experiments.run_manifest import (
     RunEntry,
     assert_hierarchy_compatible,
@@ -86,8 +85,14 @@ def load_experiment_data_context(
         )
     train_indices, validation_indices = split
     train_indices_array = np.asarray(train_indices, dtype=np.int64)
-    if load_intensity_enable or preload_train_archive_enable:
-        _preload_train_archive_intensities(experiment_dir, dataset_index, train_indices_array)
+    archive_path = experiment_dir / TRAIN_ARCHIVE_NAME
+    if (load_intensity_enable or preload_train_archive_enable) and archive_path.is_file():
+        try:
+            paths, values = load_train_archive(archive_path, dataset_index, train_indices_array, config.input)
+        except ValueError as error:
+            warn(f"{error}，本次改从磁盘读取训练谱", stacklevel=2)
+        else:
+            dataset_index.preload_raw_intensities(dict(zip(paths, values, strict=True)))
     if load_intensity_enable:
         dataset_index.load_missing_raw_intensities()
     return ExperimentDataContext(
@@ -104,37 +109,3 @@ def load_experiment_data_context(
 def resolve_run_entry(context: ExperimentDataContext) -> RunEntry:
     """定位实验根目录的末层模型。"""
     return find_run_entry(context.experiment_dir, context.meta)
-
-
-def _preload_train_archive_intensities(
-    experiment_dir: Path,
-    dataset_index: DatasetIndex,
-    train_indices: np.ndarray,
-) -> int:
-    """校验 train_data.npz 与当前训练切分一致后，预加载训练光谱强度以减少小文件读盘。"""
-    archive_path = experiment_dir / TRAIN_ARCHIVE_NAME
-    if not archive_path.is_file():
-        return 0
-    expected_paths = [
-        normalize_relpath(Path(dataset_index.samples[int(index)]).relative_to(dataset_index.root_dir))
-        for index in train_indices
-    ]
-    try:
-        with np.load(archive_path, allow_pickle=False) as archive:
-            if int(archive["version"]) != TRAIN_ARCHIVE_VERSION:
-                return 0
-            sample_count = int(archive["sample_count"])
-            actual_paths = [normalize_relpath(str(item)) for item in archive["samples"]]
-            intensities = np.asarray(archive["intensities"], dtype=np.float32)
-    except (KeyError, ValueError, OSError, BadZipFile):
-        return 0
-    if (
-        sample_count != len(expected_paths)
-        or intensities.ndim != 2
-        or intensities.shape[0] != len(expected_paths)
-        or sorted(actual_paths) != sorted(expected_paths)
-    ):
-        return 0
-    intensities.setflags(write=False)
-    mapping = {path: intensities[index] for index, path in enumerate(actual_paths)}
-    return dataset_index.preload_raw_intensities(mapping)
