@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -46,10 +47,15 @@ def _compute_layer_scores(
     """单个微批只对输入求导，失败时也要卸载钩子并释放本批激活。"""
     activations: dict[str, torch.Tensor] = {}
     gradients: dict[str, torch.Tensor] = {}
-    hooks = []
-    for name, module in modules.items():
-        hooks.append(module.register_forward_hook(_build_forward_hook(activations, name)))
-        hooks.append(module.register_full_backward_hook(_build_backward_hook(gradients, name)))
+
+    def capture_output(name, _module, _inputs, output):
+        # LSTM 的第一个输出是序列特征。直接监听该张量，避免为每层包装反向钩子。
+        tensor = output[0] if isinstance(output, tuple) else output
+        if tensor.requires_grad:
+            activations[name] = tensor.detach()
+            tensor.register_hook(partial(gradients.__setitem__, name))
+
+    hooks = [module.register_forward_hook(partial(capture_output, name)) for name, module in modules.items()]
     has_rnn = any(isinstance(module, nn.RNNBase) for module in model.modules())
     grad_context = torch.backends.cudnn.flags(enabled=False) if has_rnn else nullcontext()
     try:
@@ -116,28 +122,9 @@ def _collect_attribution_modules(model: torch.nn.Module) -> dict[str, torch.nn.M
 def _resolve_layer_group_name(name: str) -> str:
     """将模块路径映射为日志使用的 stage 名称；双塔保留分支标识。"""
     branch_label, relative_name = _split_branch_prefix(name)
-    if relative_name.startswith("stem_branches"):
-        stage = "stem"
-    elif relative_name.startswith("transformer"):
-        stage = "transformer"
-    elif relative_name.startswith("lstm"):
-        stage = "lstm"
+    for prefix, stage in (("stem_branches", "stem"), ("transformer", "transformer"), ("lstm", "lstm")):
+        if relative_name.startswith(prefix):
+            break
     else:
-        stage = relative_name.split(".", 1)[0]
+        stage = relative_name.partition(".")[0]
     return f"{branch_label}.{stage}" if branch_label is not None else stage
-
-
-def _build_forward_hook(storage: dict[str, torch.Tensor], name: str):
-    """构建保存层输出的临时 hook。"""
-    def store_output(_module, _inputs, output) -> None:
-        storage[name] = (output[0] if isinstance(output, tuple) else output).detach()
-
-    return store_output
-
-
-def _build_backward_hook(storage: dict[str, torch.Tensor], name: str):
-    """构建保存层输出梯度的临时 hook。"""
-    def store_gradient(_module, _grad_inputs, grad_outputs) -> None:
-        storage[name] = grad_outputs[0]
-
-    return store_gradient

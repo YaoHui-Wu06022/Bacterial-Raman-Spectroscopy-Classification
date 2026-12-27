@@ -99,16 +99,15 @@ def load_hierarchy_meta(path: Path | str) -> dict[str, Any] | None:
         raise ValueError(f"实验清单格式无效，请使用当前格式：{target}")
     if len(levels) != 1 and meta["label_schema"] == FLAT_LABEL_SCHEMA:
         raise ValueError(f"单层标签清单必须只有一个类别层：{target}")
-    if any(
-        not isinstance(name, str)
-        or len(name.split("/")) != len(levels)
-        or not all(part.strip() for part in name.split("/"))
-        for name in names
-    ) or len(set(names)) != len(names):
-        raise ValueError(f"实验类名必须完整且唯一：{target}")
+    class_names = set()
+    for name in names:
+        parts = name.split("/") if isinstance(name, str) else []
+        if len(parts) != len(levels) or not all(part.strip() for part in parts) or name in class_names:
+            raise ValueError(f"实验类名必须完整且唯一：{target}")
+        class_names.add(name)
     aliases = meta.get("prefix_aliases", {})
     if not isinstance(aliases, dict) or any(
-        not prefix or prefix != prefix.upper() or not isinstance(name, str) or name not in names
+        not prefix or prefix != prefix.upper() or not isinstance(name, str) or name not in class_names
         for prefix, name in aliases.items()
     ):
         raise ValueError(f"实验前缀别名必须指向模型类别：{target}")

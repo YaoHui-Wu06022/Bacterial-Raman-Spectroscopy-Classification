@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from torch.nn.utils.fusion import fuse_conv_bn_eval
+from torch.nn.utils.fusion import fuse_conv_bn_weights
 
 from ramanv2.common.device import is_out_of_memory_error, resolve_amp_dtype
 from ramanv2.data.runtime.input import InputPreprocessor
@@ -30,6 +30,22 @@ class IntegratedGradientsResult:
     ig_steps: int = 8
 
 
+def _select_task_samples(context, task, indices) -> tuple[np.ndarray, np.ndarray]:
+    """训练和验证共用任务类别顺序，完整类别空间直接按列取标签。"""
+    dataset = context.dataset_index
+    indices = np.asarray(indices, dtype=np.int64)
+    labels = dataset.level_labels[indices, dataset.head_name_to_idx[task.level_name]]
+    if tuple(task.class_ids) == tuple(range(len(task.class_ids))):
+        valid = (labels >= 0) & (labels < len(task.class_ids))
+    else:
+        local_ids = {class_id: i for i, class_id in enumerate(task.class_ids)}
+        labels = np.fromiter((local_ids.get(int(label), -1) for label in labels), dtype=np.int64)
+        valid = labels >= 0
+    if not valid.any():
+        raise RuntimeError("分析范围没有有效样本")
+    return indices[valid], labels[valid]
+
+
 def collect_task_inputs(
     context,
     task,
@@ -41,32 +57,12 @@ def collect_task_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """将任务范围内 train 或 val 的原始谱按批转换为模型输入张量。"""
     indices = task.train_indices if split_name == "train" else task.validation_indices
-    if sample_indices is not None:
-        indices = np.asarray(sample_indices, dtype=np.int64)
-    level_index = context.dataset_index.head_name_to_idx[task.level_name]
-    local_ids = {class_id: index for index, class_id in enumerate(task.class_ids)}
-    selected_indices: list[int] = []
-    labels: list[int] = []
-    for sample_index in indices:
-        class_id = int(context.dataset_index.level_labels[sample_index, level_index])
-        local_id = local_ids.get(class_id)
-        if local_id is None:
-            continue
-        selected_indices.append(int(sample_index))
-        labels.append(local_id)
-    if not selected_indices:
-        raise RuntimeError("分析范围没有有效样本")
+    selected, labels = _select_task_samples(context, task, indices if sample_indices is None else sample_indices)
     preprocessor = InputPreprocessor(context.input_spec, device)
-    step = max(int(batch_size), 1)
-    batches: list[torch.Tensor] = []
-    for start in range(0, len(selected_indices), step):
-        chunk = selected_indices[start : start + step]
-        raw_batch = np.stack(
-            [context.dataset_index.get_raw_intensity(index) for index in chunk],
-            axis=0,
-        )
-        batches.append(preprocessor.preprocess_batch(torch.from_numpy(raw_batch)))
-    return torch.cat(batches, dim=0), torch.tensor(labels, dtype=torch.long, device=device)
+    spectra = (context.dataset_index.get_raw_intensity(int(i)) for i in selected)
+    batches = list(preprocessor.iter_input_batches(spectra, max(int(batch_size), 1)))
+    inputs = batches[0] if len(batches) == 1 else torch.cat(batches)
+    return inputs, torch.as_tensor(labels, dtype=torch.long, device=device)
 
 
 def select_balanced_task_sample_indices(
@@ -82,37 +78,18 @@ def select_balanced_task_sample_indices(
         raise ValueError("归因样本总数上限必须至少为 1")
     if max_per_class < 1:
         raise ValueError("每类归因样本上限必须至少为 1")
-    source_indices = (
-        task.train_indices if split_name == "train" else task.validation_indices
-    )
-    level_index = context.dataset_index.head_name_to_idx[task.level_name]
-    local_ids = {class_id: index for index, class_id in enumerate(task.class_ids)}
-    local_labels = np.asarray(
-        [
-            local_ids.get(int(context.dataset_index.level_labels[index, level_index]), -1)
-            for index in source_indices
-        ],
-        dtype=np.int64,
-    )
-    valid_positions = np.flatnonzero(local_labels >= 0)
-    valid_labels = local_labels[valid_positions]
-    class_ids = np.unique(valid_labels)
-    if class_ids.size == 0:
-        raise RuntimeError("分析范围没有有效样本")
+    indices = task.train_indices if split_name == "train" else task.validation_indices
+    selected, labels = _select_task_samples(context, task, indices)
+    class_ids = np.unique(labels)
     rng = np.random.default_rng(seed)
     if class_ids.size > total_limit:
         class_ids = rng.choice(class_ids, size=total_limit, replace=False)
     quota = min(max_per_class, total_limit // class_ids.size)
     selected_positions = []
     for class_id in class_ids:
-        positions = valid_positions[np.flatnonzero(valid_labels == class_id)]
-        selected_positions.append(
-            rng.choice(positions, size=min(quota, positions.size), replace=False)
-        )
-    return np.asarray(
-        source_indices[rng.permutation(np.concatenate(selected_positions))],
-        dtype=np.int64,
-    )
+        positions = np.flatnonzero(labels == class_id)
+        selected_positions.append(rng.choice(positions, size=min(quota, positions.size), replace=False))
+    return selected[rng.permutation(np.concatenate(selected_positions))]
 
 
 def _resolve_ig_batch_sizes(
@@ -147,20 +124,23 @@ def _resolve_ig_amp_dtype(device: torch.device, amp_enable: bool) -> torch.dtype
     return dtype if dtype == torch.bfloat16 else None
 
 
+@torch.no_grad()
 def _build_fused_eval_model(model: torch.nn.Module) -> torch.nn.Module:
     """若含 BatchNorm1d，则在副本上融合 eval 态 Conv1d+BN 以减少反向读写，不改原模型。"""
     if not any(isinstance(module, torch.nn.BatchNorm1d) for module in model.modules()):
         return model
-    fused = copy.deepcopy(model).eval()
+    fused = copy.deepcopy(model).eval().requires_grad_(False)
     for module in fused.modules():
         if not isinstance(module, torch.nn.Sequential):
             continue
         for index in range(len(module) - 1):
-            if isinstance(module[index], torch.nn.Conv1d) and isinstance(module[index + 1], torch.nn.BatchNorm1d):
-                module[index] = fuse_conv_bn_eval(module[index], module[index + 1])
+            conv, bn = module[index], module[index + 1]
+            if isinstance(conv, torch.nn.Conv1d) and isinstance(bn, torch.nn.BatchNorm1d):
+                # 模型已经整体复制，只融合副本的参数，避免再次复制每个卷积模块。
+                conv.weight, conv.bias = fuse_conv_bn_weights(
+                    conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias,
+                )
                 module[index + 1] = torch.nn.Identity()
-    for parameter in fused.parameters():
-        parameter.requires_grad_(False)
     return fused
 
 
@@ -214,7 +194,10 @@ def compute_integrated_gradients(
     baseline = inputs.mean(dim=0, keepdim=True)
     channel_total = torch.zeros(inputs.size(1), device=inputs.device)
     band_total = np.zeros((class_count, inputs.size(2)), dtype=np.float64)
+    mean_total = np.zeros_like(band_total)
     sample_counts = np.zeros(class_count, dtype=np.int64)
+    spectra = inputs[:, 0].detach().cpu().numpy()
+    class_ids = labels.detach().cpu().tolist()
     nodes, raw_weights = np.polynomial.legendre.leggauss(ig_steps)
     alphas = torch.tensor(0.5 * (nodes + 1.0), device=inputs.device, dtype=inputs.dtype)
     weights = torch.tensor(0.5 * raw_weights, device=inputs.device, dtype=inputs.dtype)
@@ -225,12 +208,9 @@ def compute_integrated_gradients(
         ig_model, batch_size, inputs.size(2), ig_steps, inputs.device.type, amp_dtype=amp_dtype,
     )
     # 归因仅对输入求导，未克隆时临时冻结权重以跳过参数梯度计算。
-    saved_requires_grad = (
-        [parameter.requires_grad for parameter in ig_model.parameters()] if ig_model is model else []
-    )
-    if ig_model is model:
-        for parameter in ig_model.parameters():
-            parameter.requires_grad_(False)
+    trainable = [p for p in model.parameters() if p.requires_grad] if ig_model is model else []
+    for parameter in trainable:
+        parameter.requires_grad_(False)
     try:
         with grad_context:
             start = 0
@@ -256,53 +236,37 @@ def compute_integrated_gradients(
                         raise
                     # 离开异常栈后从当前批首个节点重算，后续批次沿用缩小后的预算。
                     continue
-                start += len(values)
-                attribution = delta * gradients
-                channel_total += attribution.abs().mean(dim=2).sum(dim=0)
-                bands = attribution.abs().mean(dim=1).detach().cpu().numpy()
+                attribution = (delta * gradients).abs()
+                channel_total += attribution.mean(dim=2).sum(dim=0)
+                bands = attribution.mean(dim=1).detach().cpu().numpy()
                 if not np.isfinite(bands).all():
                     raise RuntimeError("IG 归因出现 NaN 或 Inf，请检查输入、模型权重或归因精度")
-                for index, class_id in enumerate(targets.detach().cpu().tolist()):
+                # 微批成功后再累计，确保波段归因和均谱取同一批样本，重试不会重复计数。
+                for index, band_values in enumerate(bands, start):
+                    class_id = class_ids[index]
                     if sample_counts[class_id] >= max_per_class:
                         continue
-                    band_total[class_id] += bands[index]
+                    band_total[class_id] += band_values
+                    mean_total[class_id] += spectra[index]
                     sample_counts[class_id] += 1
+                start += len(values)
     finally:
-        for parameter, flag in zip(ig_model.parameters(), saved_requires_grad):
-            parameter.requires_grad_(flag)
+        for parameter in trainable:
+            parameter.requires_grad_(True)
     channel = (channel_total / max(len(inputs), 1)).detach().cpu().numpy()
     channel_sum = channel.sum()
     if not np.isfinite(channel_sum):
         raise RuntimeError("IG 通道归因出现 NaN 或 Inf，请检查输入、模型权重或归因精度")
     channel /= channel_sum + 1e-8
-    band = band_total / np.maximum(sample_counts[:, None], 1)
-    mean_spectra, mean_counts = _compute_mean_spectra(inputs, labels, class_count, max_per_class)
+    counts = np.maximum(sample_counts[:, None], 1)
     return IntegratedGradientsResult(
         channel_importance=channel,
-        band_importance=band,
+        band_importance=band_total / counts,
         sample_counts=sample_counts,
-        mean_spectra=mean_spectra,
-        mean_counts=mean_counts,
+        mean_spectra=mean_total / counts,
+        mean_counts=sample_counts.copy(),
         sample_count=len(inputs),
         batch_size=batch_size,
         amp_dtype=amp_dtype,
         ig_steps=ig_steps,
     )
-
-
-def _compute_mean_spectra(
-    inputs: torch.Tensor,
-    labels: torch.Tensor,
-    class_count: int,
-    max_per_class: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """按类别聚合模型主输入通道，用于波段图中的平均谱。"""
-    mean_total = np.zeros((class_count, inputs.size(2)), dtype=np.float64)
-    mean_counts = np.zeros(class_count, dtype=np.int64)
-    spectra = inputs[:, 0].detach().cpu().numpy()
-    for index, class_id in enumerate(labels.detach().cpu().tolist()):
-        if mean_counts[class_id] >= max_per_class:
-            continue
-        mean_total[class_id] += spectra[index]
-        mean_counts[class_id] += 1
-    return mean_total / np.maximum(mean_counts[:, None], 1), mean_counts

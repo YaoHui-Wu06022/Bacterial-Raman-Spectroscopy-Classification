@@ -10,7 +10,7 @@ import pandas as pd
 import seaborn as sns
 from matplotlib.artist import setp
 from matplotlib.figure import Figure
-from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
 
 from ramanv2.common.file_ops import write_json
 from ramanv2.common.metrics import compute_classification_metrics
@@ -44,20 +44,10 @@ def write_model_report(
     ``metric_class_ids`` 限定分类报告与 macro 指标参与的类别，None 表示全部；
     独立测试传入有样本覆盖的类别，避免 support=0 的类按 F1=0 拉低 macro。
     """
-    target_dir = Path(result_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    _write_classification_outputs(
-        target_dir,
-        class_names,
-        paths,
-        labels,
-        predictions,
-        report_name=None,
-        sample_name=sample_name,
-        extra_summary=extra_summary,
-        metric_class_ids=metric_class_ids,
+    return _write_classification_outputs(
+        Path(result_dir), class_names, paths, labels, predictions,
+        sample_name=sample_name, extra_summary=extra_summary, metric_class_ids=metric_class_ids,
     )
-    return target_dir
 
 
 def write_mapped_parent_report(
@@ -108,19 +98,10 @@ def write_baseline_report(
     extra_summary: Mapping[str, Any] | None = None,
 ) -> Path:
     """写入 PCA-SVM 的指标文本和混淆矩阵。"""
-    target_dir = Path(result_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    _write_classification_outputs(
-        target_dir,
-        class_names,
-        (),
-        labels,
-        predictions,
-        report_name="metrics.txt",
-        sample_name=None,
-        extra_summary=extra_summary,
+    return _write_classification_outputs(
+        Path(result_dir), class_names, None, labels, predictions,
+        sample_name=None, extra_summary=extra_summary,
     )
-    return target_dir
 
 
 def write_pca_scatter(
@@ -149,19 +130,19 @@ def write_pca_scatter(
 def _write_classification_outputs(
     result_dir: Path,
     class_names: Sequence[str],
-    paths: Sequence[str],
+    paths: Sequence[str] | None,
     labels: Sequence[int],
     predictions: Sequence[int],
     *,
-    report_name: str | None,
     sample_name: str | None,
     extra_summary: Mapping[str, Any] | None = None,
     metric_class_ids: Sequence[int] | None = None,
-) -> None:
+) -> Path:
     """以统一指标内核生成一个分类结果目录。
 
     混淆矩阵保持模型完整类别布局，分类报告与 macro 指标按 ``metric_class_ids`` 取子集。
     """
+    result_dir.mkdir(parents=True, exist_ok=True)
     label_values = np.asarray(labels, dtype=np.int64)
     prediction_values = np.asarray(predictions, dtype=np.int64)
     if label_values.size == 0:
@@ -169,76 +150,41 @@ def _write_classification_outputs(
     class_ids = list(range(len(class_names)))
     metric_ids = class_ids if metric_class_ids is None else list(metric_class_ids)
     metrics = compute_classification_metrics(label_values, prediction_values, metric_ids)
-    report = classification_report(
-        label_values,
-        prediction_values,
-        labels=class_ids,
-        target_names=list(class_names),
-        output_dict=True,
-        zero_division=0,
+    # 仅取每类指标，不重复生成 sklearn 的文本报告和多组平均值。
+    columns = precision_recall_fscore_support(
+        label_values, prediction_values, labels=class_ids, average=None, zero_division=0,
     )
-    if report_name is not None:
-        (result_dir / report_name).write_text(
-            _format_report(
-                report,
-                [class_names[class_id] for class_id in metric_ids],
-                metrics,
-            ),
-            encoding="utf-8",
-        )
+    classes = [
+        {"name": name, "precision": float(p), "recall": float(r), "f1_score": float(f1), "support": int(n)}
+        for name, p, r, f1, n in zip(class_names, *columns, strict=True)
+    ]
+    if paths is None:
+        text = _format_report([classes[i] for i in metric_ids], metrics)
+        (result_dir / "metrics.txt").write_text(text, encoding="utf-8")
     matrix = confusion_matrix(label_values, prediction_values, labels=class_ids)
     _write_confusion_matrix(result_dir / CONFUSION_MATRIX_FILE_NAME, matrix, class_names)
     if sample_name is not None:
         pd.DataFrame(
             {"path": list(paths), "label_true": label_values, "label_pred": prediction_values}
         ).to_csv(result_dir / sample_name, index=False)
-    _write_metrics_json(result_dir, class_names, report, metrics, matrix, extra_summary)
-
-
-def _write_metrics_json(
-    result_dir: Path,
-    class_names: Sequence[str],
-    report: dict,
-    metrics: dict[str, float],
-    matrix: np.ndarray,
-    extra_summary: Mapping[str, Any] | None = None,
-) -> None:
-    """写入供界面稳定读取的评估摘要。"""
-    support = int(matrix.sum())
-    classes = [
-        {
-            "name": name,
-            "precision": float(report[name]["precision"]),
-            "recall": float(report[name]["recall"]),
-            "f1_score": float(report[name]["f1-score"]),
-            "support": int(report[name]["support"]),
-        }
-        for name in class_names
-    ]
-    values = {
-        "summary": {
-            "accuracy": float(metrics["accuracy"]),
-            "macro_f1": float(metrics["macro_f1"]),
-            "macro_recall": float(metrics["macro_recall"]),
-            "support": support,
-        },
+    write_json(result_dir / METRICS_FILE_NAME, {
+        "summary": {**metrics, "support": int(matrix.sum())},
         "classes": classes,
-        "matrix": matrix.astype(int).tolist(),
-    }
-    values.update(extra_summary or {})
-    write_json(result_dir / METRICS_FILE_NAME, values)
+        "matrix": matrix.tolist(),
+        **(extra_summary or {}),
+    })
+    return result_dir
 
 
-def _format_report(report: dict, class_names: Sequence[str], metrics: dict[str, float]) -> str:
-    """将 sklearn 报告整理为固定的可读文本格式。"""
+def _format_report(classes: list[dict], metrics: dict[str, float]) -> str:
+    """将每类指标整理为固定的可读文本格式。"""
     lines = [f"{'':<20}{'precision':>12}{'recall':>12}{'f1-score':>12}{'support':>12}", ""]
-    for name in class_names:
-        row = report[name]
+    for row in classes:
         lines.append(
-            f"{name:<20}{row['precision'] * 100:>11.4f}%{row['recall'] * 100:>11.4f}%"
-            f"{row['f1-score'] * 100:>11.4f}%{int(round(row['support'])):>12d}"
+            f"{row['name']:<20}{row['precision'] * 100:>11.4f}%{row['recall'] * 100:>11.4f}%"
+            f"{row['f1_score'] * 100:>11.4f}%{row['support']:>12d}"
         )
-    support = int(sum(report[name]["support"] for name in class_names))
+    support = sum(row["support"] for row in classes)
     lines.extend(
         [
             "",

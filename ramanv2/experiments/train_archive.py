@@ -96,7 +96,7 @@ def load_train_archive(
         with np.load(path, allow_pickle=False) as archive:
             if archive["version"].item() != TRAIN_ARCHIVE_VERSION:
                 raise ValueError("版本不兼容")
-            actual_paths = [normalize_relpath(str(item)) for item in archive["samples"]]
+            actual_paths = [normalize_relpath(str(item)) for item in archive["samples"].tolist()]
             if archive["sample_count"].item() != len(paths) or (
                 actual_paths != paths and sorted(actual_paths) != sorted(paths)
             ):
@@ -108,9 +108,11 @@ def load_train_archive(
     _validate_spectra(path, axis, intensities, len(paths), input_config)
     if verify_current_enable:
         # 续训按路径核对已缓存的原谱。评估和归因仍以实验快照为准。
-        index_by_path = dict(zip(paths, train_indices, strict=True))
-        for sample, row in zip(actual_paths, intensities, strict=True):
-            if not np.array_equal(row, dataset.get_raw_intensity(index_by_path[sample])):
+        if actual_paths != paths:
+            index_by_path = dict(zip(paths, train_indices, strict=True))
+            train_indices = map(index_by_path.__getitem__, actual_paths)
+        for sample, row, index in zip(actual_paths, intensities, train_indices, strict=True):
+            if not np.array_equal(row, dataset.get_raw_intensity(index)):
                 raise ValueError(f"训练光谱强度与快照不一致：{sample}，请恢复原始训练谱或使用新实验目录")
     intensities.setflags(write=False)
     return actual_paths, intensities

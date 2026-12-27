@@ -64,15 +64,9 @@ def load_experiment_data_context(
     if meta is None:
         raise FileNotFoundError(f"缺少 {HIERARCHY_META_FILE_NAME}：{experiment_dir}")
     if train_dir is None:
-        selection = resolve_selection(
-            config.dataset.dataset_id,
-            config.dataset.profile_id,
-        )
-        resolved_train_dir = selection.train_dir
-    else:
-        resolved_train_dir = Path(train_dir).resolve()
+        train_dir = resolve_selection(config.dataset.dataset_id, config.dataset.profile_id).train_dir
     dataset_index = DatasetIndex(
-        resolved_train_dir,
+        train_dir,
         hierarchy=resolve_hierarchy_from_meta(meta),
         load_intensity_enable=False,
     )

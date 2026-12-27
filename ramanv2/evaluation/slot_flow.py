@@ -43,33 +43,22 @@ def evaluate_slot_bundle(
 ) -> SlotEvaluation:
     """按开关评估实验根目录的模型与/或 PCA-SVM 基线。"""
     target_dir = Path(slot_dir).resolve()
-    resolved_level = resolve_slot_level(target_dir)
-    model_result_dir = None
-    model_metrics = None
-    mapped_parent_result_dir = None
-    mapped_parent_metrics = None
-    baseline_result_dir = None
-    baseline_metrics = None
-    baseline_mapped_parent_result_dir = None
-    baseline_mapped_parent_metrics = None
+    model_result_dir = baseline_result_dir = None
     if include_model or include_baseline:
         context = load_experiment_data_context(target_dir, train_dir, load_intensity_enable=include_baseline)
         entry = resolve_run_entry(context)
-        target_dir = entry.run_dir
+        target_dir, resolved_level = entry.run_dir, entry.level_name
         if include_model:
             model_result_dir = evaluate_model_slot(context, entry, device)
-            model_metrics = _read_metrics(model_result_dir)
-            candidate = model_result_dir / MAPPED_PARENT_DIR_NAME
-            if (candidate / METRICS_FILE_NAME).is_file():
-                mapped_parent_result_dir = candidate
-                mapped_parent_metrics = _read_metrics(candidate)
         if include_baseline:
             baseline_result_dir = evaluate_baseline_slot(context, entry, baseline_spec or BaselineSpec())
-            baseline_metrics = _read_metrics(baseline_result_dir)
-            candidate = baseline_result_dir / MAPPED_PARENT_DIR_NAME
-            if (candidate / METRICS_FILE_NAME).is_file():
-                baseline_mapped_parent_result_dir = candidate
-                baseline_mapped_parent_metrics = _read_metrics(candidate)
+    else:
+        resolved_level = resolve_slot_level(target_dir)
+
+    model_metrics, mapped_parent_result_dir, mapped_parent_metrics = _read_result_metrics(model_result_dir)
+    baseline_metrics, baseline_mapped_parent_result_dir, baseline_mapped_parent_metrics = _read_result_metrics(
+        baseline_result_dir
+    )
     return SlotEvaluation(
         slot_dir=target_dir,
         level_name=resolved_level,
@@ -90,22 +79,26 @@ def evaluate_slot_with_baseline(
     baseline_spec: BaselineSpec | None = None,
 ) -> SlotEvaluation:
     """自动识别槽位层级并评估模型与 PCA-SVM 基线。"""
-    return evaluate_slot_bundle(
-        slot_dir,
-        device=device,
-        baseline_spec=baseline_spec,
-    )
+    return evaluate_slot_bundle(slot_dir, device=device, baseline_spec=baseline_spec)
 
 
-def _read_metrics(result_dir: Path) -> dict[str, Any]:
-    return read_json(result_dir / METRICS_FILE_NAME)
+def _read_result_metrics(result_dir: Path | None):
+    """模型和基线使用同一目录约定，单层实验没有上层映射。"""
+    if result_dir is None:
+        return None, None, None
+    metrics = read_json(result_dir / METRICS_FILE_NAME)
+    parent_dir = result_dir / MAPPED_PARENT_DIR_NAME
+    parent_path = parent_dir / METRICS_FILE_NAME
+    if parent_path.is_file():
+        return metrics, parent_dir, read_json(parent_path)
+    return metrics, None, None
 
 
 def format_test_report(report: dict[str, Any], *, baseline_enable: bool = False) -> str:
     """统一格式化模型或 PCA-SVM 的独立测试报告。"""
     result_key = "baseline_result_dir" if baseline_enable else "result_dir"
     result_dir = Path(report[result_key])
-    metrics = _read_metrics(result_dir)
+    metrics, _, parent_metrics = _read_result_metrics(result_dir)
     header = f"slot_dir = {report['run_dir']}  level_name = {report['level_name']}\n\n"
     output = header + build_result_summary(
         metrics,
@@ -113,9 +106,7 @@ def format_test_report(report: dict[str, Any], *, baseline_enable: bool = False)
         "pca_svm" if baseline_enable else "model",
         title="PCA-SVM 基线独立测试" if baseline_enable else "模型独立测试",
     ).rstrip()
-    parent_dir = result_dir / MAPPED_PARENT_DIR_NAME
-    if (parent_dir / METRICS_FILE_NAME).is_file():
-        parent_metrics = _read_metrics(parent_dir)
+    if parent_metrics is not None:
         output += "\n\n" + build_result_summary(
             parent_metrics,
             parent_metrics["level_name"],

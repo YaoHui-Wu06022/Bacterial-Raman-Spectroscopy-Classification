@@ -90,17 +90,12 @@ def _map_split_paths(
     split_name: str,
 ) -> np.ndarray:
     """将一个切分清单转换为排序后的样本索引。"""
-    indices: list[int] = []
-    missing_paths: list[str] = []
-    for path in paths:
-        index = index_by_path.get(path)
-        if index is None:
-            missing_paths.append(path)
-        else:
-            indices.append(index)
-    if missing_paths:
+    try:
+        return np.array(sorted(map(index_by_path.__getitem__, paths)), dtype=np.int64)
+    except KeyError:
+        # 正常读取只查一次索引，清单失效时才统计所有缺失项。
+        missing_paths = [path for path in paths if path not in index_by_path]
         raise FileNotFoundError(
             f"切分文件中有 {len(missing_paths)} 个 {split_name} 样本不在当前数据集内。"
             f"首个缺失项：{missing_paths[0]}"
-        )
-    return np.array(sorted(indices), dtype=np.int64)
+        ) from None

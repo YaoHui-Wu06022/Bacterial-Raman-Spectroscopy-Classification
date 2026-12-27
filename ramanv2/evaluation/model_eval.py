@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from ramanv2.common.device import resolve_device
-from ramanv2.common.file_ops import publish_directory
+from ramanv2.common.file_ops import stage_directory
 from ramanv2.experiments.run_context import VAL_RESULT_DIR_NAME
 from ramanv2.experiments.data_context import (
     ExperimentDataContext,
@@ -46,12 +45,10 @@ def evaluate_model_slot(
     )
     target = run_entry.run_dir / VAL_RESULT_DIR_NAME
     parent = predictor.parent_labels
-    with TemporaryDirectory(dir=target.parent) as directory:
-        staged = Path(directory) / target.name
+    with stage_directory(target) as staged:
         write_model_report(staged, class_names, paths, labels, predictions)
         if parent is not None:
             write_mapped_parent_report(staged, parent, paths, labels, predictions)
-        publish_directory(staged, target)
     return target
 
 

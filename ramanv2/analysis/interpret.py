@@ -23,7 +23,7 @@ from ramanv2.analysis.layer_attribution import (
     compute_layer_attribution,
     merge_layer_attribution_scores,
 )
-from ramanv2.common.file_ops import create_temporary_path, publish_directory, publish_file, remove_path
+from ramanv2.common.file_ops import create_temporary_path, publish_file, stage_directory
 from ramanv2.common.device import configure_cuda_backend, resolve_device
 from ramanv2.core.config import AnalysisConfig
 from ramanv2.experiments.run_context import (
@@ -77,30 +77,17 @@ def interpret_slot(
         load_intensity_enable=umap_enable,
         preload_train_archive_enable=True,
     )
-    timings: dict[str, float] = {"data_context": time.perf_counter() - started_at}
-    analysis_config = replace(
-        context.config.analysis,
-        attribution_batch_count=(
-            context.config.analysis.attribution_batch_count
-            if attribution_batch_count is None
-            else int(attribution_batch_count)
-        ),
-        ig_amp_use=context.config.analysis.ig_amp_use if ig_amp_enable is None else bool(ig_amp_enable),
-        ig_steps=context.config.analysis.ig_steps if ig_steps is None else int(ig_steps),
-        separate_class_plots_use=(
-            context.config.analysis.separate_class_plots_use
-            if separate_class_plots_enable is None
-            else bool(separate_class_plots_enable)
-        ),
-    )
-    return _run_slot_analysis(
-        context,
-        build_slot_task(context),
-        device,
-        analysis_config,
-        umap_enable,
-        timings,
-    )
+    timings = {"data_context": time.perf_counter() - started_at}
+    overrides = {
+        "attribution_batch_count": (attribution_batch_count, int),
+        "ig_amp_use": (ig_amp_enable, bool),
+        "ig_steps": (ig_steps, int),
+        "separate_class_plots_use": (separate_class_plots_enable, bool),
+    }
+    config = replace(context.config.analysis, **{
+        key: cast(value) for key, (value, cast) in overrides.items() if value is not None
+    })
+    return _run_slot_analysis(context, build_slot_task(context), device, config, umap_enable, timings)
 
 
 def umap_slot(
@@ -112,15 +99,8 @@ def umap_slot(
     context = load_experiment_data_context(source_dir, train_dir=train_dir)
     task = build_slot_task(context)
     target_device = resolve_device(device)
-    predictor = load_predictor(task.slot_dir, target_device)
-    model = predictor.model
-    output_path = (
-        Path(task.slot_dir)
-        / ANALYSIS_RESULT_DIR_NAME
-        / "figures"
-        / UMAP_FIGURE_NAME
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    model = load_predictor(task.slot_dir, target_device).model
+    output_path = Path(task.slot_dir) / ANALYSIS_RESULT_DIR_NAME / "figures" / UMAP_FIGURE_NAME
     temp_path = create_temporary_path(output_path).with_suffix(output_path.suffix)
     try:
         _save_task_umap(context, task, model, target_device, temp_path)
@@ -168,10 +148,11 @@ def _run_slot_analysis(
     if device.type == "cuda":
         configure_cuda_backend(context.config.execution.deterministic)
     output_dir = Path(task.slot_dir) / ANALYSIS_RESULT_DIR_NAME
-    temp_dir = create_temporary_path(output_dir)
     run_started_at = time.perf_counter()
-    try:
-        figure_dir, log_dir = _prepare_analysis_dirs(temp_dir)
+    with stage_directory(output_dir) as temp_dir:
+        figure_dir, log_dir = temp_dir / "figures", temp_dir / "logs"
+        figure_dir.mkdir()
+        log_dir.mkdir()
         ig_result, layer_scores = _analyze_task(
             context,
             task,
@@ -202,10 +183,6 @@ def _run_slot_analysis(
         previous_umap = output_dir / figure_dir.name / UMAP_FIGURE_NAME
         if not umap_enable and previous_umap.is_file():
             shutil.copy2(previous_umap, figure_dir / UMAP_FIGURE_NAME)
-        publish_directory(temp_dir, output_dir)
-    finally:
-        if temp_dir.exists():
-            remove_path(temp_dir)
     return output_dir
 
 
@@ -303,15 +280,6 @@ def _resolve_channel_names(input_spec) -> tuple[str, ...]:
     if input_spec.d1_enable:
         names.append("d1")
     return tuple(names)
-
-
-def _prepare_analysis_dirs(output_dir: Path) -> tuple[Path, Path]:
-    """创建分析产物目录并返回图表与日志目录。"""
-    figure_dir = output_dir / "figures"
-    log_dir = output_dir / "logs"
-    figure_dir.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return figure_dir, log_dir
 
 
 def _write_analysis_log(

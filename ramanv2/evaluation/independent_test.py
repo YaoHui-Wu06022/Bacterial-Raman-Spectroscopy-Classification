@@ -6,12 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-import numpy as np
-
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_files, read_json
 from ramanv2.common.paths import build_natural_key
-from ramanv2.data.arc_data import load_arc_intensity
+from ramanv2.data.arc_data import iter_arc_data_paths, load_arc_intensity
 from ramanv2.data.profiles import resolve_selection
 from ramanv2.evaluation.metrics_report import (
     MAPPED_PARENT_DIR_NAME,
@@ -32,7 +30,6 @@ from ramanv2.experiments.run_context import (
 )
 from ramanv2.inference.spectrum_input import (
     INFERENCE_SAMPLES_PER_FOLDER,
-    list_spectrum_paths,
     sample_folder_spectra,
 )
 from ramanv2.inference.folder_labels import build_test_folder_labels, compute_folder_metrics
@@ -83,26 +80,20 @@ def evaluate_test_set(
         raise FileNotFoundError(f"缺少独立测试集目录：{test_path}")
 
     folder_names, sample_paths, sample_folders = _scan_test_set(test_path, sample_limit, seed=context.config.execution.seed)
-    level_class_names = context.dataset_index.get_class_names(level_name)
-    label_by_folder, _rows = build_test_folder_labels(
-        folder_names,
-        context.meta,
-        level_name,
-        level_class_names,
-    )
-    labels = np.asarray(
-        [label_by_folder.get(name, -1) for name in sample_folders],
-        dtype=np.int64,
-    )
-    indices = np.flatnonzero(labels >= 0)
-    if indices.size == 0:
+    class_names = context.dataset_index.get_class_names(level_name)
+    label_by_folder, _ = build_test_folder_labels(folder_names, context.meta, level_name, class_names)
+    # 一次筛选同步保留路径、文件夹和真值的顺序，模型和基线共享同一份样本。
+    test_paths, folders, truth = [], [], []
+    for path, folder in zip(sample_paths, sample_folders, strict=True):
+        label = label_by_folder[folder]
+        if label >= 0:
+            test_paths.append(path)
+            folders.append(folder)
+            truth.append(label)
+    if not test_paths:
         raise RuntimeError(f"测试集没有属于 {run_entry.run_dir} 类别范围的样本")
 
     predictor = load_predictor(run_entry.run_dir, target_device)
-    truth = labels[indices].tolist()
-    class_names = level_class_names
-    folders = [sample_folders[int(index)] for index in indices]
-    test_paths = [sample_paths[int(index)] for index in indices]
     is_cuda = predictor.device.type == "cuda"
     predicted = predictor.predict_intensity_class_ids(
         (load_arc_intensity(path) for path in test_paths),
@@ -139,6 +130,8 @@ def evaluate_test_set(
                 metric_class_ids=metric_class_ids,
             )
             metrics = read_json(staged_dir / METRICS_FILE_NAME)
+            if mode == "model":
+                model_metrics = metrics
             (staged_dir / "summary.txt").write_text(
                 build_result_summary(metrics, level_name, mode), encoding="utf-8"
             )
@@ -161,15 +154,14 @@ def evaluate_test_set(
             })
         publish_files(report_files)
 
-    metrics = read_json(result_dir / METRICS_FILE_NAME)
-    summary = metrics["summary"]
-    folder_metrics = metrics["folder"]
+    summary = model_metrics["summary"]
+    folder_metrics = model_metrics["folder"]
     report = {
         "run_dir": str(run_entry.run_dir),
         "level_name": level_name,
         "test_dir": str(test_path),
         "result_dir": str(result_dir),
-        "sample_count": int(indices.size),
+        "sample_count": len(truth),
         "folder_count": int(folder_metrics["folder_count"]),
         "folder_correct": int(folder_metrics["folder_correct"]),
         "folder_accuracy": float(folder_metrics["folder_accuracy"]),
@@ -178,9 +170,7 @@ def evaluate_test_set(
         "macro_recall": float(summary["macro_recall"]),
         "support": int(summary["support"]),
         "class_count": len(class_names),
-        "covered_class_count": sum(
-            1 for item in metrics["classes"] if int(item["support"]) > 0
-        ),
+        "covered_class_count": len(metric_class_ids),
     }
     if baseline_spec is not None:
         report["baseline_result_dir"] = str(baseline_dir)
@@ -206,15 +196,11 @@ def _scan_test_set(
         (path for path in test_path.iterdir() if path.is_dir()),
         key=lambda path: build_natural_key(path.name),
     ):
-        paths = list_spectrum_paths(folder_dir)
-        if not paths:
+        # sample_folder_spectra 已按文件名自然排序，保留相同的抽样顺序。
+        items = [(path.name, path) for path in iter_arc_data_paths(folder_dir)]
+        if not items:
             continue
-        sampled = sample_folder_spectra(
-            [(path.name, path) for path in paths],
-            sample_limit,
-            seed=seed,
-            folder_name=folder_dir.name,
-        )
+        sampled = sample_folder_spectra(items, sample_limit, seed=seed, folder_name=folder_dir.name)
         folder_names.append(folder_dir.name)
         sample_paths.extend(path for _, path in sampled)
         sample_folders.extend([folder_dir.name] * len(sampled))
