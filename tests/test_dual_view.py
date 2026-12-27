@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from ramanv2.core.config import build_config
@@ -24,6 +25,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     assert default_cfg.input.dual_view_use is True
     assert default_cfg.input.smooth_use is True
     assert default_cfg.input.d1_use is True
+    assert default_cfg.model.intensity_fusion_weight == 0.7
 
     # 关闭双塔时，即使开启 d1_use 也仍构建原单塔 3 通道模型。
     single_d1 = build_config({"d1_use": True, "dual_view_use": False, "target_points": 32})
@@ -43,17 +45,37 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
 
     # 一份旧快照覆盖训练、模型和归因新增配置的默认值。
     legacy_values = build_config({"dual_view_use": False}).to_dict()
-    for key in ("head_dropout", "dual_view_use", "compile_use", "ig_amp_use"):
+    legacy_values.pop("supcon_cross_source_weight")
+    for key in ("head_dropout", "dual_view_use", "compile_use", "ig_amp_use", "intensity_fusion_weight"):
         legacy_values.pop(key)
     legacy_values["source_balanced_sampling_use"] = True
     legacy_values["parent_loss_weight"] = 0.0
     write_yaml_dict(tmp_path / SHARED_CONFIG_NAME, legacy_values)
     restored = load_run_snapshot(tmp_path)
+    assert restored.training.supcon_cross_source_weight == 1.0
     assert restored.model.head_dropout == 0.0
+    assert restored.model.intensity_fusion_weight == 0.5
     assert restored.input.dual_view_use is False
     assert restored.execution.compile_use is False
     assert restored.analysis.ig_amp_use is False
     assert_shared_compatible(restored, legacy_values)
+
+
+def test_dual_view_fusion_weights(tmp_path):
+    for weight in (-0.01, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="intensity_fusion_weight"):
+            build_config({"intensity_fusion_weight": weight})
+
+    a = torch.tensor([[10, -10]], dtype=torch.float16)
+    b = -a
+    for weight in (0.0, 0.35, 0.5, 1.0):
+        cfg = build_config({"intensity_fusion_weight": weight, "backbone_type": "direct", "encoder_type": "none"})
+        write_yaml_dict(tmp_path / SHARED_CONFIG_NAME, cfg.to_dict())
+        restored = load_run_snapshot(tmp_path)
+        model = build_model(2, build_model_spec(restored.model, build_input_spec(restored.input)))
+        fused = model.fuse_logits(a, b)
+        expected = weight * a.float().softmax(1) + (1 - weight) * b.float().softmax(1)
+        torch.testing.assert_close(fused, expected.log())
 
 
 def test_dual_view_probability_fusion_gradient_isolation_and_optimizer_groups():
@@ -87,7 +109,7 @@ def test_dual_view_probability_fusion_gradient_isolation_and_optimizer_groups():
     x = torch.randn(4, 3, 32)
     (logits_int, emb_int), (logits_d1, emb_d1) = model.forward_branches(x)
     fused_log_probs, joint_emb = model(x, return_embedding_enable=True)
-    expected_probs = 0.5 * logits_int.softmax(dim=1) + 0.5 * logits_d1.softmax(dim=1)
+    expected_probs = 0.7 * logits_int.softmax(dim=1) + 0.3 * logits_d1.softmax(dim=1)
     torch.testing.assert_close(fused_log_probs.softmax(dim=1), expected_probs, atol=1e-6, rtol=1e-5)
     assert joint_emb.shape == (4, emb_int.size(1) + emb_d1.size(1))
 

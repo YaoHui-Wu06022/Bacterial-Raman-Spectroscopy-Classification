@@ -42,8 +42,10 @@ def _restore_optional_defaults(values: Mapping[str, Any]) -> dict[str, Any]:
     """缺少可选字段的快照沿用对应设置的历史默认值。"""
     return {
         "source_balanced_sampling_use": False,
+        "supcon_cross_source_weight": 1.0,
         "parent_loss_weight": 0.0,
         "head_dropout": 0.0,
+        "intensity_fusion_weight": 0.5,
         "dual_view_use": False,
         "compile_use": False,
         "ig_amp_use": False,

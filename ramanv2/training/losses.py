@@ -130,14 +130,17 @@ def compute_align_loss(
 class SupConLoss(torch.nn.Module):
     """单视角监督式对比损失。"""
 
-    def __init__(self, tau: float = 0.1) -> None:
+    def __init__(self, tau: float = 0.1, cross_source_weight: float = 1.0) -> None:
         super().__init__()
         self.tau = float(tau)
+        self.cross_source_weight = cross_source_weight
         if self.tau <= 0:
             raise ValueError("对比学习温度必须大于 0")
 
-    def forward(self, features: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        """以同类样本为正样本，计算有效 anchor 的平均对比损失。"""
+    def forward(
+        self, features: torch.Tensor, labels: torch.Tensor, source_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """只加权已知异来源的同类正对，每个锚点按正对权重和归一化。"""
         batch_size = features.size(0)
         if batch_size <= 1:
             return torch.tensor(0.0, device=features.device)
@@ -152,9 +155,15 @@ class SupConLoss(torch.nn.Module):
         if not positive_mask.any():
             return torch.tensor(0.0, device=features.device)
 
-        positive_count = positive_mask.sum(dim=1)
-        valid_anchor_mask = positive_count > 0
+        weights = positive_mask.float()
+        if source_ids is not None and self.cross_source_weight != 1:
+            known = source_ids >= 0
+            cross = known[:, None] & known[None, :] & (source_ids[:, None] != source_ids[None, :])
+            weights.masked_fill_(positive_mask & cross, self.cross_source_weight)
+        weight_sum = weights.sum(dim=1)
+        valid_anchor_mask = weight_sum > 0
         logits = similarity.masked_fill(~off_diagonal_mask, -torch.inf)
-        log_probability = logits - torch.logsumexp(logits, dim=1, keepdim=True)
-        positive_log_probability = log_probability.masked_fill(~positive_mask, 0).sum(dim=1) / positive_count.clamp_min(1)
+        # 对角线只在分母屏蔽，避免求加权和时出现 0 × (-inf)。
+        log_probability = similarity - torch.logsumexp(logits, dim=1, keepdim=True)
+        positive_log_probability = (log_probability * weights).sum(dim=1) / weight_sum.clamp_min(1)
         return -positive_log_probability[valid_anchor_mask].mean()

@@ -238,6 +238,7 @@ class DualViewRamanClassifier(nn.Module):
             raise ValueError("双塔模式需要 3 通道输入（原谱、平滑谱、一阶导）")
         self.num_classes = int(num_classes)
         self.in_channels = model_spec.in_channels
+        self.intensity_fusion_weight = model_spec.intensity_fusion_weight
         branch_spec = replace(model_spec, in_channels=2, dual_view_enable=False)
         self.intensity_branch = RamanClassifier1D(self.num_classes, branch_spec)
         self.derivative_branch = RamanClassifier1D(self.num_classes, branch_spec)
@@ -255,15 +256,20 @@ class DualViewRamanClassifier(nn.Module):
             self.derivative_branch(derivative_inputs, return_embedding_enable=True),
         )
 
-    @staticmethod
     def fuse_logits(
+        self,
         intensity_logits: torch.Tensor,
         derivative_logits: torch.Tensor,
     ) -> torch.Tensor:
-        """在 FP32 对数空间做 50/50 概率平均：log(0.5 * p_int + 0.5 * p_d1)。"""
+        """在 FP32 对数空间加权两塔概率，端点直接取对应塔以避开 log(0)。"""
+        weight = self.intensity_fusion_weight
+        if weight == 0.0:
+            return functional.log_softmax(derivative_logits.float(), dim=1)
         log_p_int = functional.log_softmax(intensity_logits.float(), dim=1)
+        if weight == 1.0:
+            return log_p_int
         log_p_d1 = functional.log_softmax(derivative_logits.float(), dim=1)
-        return torch.logaddexp(log_p_int, log_p_d1) - math.log(2.0)
+        return torch.logaddexp(log_p_int + math.log(weight), log_p_d1 + math.log1p(-weight))
 
     def load_state_dict(self, state_dict, *args, **kwargs):
         """加载权重时丢弃旧 checkpoint 中的位置编码表；该表由公式重建。"""
@@ -275,7 +281,7 @@ class DualViewRamanClassifier(nn.Module):
         return super().load_state_dict(filtered, *args, **kwargs)
 
     def forward(self, values: torch.Tensor, return_embedding_enable: bool = False):
-        """返回双塔 50/50 概率平均的对数概率；需要时附带 L2 归一化拼接 embedding。"""
+        """返回双塔融合后的对数概率，需要时附带 L2 归一化拼接 embedding。"""
         (intensity_logits, intensity_features), (derivative_logits, derivative_features) = (
             self.forward_branches(values)
         )

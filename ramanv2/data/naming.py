@@ -43,11 +43,12 @@ def parse_folder_prefix(name: str, uppercase_enable: bool = False) -> str:
     return prefix.upper() if uppercase_enable else prefix
 
 
-def parse_training_source(path: Path | str) -> tuple[str, str]:
-    """恢复合并前的来源和测量编号，兼容 cell58 与食源菌 BC58 两种命名。"""
+def parse_training_source(path: Path | str, *, fallback_to_parent_enable: bool = True) -> tuple[str, str]:
+    """恢复来源和测量编号。目录回退仅用于分组，关闭后未知来源返回空串。"""
     sample = Path(path)
     match = _TRAIN_SOURCE_PATTERN.fullmatch(sample.stem)
-    source, class_code, name = match.groups() if match else (str(sample.parent), "", sample.stem)
+    fallback = str(sample.parent) if fallback_to_parent_enable else ""
+    source, class_code, name = match.groups() if match else (fallback, "", sample.stem)
     measurement = _MEASUREMENT_PATTERN.match(name)
     if measurement and measurement[1].casefold() in ("cell", class_code.casefold()):
         name = f"{measurement[1]}{int(measurement[2])}"

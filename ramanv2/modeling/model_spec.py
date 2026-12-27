@@ -37,6 +37,7 @@ class ModelSpec:
     cosine_head_enable: bool
     cosine_scale: float
     head_dropout: float
+    intensity_fusion_weight: float
     dual_view_enable: bool = False
 
 
@@ -68,6 +69,7 @@ def build_model_spec(model_config: ModelConfig, input_spec: InputSpec) -> ModelS
         cosine_head_enable=bool(model_config.cosine_head),
         cosine_scale=float(model_config.cosine_scale),
         head_dropout=float(model_config.head_dropout),
+        intensity_fusion_weight=float(model_config.intensity_fusion_weight),
         dual_view_enable=bool(input_spec.dual_view_enable),
     )
 

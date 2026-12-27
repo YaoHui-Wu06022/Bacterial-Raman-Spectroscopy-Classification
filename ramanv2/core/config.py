@@ -70,6 +70,7 @@ class ModelConfig:
     # 聚合方式与分类头形式
     pooling_type: str = "attn"
     head_dropout: float = 0.2
+    intensity_fusion_weight: float = 0.7  # 双塔预测中强度塔的概率权重，导数塔取补数；训练损失仍等权。
     cosine_head: bool = False
     cosine_scale: float = 25.0
     stem_kernel_sizes: tuple[int, ...] = (3, 7, 15)
@@ -79,6 +80,8 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if not math.isfinite(self.head_dropout) or not 0.0 <= self.head_dropout < 1.0:
             raise ValueError("head_dropout 必须落在 [0, 1) 区间")
+        if not 0.0 <= self.intensity_fusion_weight <= 1.0:
+            raise ValueError("intensity_fusion_weight 必须落在 [0, 1] 区间")
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,7 @@ class TrainingConfig:
     use_supcon_loss: bool = True
     supcon_loss_weight: float = 0.01
     supcon_tau: float = 0.12
+    supcon_cross_source_weight: float = 1.0
     supcon_start: int = 25
     supcon_end: int = 45
     decay_start_ratio: float = 0.6
@@ -136,6 +140,8 @@ class TrainingConfig:
     mixup_alpha: float = 0.2
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.supcon_cross_source_weight) or self.supcon_cross_source_weight < 1:
+            raise ValueError("supcon_cross_source_weight 必须为不小于 1 的有限数")
         if not math.isfinite(self.parent_loss_weight) or self.parent_loss_weight < 0:
             raise ValueError("parent_loss_weight 必须是有限非负数")
 
@@ -214,7 +220,7 @@ def _build_group(group_type, values: Mapping[str, Any]):
 
 def _coerce_field_value(name: str, value: Any) -> Any:
     """恢复 YAML 中列表表示的固定元组字段。"""
-    if name in {"parent_loss_weight", "head_dropout"}:
+    if name in {"parent_loss_weight", "head_dropout", "intensity_fusion_weight", "supcon_cross_source_weight"}:
         return float(value)
     if name == "bad_bands":
         return tuple((float(start), float(end)) for start, end in value)

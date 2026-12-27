@@ -49,6 +49,7 @@ class LossSpec:
     supcon_enable: bool
     supcon_weight: float
     supcon_tau: float
+    supcon_cross_source_weight: float
     supcon_start_epoch: int
     supcon_end_epoch: int
     auxiliary_decay_start_ratio: float
@@ -126,6 +127,7 @@ def build_training_spec(
             supcon_enable=bool(training_config.use_supcon_loss),
             supcon_weight=float(training_config.supcon_loss_weight),
             supcon_tau=float(training_config.supcon_tau),
+            supcon_cross_source_weight=float(training_config.supcon_cross_source_weight),
             supcon_start_epoch=int(training_config.supcon_start),
             supcon_end_epoch=int(training_config.supcon_end),
             auxiliary_decay_start_ratio=float(training_config.decay_start_ratio),

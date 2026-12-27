@@ -359,24 +359,43 @@ def _select_mixup_partners(
     return torch.tensor(partner_indices, dtype=group.dtype, device=group.device)
 
 
+def _build_supcon_source_ids(
+    sample_paths: Sequence[str], mixup_indices: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """批内编码真实来源，未知和跨来源混合样本均记为 -1。"""
+    sources: dict[str, int] = {}
+    ids = []
+    for path in sample_paths:
+        source, _ = parse_training_source(path, fallback_to_parent_enable=False)
+        ids.append(sources.setdefault(source, len(sources)) if source else -1)
+    if len(sources) < 2:
+        return None
+    source_ids = torch.tensor(ids, dtype=torch.long)
+    if mixup_indices is not None:
+        selected, partners = mixup_indices
+        mixed = source_ids[selected] != source_ids[partners]
+        source_ids[selected[mixed]] = -1
+    return source_ids
+
+
 def _apply_same_class_mixup(
     inputs: torch.Tensor,
     labels_cpu: torch.Tensor,
     train_task: TrainTask,
     mixup: MixupSpec,
     sample_paths: Sequence[str],
-) -> torch.Tensor:
-    """在 CPU 标签上找同类配对，再整批把索引及混合系数送到输入设备。"""
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """返回混合后的输入和 CPU 配对索引，便于判定混合样本的来源。"""
     if (
         not mixup.enable
         or mixup.probability <= 0
         or mixup.alpha <= 0
         or inputs.size(0) < 2
     ):
-        return inputs
+        return inputs, None
     level_labels = select_level_targets(labels_cpu, train_task.level_index)
     if level_labels.ndim != 1:
-        return inputs
+        return inputs, None
 
     selected_groups = []
     partner_groups = []
@@ -392,7 +411,7 @@ def _apply_same_class_mixup(
         selected_groups.append(group[positions])
         partner_groups.append(_select_mixup_partners(group, positions, sample_paths))
     if not selected_groups:
-        return inputs
+        return inputs, None
 
     indices = torch.stack((torch.cat(selected_groups), torch.cat(partner_groups)))
     selected, partners = indices.to(inputs.device, non_blocking=True)
@@ -401,7 +420,7 @@ def _apply_same_class_mixup(
     lam = lam.to(inputs.device, non_blocking=True).view(-1, 1, 1)
     mixed = inputs.clone()
     mixed[selected] = lam * inputs[selected] + (1.0 - lam) * inputs[partners]
-    return mixed
+    return mixed, indices
 
 
 def _resolve_compiled_train_forward(
@@ -454,14 +473,19 @@ def _run_train_epoch(
     correct_count = torch.zeros((), dtype=torch.long, device=device)
     sample_count = 0
     skipped_batches = 0
-    supcon_criterion = SupConLoss(train_spec.loss.supcon_tau).to(device)
+    supcon_criterion = SupConLoss(train_spec.loss.supcon_tau, train_spec.loss.supcon_cross_source_weight).to(device)
     loader_iter = tqdm(train_loader, desc=f"Epoch {epoch}/{train_spec.epochs}")
     processed_batches = 0
     for batch_index, (intensities, labels_cpu, sample_paths) in enumerate(loader_iter):
         inputs = preprocessor.preprocess_batch(intensities)
-        inputs = _apply_same_class_mixup(
+        inputs, mixup_indices = _apply_same_class_mixup(
             inputs, labels_cpu, train_task, train_spec.mixup, sample_paths=sample_paths
         )
+        source_ids = None
+        if supcon_weight > 0 and supcon_criterion.cross_source_weight > 1:
+            source_ids = _build_supcon_source_ids(sample_paths, mixup_indices)
+            if source_ids is not None:
+                source_ids = source_ids.to(device, non_blocking=True)
         level_targets_cpu = select_level_targets(labels_cpu, train_task.level_index)
         valid_count = int((level_targets_cpu >= 0).sum().item())
         all_valid_enable = valid_count == level_targets_cpu.numel()
@@ -484,6 +508,7 @@ def _run_train_epoch(
             parent_loss,
             parent_loss_weight,
             device_type=device.type,
+            source_ids=source_ids,
             amp_dtype=amp_dtype,
             compiled_forward=compiled_forward,
             valid_count=valid_count,
@@ -556,6 +581,7 @@ def _forward_and_compute_losses(
     *,
     device_type: str,
     amp_dtype: torch.dtype | None,
+    source_ids: torch.Tensor | None = None,
     compiled_forward: Callable[..., Any] | None = None,
     valid_count: int | None = None,
     all_valid_enable: bool = False,
@@ -578,6 +604,7 @@ def _forward_and_compute_losses(
             supcon_weight,
             parent_loss,
             parent_loss_weight,
+            source_ids=source_ids,
             valid_count=valid_count,
             all_valid_enable=all_valid_enable,
             parent_all_valid_enable=parent_all_valid_enable,
@@ -634,6 +661,7 @@ def _forward_and_compute_losses(
         supcon_weight,
         parent_loss,
         parent_loss_weight,
+        source_ids=source_ids,
         valid_count=valid_count,
         all_valid_enable=all_valid_enable,
         parent_all_valid_enable=parent_all_valid_enable,
@@ -653,6 +681,7 @@ def _compute_batch_losses(
     parent_loss: tuple[torch.Tensor, FocalLoss] | None,
     parent_loss_weight: float,
     *,
+    source_ids: torch.Tensor | None = None,
     valid_count: int | None = None,
     all_valid_enable: bool = False,
     parent_all_valid_enable: bool = False,
@@ -689,7 +718,9 @@ def _compute_batch_losses(
     )
     if supcon_weight > 0 and effective_valid_count > 1:
         supcon_embeddings = embeddings if all_valid_enable else embeddings[valid_mask]
-        supcon_loss = supcon_criterion(supcon_embeddings, valid_targets)
+        if source_ids is not None and not all_valid_enable:
+            source_ids = source_ids[valid_mask]
+        supcon_loss = supcon_criterion(supcon_embeddings, valid_targets, source_ids)
     else:
         supcon_loss = _zero_loss(embeddings)
     total_loss = classification_loss + align_weight * align_loss + supcon_weight * supcon_loss
