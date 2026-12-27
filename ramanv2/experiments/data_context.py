@@ -84,11 +84,10 @@ def load_experiment_data_context(
             f"实验根缺少 train_split.json/val_split.json：{experiment_dir}"
         )
     train_indices, validation_indices = split
-    train_indices_array = np.asarray(train_indices, dtype=np.int64)
     archive_path = experiment_dir / TRAIN_ARCHIVE_NAME
     if (load_intensity_enable or preload_train_archive_enable) and archive_path.is_file():
         try:
-            paths, values = load_train_archive(archive_path, dataset_index, train_indices_array, config.input)
+            paths, values = load_train_archive(archive_path, dataset_index, train_indices, config.input)
         except ValueError as error:
             warn(f"{error}，本次改从磁盘读取训练谱", stacklevel=2)
         else:
@@ -101,8 +100,8 @@ def load_experiment_data_context(
         input_spec=build_input_spec(config.input),
         dataset_index=dataset_index,
         meta=meta,
-        train_indices=train_indices_array,
-        validation_indices=np.asarray(validation_indices, dtype=np.int64),
+        train_indices=train_indices,
+        validation_indices=validation_indices,
     )
 
 

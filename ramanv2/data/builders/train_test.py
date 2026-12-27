@@ -53,7 +53,6 @@ def _iter_init_groups(input_path: Path, folders):
 
 
 def _physical_clean_group(
-    profile,
     input_config: InputConfig,
     build_config: DataBuildConfig,
     samples,
@@ -69,11 +68,7 @@ def _physical_clean_group(
         if reference_wavenumbers is None
         else _validate_reference_wavenumbers(reference_wavenumbers, input_config)
     )
-    options = build_preprocess_kwargs(
-        input_config,
-        build_config,
-        reference_axis,
-    )
+    options = build_preprocess_kwargs(input_config, build_config, reference_axis)
     cleaned = []
     for filename, wavenumbers, intensities in samples:
         if not wavenumbers.size or not intensities.size:
@@ -97,7 +92,6 @@ def _resolve_build_worker_count() -> int:
 
 
 def _iter_physical_clean_groups(
-    profile,
     input_config: InputConfig,
     build_config: DataBuildConfig,
     groups,
@@ -105,14 +99,11 @@ def _iter_physical_clean_groups(
 ):
     """按输入顺序并行清洗叶子目录，限制在途任务以控制内存。"""
     worker_count = _resolve_build_worker_count()
+    print(f"- Preprocess workers: {worker_count}")
     if worker_count == 1:
         for relative_dir, leaf_name, raw_samples in groups:
             yield relative_dir, leaf_name, _physical_clean_group(
-                profile,
-                input_config,
-                build_config,
-                raw_samples,
-                reference_wavenumbers,
+                input_config, build_config, raw_samples, reference_wavenumbers,
             )
         return
 
@@ -121,11 +112,7 @@ def _iter_physical_clean_groups(
         for relative_dir, leaf_name, raw_samples in groups:
             future = executor.submit(
                 _physical_clean_group,
-                profile,
-                input_config,
-                build_config,
-                raw_samples,
-                reference_wavenumbers,
+                input_config, build_config, raw_samples, reference_wavenumbers,
             )
             pending.append((relative_dir, leaf_name, future))
             if len(pending) >= worker_count * 2:
@@ -200,14 +187,11 @@ def build_train(
     staged_dirs = {output_path: temp_output}
     merged = {}
     try:
-        worker_count = _resolve_build_worker_count()
-        print(f"- Preprocess workers: {worker_count}")
         folders = list(iter_arc_dirs(input_path))
         total_spectra = sum(len(names) for _, names in folders)
         processed_spectra = 0
         _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
         cleaned_groups = _iter_physical_clean_groups(
-            profile,
             input_config,
             config,
             _iter_init_groups(input_path, folders),
@@ -300,13 +284,7 @@ def build_test(
         processed_spectra = 0
         _report_build_progress(progress_callback, "预处理光谱", 0, total_spectra)
         for _, leaf_name, raw_samples in _iter_init_groups(input_path, folders):
-            cleaned = _physical_clean_group(
-                profile,
-                input_config,
-                config,
-                raw_samples,
-                reference_wavenumbers,
-            )
+            cleaned = _physical_clean_group(input_config, config, raw_samples, reference_wavenumbers)
             processed_spectra += len(raw_samples)
             _report_build_progress(progress_callback, "预处理光谱", processed_spectra, total_spectra)
             if not cleaned:

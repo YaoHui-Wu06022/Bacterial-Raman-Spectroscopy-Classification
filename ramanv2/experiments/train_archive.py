@@ -18,6 +18,7 @@ from ramanv2.experiments.run_context import (
     TRAIN_ARCHIVE_NAME,
     TRAIN_ARCHIVE_VERSION,
 )
+from ramanv2.experiments.split import build_sample_paths
 from ramanv2.spectra.axis import expected_wavenumbers
 
 
@@ -30,10 +31,10 @@ def save_or_validate_train_archive(
     """原子保存实验级 train split 的 npz 快照；已有快照时校验内容一致。"""
     target_path = Path(experiment_context.experiment_dir) / TRAIN_ARCHIVE_NAME
     if target_path.is_file():
-        load_train_archive(target_path, dataset, train_indices, input_config)
+        load_train_archive(target_path, dataset, train_indices, input_config, verify_current_enable=True)
         return target_path
 
-    paths = _build_sample_paths(dataset, train_indices)
+    paths = build_sample_paths(dataset, train_indices)
     wavenumbers, intensities = _collect_train_spectra(dataset, train_indices)
     _validate_spectra(target_path, wavenumbers, intensities, len(paths), input_config)
     temporary = create_temporary_path(target_path)
@@ -54,35 +55,23 @@ def save_or_validate_train_archive(
     return target_path
 
 
-def _build_sample_paths(dataset: Any, train_indices: Any) -> list[str]:
-    """按 train split 顺序返回相对数据根的样本路径。"""
-    return [
-        normalize_relpath(Path(dataset.samples[int(index)]).relative_to(dataset.root_dir))
-        for index in train_indices
-    ]
-
-
 def _collect_train_spectra(
     dataset: Any,
     train_indices: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
     """把 train split 的强度堆叠为矩阵，并保留首条光谱的公共波数轴。"""
-    indices = [int(index) for index in train_indices]
-    if not indices:
+    if not len(train_indices):
         raise ValueError("训练切分为空，无法生成 train_data.npz")
-    wavenumbers: np.ndarray | None = None
+    axis, _ = read_arc_data(dataset.samples[train_indices[0]])
+    wavenumbers = np.asarray(axis, dtype=np.float32)
     rows: list[np.ndarray] = []
-    for index in indices:
+    for index in train_indices:
         values = np.asarray(dataset.get_raw_intensity(index), dtype=np.float32)
-        if wavenumbers is None:
-            axis, _intensities = read_arc_data(dataset.samples[index])
-            wavenumbers = np.asarray(axis, dtype=np.float32)
-        if values.ndim != 1 or values.size != wavenumbers.size:
+        if values.shape != wavenumbers.shape:
             raise ValueError(
                 f"训练光谱点数与首个样本不一致：{dataset.samples[index]}"
             )
         rows.append(values)
-    assert wavenumbers is not None
     return wavenumbers, np.stack(rows)
 
 
@@ -99,21 +88,30 @@ def _validate_spectra(
 
 def load_train_archive(
     path: Path, dataset: Any, train_indices: Any, input_config: InputConfig,
+    *, verify_current_enable: bool = False,
 ) -> tuple[list[str], np.ndarray]:
     """先核对切分，再解压强度矩阵。返回快照内的实际行顺序。"""
-    paths = _build_sample_paths(dataset, train_indices)
+    paths = build_sample_paths(dataset, train_indices)
     try:
         with np.load(path, allow_pickle=False) as archive:
             if archive["version"].item() != TRAIN_ARCHIVE_VERSION:
                 raise ValueError("版本不兼容")
             actual_paths = [normalize_relpath(str(item)) for item in archive["samples"]]
-            if archive["sample_count"].item() != len(paths) or sorted(actual_paths) != sorted(paths):
+            if archive["sample_count"].item() != len(paths) or (
+                actual_paths != paths and sorted(actual_paths) != sorted(paths)
+            ):
                 raise ValueError("与当前切分不一致")
             axis = np.asarray(archive["wavenumbers"], dtype=np.float64)
             intensities = np.asarray(archive["intensities"], dtype=np.float32)
     except (KeyError, TypeError, ValueError, OSError, BadZipFile, EOFError) as error:
         raise ValueError(f"训练数据快照无效：{path}（{error}）") from error
     _validate_spectra(path, axis, intensities, len(paths), input_config)
+    if verify_current_enable:
+        # 续训按路径核对已缓存的原谱。评估和归因仍以实验快照为准。
+        index_by_path = dict(zip(paths, train_indices, strict=True))
+        for sample, row in zip(actual_paths, intensities, strict=True):
+            if not np.array_equal(row, dataset.get_raw_intensity(index_by_path[sample])):
+                raise ValueError(f"训练光谱强度与快照不一致：{sample}，请恢复原始训练谱或使用新实验目录")
     intensities.setflags(write=False)
     return actual_paths, intensities
 

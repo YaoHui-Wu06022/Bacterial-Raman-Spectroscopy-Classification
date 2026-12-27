@@ -14,17 +14,17 @@ from ramanv2.spectra.preprocess import airpls_baseline, asls_baseline, smooth_va
 
 def test_pca_main_channel_matches_model_input_without_building_extra_channels(monkeypatch):
     spec = InputSpec(3, 995, smooth_enable=True, d1_enable=True, segment_bounds=((0, 350), (350, 995)))
-    values = np.random.default_rng(42).normal(size=(8, spec.point_count)).astype(np.float32)
+    values = np.random.default_rng(42).normal(size=(65, spec.point_count)).astype(np.float32)
     values[0] = 7
     expected = {}
     for method in ("none", "snv", "minmax", "l2"):
-        processor = InputPreprocessor(replace(spec, norm_method=method), "cpu")
-        expected[method] = np.stack([processor.preprocess_intensity(row)[0, 0].numpy() for row in values])
-    processor = InputPreprocessor(spec, "cpu")
-    np.testing.assert_array_equal(
-        pca_svm._collect_spectrum_features(values, spec, True),
-        np.stack([processor.preprocess_intensity(row).flatten().numpy() for row in values]),
-    )
+        current = replace(spec, norm_method=method)
+        processor = InputPreprocessor(current, "cpu")
+        channels = np.vstack([processor.preprocess_intensity(row).numpy() for row in values])
+        expected[method] = channels[:, 0]
+        np.testing.assert_array_equal(
+            pca_svm._collect_spectrum_features(iter(values), current, True), channels.reshape(len(values), -1),
+        )
     monkeypatch.setattr(pca_svm, "InputPreprocessor", Mock(side_effect=AssertionError("不需要额外通道")))
     for method, features in expected.items():
         np.testing.assert_array_equal(

@@ -29,6 +29,7 @@ from ramanv2.common.paths import PROJECT_ROOT, resolve_path
 from ramanv2.experiments.run_context import (
     CHECKPOINT_FILE_NAME,
     HIERARCHY_META_FILE_NAME,
+    TRAIN_ARCHIVE_NAME,
     open_experiment_context,
 )
 from ramanv2.experiments.train_archive import save_or_validate_train_archive
@@ -133,7 +134,7 @@ def run_training(request: TrainRequest) -> dict[str, Any]:
         train_spec.seed,
         experiment_context.experiment_dir,
     )
-    if request.train_archive_enable:
+    if request.train_archive_enable or (experiment_dir / TRAIN_ARCHIVE_NAME).is_file():
         save_or_validate_train_archive(experiment_context, dataset_index, train_indices, config.input)
     train_task = build_train_task(dataset_index, train_indices, validation_indices)
 

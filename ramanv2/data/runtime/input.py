@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
+from itertools import islice
+
 import numpy as np
 import torch
 import torch.nn.functional
@@ -81,6 +84,14 @@ class InputPreprocessor:
         """将单通道批次搬到目标设备并构建 FP32 模型输入。"""
         values = values.to(self.device, dtype=torch.float32, non_blocking=True)
         return build_model_input(values, self.input_spec, self.smooth_kernel, self.d1_kernel)
+
+    def iter_input_batches(
+        self, intensities: Iterable[np.ndarray], batch_size: int = 64,
+    ) -> Iterator[torch.Tensor]:
+        """按原顺序分批构建通道，限制平滑和导数计算的临时内存。"""
+        spectra = iter(intensities)
+        while batch := list(islice(spectra, batch_size)):
+            yield self.preprocess_batch(torch.from_numpy(np.stack(batch)))
 
     def preprocess_intensity(self, values: np.ndarray) -> torch.Tensor:
         """处理一条强度数组并返回批量形状 ``[1, C, L]``。"""

@@ -75,6 +75,13 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
     assert original_meta["class_names"] == list(folders)
     assert (slot / "model.pt").is_file()
     assert not find_experiment_dirs(tmp_path, for_results=True)
+    # 同名训练谱被重建时，不允许用新强度续训、再用旧快照归因。
+    sample = train_dir / read_json(slot / "train_split.json")[0]
+    original = sample.read_bytes()
+    write_arc_data(sample, axis, np.cos(axis))
+    with pytest.raises(ValueError, match="强度.*不一致"):
+        run_training(request)
+    sample.write_bytes(original)
     incompatible = build_config({**config.to_dict(), "parent_loss_weight": 0.0})
     with pytest.raises(ValueError, match="parent_loss_weight"):
         run_training(replace(request, config=incompatible))

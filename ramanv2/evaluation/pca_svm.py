@@ -197,17 +197,17 @@ def _collect_spectrum_features(
     input_spec: InputSpec,
     all_channels_enable: bool,
 ) -> np.ndarray:
-    """主通道仅批量归一化；全部通道沿用模型输入处理。"""
+    """主通道只做归一化，全通道按推理批次构建并保留逐谱展开顺序。"""
     if all_channels_enable:
         preprocessor = InputPreprocessor(input_spec, "cpu")
-        features = [preprocessor.preprocess_intensity(values).reshape(-1).numpy() for values in intensities]
+        features = [batch.flatten(1).numpy() for batch in preprocessor.iter_input_batches(intensities)]
     else:
         features = list(intensities)
     if not features:
         raise RuntimeError("筛选后没有有效样本")
-    matrix = np.stack(features)
     if all_channels_enable:
-        return matrix
+        return np.concatenate(features)
+    matrix = np.stack(features)
     return normalize_spectrum(torch.from_numpy(matrix), input_spec.norm_method).numpy()
 
 

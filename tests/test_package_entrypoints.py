@@ -23,6 +23,7 @@ def test_cli_and_incremental_archive_with_unicode_data_root(tmp_path, monkeypatc
     axis = np.arange(4, dtype=np.float32)
     for stage in ("init", "init_test"):
         write_arc_data(dataset / stage / "A" / "cell1.arc_data", axis, axis + 1)
+    write_arc_data(dataset / "init" / "A" / ".cache" / "ignored.arc_data", axis, axis)
 
     bundle_base = tmp_path / "archives"
     bundle = build_platform_bundle("PB", bundle_base / "20261204_01", bundle_root)

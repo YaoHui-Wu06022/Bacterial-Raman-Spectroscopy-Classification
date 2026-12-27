@@ -89,14 +89,11 @@ def build_experiment_group(
             else output_root / f"{tag}_{name}_{int(seed)}"
         )
         existing = load_split_files(dataset, experiment_dir)
-        reused = existing is not None
-        if existing is not None:
-            existing_train, existing_val = (sorted(int(item) for item in part) for part in existing)
-            if existing_train != train_indices or existing_val != val_indices:
-                raise ValueError(
-                    f"实验目录已有不同切分：{experiment_dir}；请更换 tag 或清理该目录"
-                )
-        targets.append((name, experiment_dir, reused))
+        if existing is not None and (
+            existing[0].tolist() != train_indices or existing[1].tolist() != val_indices
+        ):
+            raise ValueError(f"实验目录已有不同切分：{experiment_dir}；请更换 tag 或清理该目录")
+        targets.append((name, experiment_dir, existing is not None))
 
     for name, experiment_dir, reused in targets:
         context = open_experiment_context(experiment_dir, config)

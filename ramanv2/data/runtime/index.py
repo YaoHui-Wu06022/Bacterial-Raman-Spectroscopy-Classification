@@ -64,8 +64,7 @@ class DatasetIndex:
     def preload_raw_intensities(self, intensities_by_relpath: Mapping[str, np.ndarray]) -> int:
         """按相对路径批量预填充只读强度缓存，返回命中的样本数。"""
         matched = 0
-        for sample in self.samples:
-            path = Path(sample)
+        for path in self.samples:
             if path in self._raw_intensities:
                 continue
             values = intensities_by_relpath.get(normalize_relpath(path.relative_to(self.root_dir)))
@@ -81,16 +80,12 @@ class DatasetIndex:
 
     def load_missing_raw_intensities(self) -> None:
         """补读尚未缓存的光谱强度文件，并冻结数组避免增强原地修改。"""
-        for sample in self.samples:
-            path = Path(sample)
-            if path not in self._raw_intensities:
-                values = load_arc_intensity(path)
-                values.setflags(write=False)
-                self._raw_intensities[path] = values
+        for index in range(len(self)):
+            self.get_raw_intensity(index)
 
     def get_raw_intensity(self, index: int) -> np.ndarray:
         """返回指定样本的只读原始强度数组；未预加载时按需读取并缓存。"""
-        path = Path(self.samples[index])
+        path = self.samples[index]
         values = self._raw_intensities.get(path)
         if values is None:
             values = load_arc_intensity(path)
@@ -101,7 +96,7 @@ class DatasetIndex:
     def get_class_names(self, level_name: str) -> list[str]:
         """返回指定业务层级的类别名称。"""
         level_index = self.head_name_to_idx[self.resolve_level_name(level_name)]
-        return list(self.class_names_by_level[level_index])
+        return list(self.label_maps_by_level[level_index])
 
     def get_level_key(self, index: int, level_name: str) -> str | None:
         """返回样本在指定业务层级的稳定类别键。"""
@@ -111,7 +106,7 @@ class DatasetIndex:
         """校验业务层级名称位于当前数据集结构内。"""
         if not isinstance(level_name, str) or not level_name.startswith("level_"):
             raise ValueError(f"level_name 必须是业务层级名称，当前为：{level_name}")
-        if level_name not in self.level_names:
+        if level_name not in self.head_name_to_idx:
             raise ValueError(
                 f"未知业务层级：{level_name}；可选值：{self.level_names}"
             )

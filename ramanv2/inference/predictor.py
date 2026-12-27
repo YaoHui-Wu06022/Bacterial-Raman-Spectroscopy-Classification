@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from functools import cached_property
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -96,10 +95,8 @@ class Predictor:
     ) -> list[int]:
         """按输入顺序逐批构建 FP32 通道并预测已预处理的强度数组。"""
         preprocessor = InputPreprocessor(self.input_spec, self.device)
-        spectra = iter(intensities)
         predictions: list[int] = []
-        while batch := list(islice(spectra, batch_size)):
-            inputs = preprocessor.preprocess_batch(torch.from_numpy(np.stack(batch)))
+        for inputs in preprocessor.iter_input_batches(intensities, batch_size):
             predictions.extend(self.predict_batch_class_ids(
                 inputs, probability_order_enable=probability_order_enable,
             ))

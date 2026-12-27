@@ -3,7 +3,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ramanv2.training.split import build_split_indices
+from ramanv2.common.file_ops import write_json
+from ramanv2.core.config import build_config
+from ramanv2.data.arc_data import write_arc_data
+from ramanv2.data.hierarchy_spec import HierarchySpec
+from ramanv2.data.runtime.index import DatasetIndex
+from ramanv2.experiments.run_context import open_experiment_context
+from ramanv2.experiments.split import load_split_files, save_split_files
+from ramanv2.experiments.train_archive import save_or_validate_train_archive
+from ramanv2.training.split import build_split_indices, resolve_train_split
 
 
 class _FakeDataset:
@@ -82,3 +90,46 @@ def test_build_split_indices_rejects_missing_level_key():
     dataset = _FakeDataset([Path("train/A/A20240101_01_cell0_000.arc_data")], [None])
     with pytest.raises(ValueError, match="缺少 level_1 类别"):
         build_split_indices(dataset, train_ratio=0.8, seed=42)
+
+
+def test_saved_split_rejects_duplicate_and_shared_samples(tmp_path):
+    dataset = _FakeDataset([tmp_path / "A" / name for name in ("a", "b", "c")], ["A"] * 3)
+    dataset.root_dir = tmp_path
+    save_split_files(dataset, [0, 1], [2], tmp_path)
+    dataset.samples = dataset.samples.astype(str)
+    train, val = load_split_files(dataset, tmp_path)
+    assert train.tolist() == [0, 1] and val.tolist() == [2]
+    for paths, reason in [(["A/a", "A/./a"], "重复"), (["A/b", "A/c"], "重叠")]:
+        write_json(tmp_path / "train_split.json", paths)
+        with pytest.raises(ValueError, match=reason):
+            load_split_files(dataset, tmp_path)
+    with pytest.raises(ValueError, match="重复"):
+        save_split_files(dataset, [0], [1, 1], tmp_path)
+
+
+def test_incomplete_split_is_never_regenerated(tmp_path):
+    dataset = _FakeDataset([tmp_path / "cell1", tmp_path / "cell2"], ["A", "A"])
+    dataset.root_dir = tmp_path
+    assert load_split_files(dataset, tmp_path) is None
+    train = tmp_path / "train_split.json"
+    write_json(train, ["cell2"])
+    with pytest.raises(FileNotFoundError, match="val_split"):
+        resolve_train_split(dataset, 0.5, 42, tmp_path)
+    assert not (tmp_path / "val_split.json").exists()
+    train.unlink()
+    for artifact in (tmp_path / "checkpoint.pt", tmp_path / "train_data.npz"):
+        artifact.touch()
+        with pytest.raises(FileNotFoundError, match="train_split"):
+            resolve_train_split(dataset, 0.5, 42, tmp_path)
+        artifact.unlink()
+
+
+def test_archive_checks_cached_spectra_by_path_not_row_number(tmp_path):
+    root = tmp_path / "train"
+    for i in range(2):
+        write_arc_data(root / "A" / f"cell{i}.arc_data", [400, 1100, 1800], [i, 2, 3])
+    dataset = DatasetIndex(root, HierarchySpec.flat())
+    config = build_config({"target_points": 3})
+    context = open_experiment_context(tmp_path / "run", config)
+    save_or_validate_train_archive(context, dataset, [1, 0], config.input)
+    save_or_validate_train_archive(context, dataset, [0, 1], config.input)

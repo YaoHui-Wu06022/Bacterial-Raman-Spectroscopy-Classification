@@ -238,25 +238,20 @@ def _scan_stage_files(source_dir: Path) -> list[tuple[Path, str, int, int]]:
     collected: list[tuple[Path, str, int, int]] = []
     if not source_dir.is_dir():
         return collected
-    for current, directory_names, _file_names in os.walk(os.fspath(source_dir)):
-        directory_names[:] = sorted(
-            name for name in directory_names if not is_hidden_dir_name(name)
-        )
-        current_path = Path(current)
+    pending = [source_dir]
+    while pending:
+        current = pending.pop()
+        prefix = current.relative_to(source_dir)
         with os.scandir(current) as entries:
             for entry in entries:
-                if not entry.is_file() or not is_arc_data_name(entry.name):
-                    continue
-                stat = entry.stat()
-                full_path = current_path / entry.name
-                collected.append(
-                    (
-                        full_path,
-                        full_path.relative_to(source_dir).as_posix(),
-                        stat.st_size,
-                        stat.st_mtime_ns,
-                    )
-                )
+                if entry.is_dir(follow_symlinks=False):
+                    if not is_hidden_dir_name(entry.name):
+                        pending.append(current / entry.name)
+                elif is_arc_data_name(entry.name) and entry.is_file():
+                    stat = entry.stat()
+                    collected.append((
+                        current / entry.name, (prefix / entry.name).as_posix(), stat.st_size, stat.st_mtime_ns,
+                    ))
     collected.sort(key=lambda item: item[0])
     return collected
 
