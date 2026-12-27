@@ -79,10 +79,7 @@ BID_INPUT_VALUES = {
     "bad_bands": (),
 }
 BID_STAGE_TRAINING_VALUES = {
-    "ref": {
-        # BID ref 样本量大、单轮耗时长，开启 torch.compile 净提速明显。
-        "compile_use": True,
-    },
+    "ref": {},
     "finetune": {
         "learning_rate": 1e-4,
         # BID 为已预处理的干净数据，微调阶段关闭随机增强与同标签 mixup。
@@ -94,10 +91,8 @@ BID_STAGE_TRAINING_VALUES = {
         # BID 类平衡：focal 退化为普通 CE，关闭类别难度 EMA。
         "gamma": 0.0,
         "use_ema": False,
-        # 微调阶段不再使用辅助表示损失，且训练很短默认关闭 torch.compile。
         "use_align_loss": True,
         "use_supcon_loss": True,
-        "compile_use": False,
     },
 }
 

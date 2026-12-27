@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,10 +27,12 @@ from ramanv2.training.checkpoint import (
     restore_training_checkpoint,
     write_training_checkpoint,
 )
+from ramanv2.training.cuda_graph import build_train_forward
 from ramanv2.training.losses import (
     FocalLoss,
     SupConLoss,
     build_class_weights,
+    build_supcon_anchor_indices,
     compute_align_loss,
     compute_difficulty_weights,
     compute_linear_weight,
@@ -111,12 +112,7 @@ def run_train_loop(
         train_state,
         log_message,
     )
-    compiled_forward = _resolve_compiled_train_forward(
-        model,
-        device,
-        runtime_spec.compile_enable,
-        log_message,
-    )
+    train_forward = build_train_forward(model, device, runtime_spec.cuda_graph_enable, log_message)
     if runtime_spec.resume_enable and train_artifacts.metrics_path is not None:
         _trim_training_metrics(train_artifacts.metrics_path, start_epoch)
     diagnostic_written_enable = False
@@ -136,7 +132,7 @@ def run_train_loop(
             train_task,
             train_spec,
             amp_dtype,
-            compiled_forward,
+            train_forward,
             preprocessor,
             epoch,
             align_weight,
@@ -407,27 +403,6 @@ def _apply_same_class_mixup(
     return mixed, indices
 
 
-def _resolve_compiled_train_forward(
-    model: torch.nn.Module,
-    device: torch.device,
-    compile_enable: bool,
-    log_message: Callable[[str], None],
-) -> Callable[..., Any] | None:
-    """按需为训练前向启用 torch.compile，保持原始模块与保存权重结构不变。"""
-    if not compile_enable:
-        return None
-    if device.type != "cuda":
-        log_message("[Compile] 当前为 CPU 训练，已自动跳过 torch.compile")
-        return None
-    if not hasattr(torch, "compile") or importlib.util.find_spec("triton") is None:
-        log_message("[Compile] 当前环境缺少 Triton/torch.compile 支持，已自动跳过")
-        return None
-    target = model.forward_branches if isinstance(model, DualViewRamanClassifier) else model
-    compiled = torch.compile(target, dynamic=None)
-    log_message("[Compile] 已启用 torch.compile(dynamic=None)")
-    return compiled
-
-
 def _run_train_epoch(
     model: torch.nn.Module,
     train_loader: DataLoader,
@@ -438,7 +413,7 @@ def _run_train_epoch(
     train_task: TrainTask,
     train_spec: TrainingSpec,
     amp_dtype: torch.dtype | None,
-    compiled_forward: Callable[..., Any] | None,
+    train_forward: Callable[[torch.Tensor], tuple],
     preprocessor: InputPreprocessor,
     epoch: int,
     align_weight: float,
@@ -473,6 +448,10 @@ def _run_train_epoch(
         level_targets_cpu = select_level_targets(labels_cpu, train_task.level_index)
         valid_count = int((level_targets_cpu >= 0).sum().item())
         all_valid_enable = valid_count == level_targets_cpu.numel()
+        anchor_indices = (
+            build_supcon_anchor_indices(level_targets_cpu, device)
+            if supcon_weight > 0 and valid_count > 1 else None
+        )
         parent_all_valid_enable = (
             bool((select_level_targets(labels_cpu, train_task.level_index - 1) >= 0).all().item())
             if parent_loss is not None and all_valid_enable
@@ -493,8 +472,9 @@ def _run_train_epoch(
             parent_loss_weight,
             device_type=device.type,
             source_ids=source_ids,
+            anchor_indices=anchor_indices,
             amp_dtype=amp_dtype,
-            compiled_forward=compiled_forward,
+            train_forward=train_forward,
             valid_count=valid_count,
             all_valid_enable=all_valid_enable,
             parent_all_valid_enable=parent_all_valid_enable,
@@ -565,8 +545,9 @@ def _forward_and_compute_losses(
     *,
     device_type: str,
     amp_dtype: torch.dtype | None,
+    train_forward: Callable[[torch.Tensor], tuple],
     source_ids: torch.Tensor | None = None,
-    compiled_forward: Callable[..., Any] | None = None,
+    anchor_indices: torch.Tensor | None = None,
     valid_count: int | None = None,
     all_valid_enable: bool = False,
     parent_all_valid_enable: bool = False,
@@ -598,6 +579,7 @@ def _forward_and_compute_losses(
         if supcon_weight > 0 and count > 1:
             supcon = supcon_criterion(
                 select_valid_rows(embeddings), targets, select_valid_rows(sources) if sources is not None else None,
+                anchor_indices=anchor_indices,
             )
         total = classification + align_weight * align + supcon_weight * supcon
         parent = zero
@@ -613,13 +595,12 @@ def _forward_and_compute_losses(
         }
 
     dual_view_enable = isinstance(model, DualViewRamanClassifier)
-    if compiled_forward is None:
-        compiled_forward = model.forward_branches if dual_view_enable else model
     with torch.autocast(device_type=device_type, dtype=amp_dtype, enabled=amp_dtype is not None):
-        if dual_view_enable:
-            (logits, embeddings), (logits_d1, emb_d1) = compiled_forward(inputs)
-        else:
-            logits, embeddings = compiled_forward(inputs, return_embedding_enable=True)
+        outputs = train_forward(inputs)
+    if dual_view_enable:
+        (logits, embeddings), (logits_d1, emb_d1) = outputs
+    else:
+        logits, embeddings = outputs
 
     losses = compute_branch_losses(logits, embeddings, source_ids)
     if dual_view_enable:

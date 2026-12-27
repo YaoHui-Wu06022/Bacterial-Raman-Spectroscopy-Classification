@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 
 from ramanv2.training.loop import _build_supcon_source_ids
-from ramanv2.training.losses import SupConLoss
+from ramanv2.training.losses import SupConLoss, build_supcon_anchor_indices
 from ramanv2.training.sampler import SourceBalancedBatchSampler, parse_training_source
 
 
@@ -72,6 +72,15 @@ def test_supcon_weights_normalize_per_anchor_and_leave_negatives_unchanged():
                 + (cost[2, 0] + cost[2, 1]) / 2) / 3
     loss = weighted(features, labels, sources)
     torch.testing.assert_close(loss, expected)
+    anchors = build_supcon_anchor_indices(torch.tensor([0, -1, 0, 0, 1]), labels.device)
+    assert anchors.tolist() == [0, 1, 2]
+    fast_loss = weighted(features, labels, sources, anchor_indices=anchors)
+    assert torch.equal(fast_loss, loss)
+    fast_grad, = torch.autograd.grad(fast_loss, features)
     assert not torch.isclose(loss, baseline)
     loss.backward()
+    assert torch.equal(fast_grad, features.grad)
     assert torch.isfinite(features.grad).all()
+    unique = torch.arange(4)
+    empty = build_supcon_anchor_indices(unique, unique.device)
+    assert weighted(features, unique, anchor_indices=empty).item() == 0

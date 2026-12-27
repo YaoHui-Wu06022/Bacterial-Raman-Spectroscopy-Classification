@@ -157,7 +157,7 @@ class ExecutionConfig:
     use_gpu: bool = True  # 有可用 CUDA 设备时优先使用 GPU。
     use_amp: bool = True  # 自动混合精度；Ampere+(如 3090)优先 bf16，其余(如 2080 Ti)回退 fp16+GradScaler。
     deterministic: bool = False  # 为 False 时开启 cuDNN benchmark 与 TF32 加速；需严格复现时设为 True。
-    compile_use: bool = False  # 开启 torch.compile(dynamic=None) 加速长训练；CPU 或无 Triton 环境自动跳过。
+    cuda_graph_use: bool = True  # 仅捕获固定形状的训练前后向，CPU、LSTM 和不同形状的尾批走常规路径。
 
 
 @dataclass(frozen=True)

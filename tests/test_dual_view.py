@@ -49,7 +49,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     legacy_values = build_config({"dual_view_use": False}).to_dict()
     for key in (
         "supcon_cross_source_weight", "head_dropout", "dual_view_use",
-        "compile_use", "ig_amp_use", "intensity_fusion_weight",
+        "cuda_graph_use", "ig_amp_use", "intensity_fusion_weight",
     ):
         legacy_values.pop(key)
     legacy_values["source_balanced_sampling_use"] = True
@@ -60,7 +60,7 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
     assert restored.model.head_dropout == 0.0
     assert restored.model.intensity_fusion_weight == 0.5
     assert restored.input.dual_view_use is False
-    assert restored.execution.compile_use is False
+    assert restored.execution.cuda_graph_use is False
     assert restored.analysis.ig_amp_use is False
     assert_shared_compatible(restored, legacy_values)
 

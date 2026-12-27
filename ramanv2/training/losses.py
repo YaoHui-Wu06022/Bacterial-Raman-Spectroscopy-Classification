@@ -127,6 +127,14 @@ def compute_align_loss(
     return (class_distances / denominators).sum() / class_mask.sum().clamp_min(1)
 
 
+def build_supcon_anchor_indices(targets_cpu: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """按过滤后的标签顺序找出有同类正对的锚点，双塔共用，避免 GPU 动态取行。"""
+    targets = targets_cpu[targets_cpu >= 0]
+    counts = torch.bincount(targets)
+    indices = (counts[targets] > 1).nonzero(as_tuple=True)[0]
+    return indices.to(device, non_blocking=True)
+
+
 class SupConLoss(torch.nn.Module):
     """单视角监督式对比损失。"""
 
@@ -139,10 +147,11 @@ class SupConLoss(torch.nn.Module):
 
     def forward(
         self, features: torch.Tensor, labels: torch.Tensor, source_ids: torch.Tensor | None = None,
+        *, anchor_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """只加权已知异来源的同类正对，每个锚点按正对权重和归一化。"""
         batch_size = features.size(0)
-        if batch_size <= 1:
+        if batch_size <= 1 or (anchor_indices is not None and not anchor_indices.numel()):
             return torch.tensor(0.0, device=features.device)
 
         normalized = torch.nn.functional.normalize(features, p=2, dim=1)
@@ -152,18 +161,22 @@ class SupConLoss(torch.nn.Module):
 
         column_labels = labels.view(-1, 1)
         positive_mask = (column_labels == column_labels.t()) & off_diagonal_mask
-        if not positive_mask.any():
-            return torch.tensor(0.0, device=features.device)
-
         weights = positive_mask.float()
         if source_ids is not None and self.cross_source_weight != 1:
             known = source_ids >= 0
             cross = known[:, None] & known[None, :] & (source_ids[:, None] != source_ids[None, :])
             weights.masked_fill_(positive_mask & cross, self.cross_source_weight)
         weight_sum = weights.sum(dim=1)
-        valid_anchor_mask = weight_sum > 0
+        if anchor_indices is None:
+            # 独立调用没有训练批次的 CPU 标签，仍按实际正对权重筛选。
+            anchor_indices = (weight_sum > 0).nonzero(as_tuple=True)[0]
+            if not anchor_indices.numel():
+                return torch.tensor(0.0, device=features.device)
         logits = similarity.masked_fill(~off_diagonal_mask, -torch.inf)
         # 对角线只在分母屏蔽，避免求加权和时出现 0 × (-inf)。
         log_probability = similarity - torch.logsumexp(logits, dim=1, keepdim=True)
         positive_log_probability = (log_probability * weights).sum(dim=1) / weight_sum.clamp_min(1)
-        return -positive_log_probability[valid_anchor_mask].mean()
+        # 保持原先的锚点顺序和 mean 归约，避免补零求和改变浮点末位。
+        if anchor_indices.numel() != batch_size:
+            positive_log_probability = positive_log_probability.index_select(0, anchor_indices)
+        return -positive_log_probability.mean()

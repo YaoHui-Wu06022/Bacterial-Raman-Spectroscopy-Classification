@@ -47,7 +47,7 @@ def _restore_optional_defaults(values: Mapping[str, Any]) -> dict[str, Any]:
         "head_dropout": 0.0,
         "intensity_fusion_weight": 0.5,
         "dual_view_use": False,
-        "compile_use": False,
+        "cuda_graph_use": False,
         "ig_amp_use": False,
         **values,
     }
