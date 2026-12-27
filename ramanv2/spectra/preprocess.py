@@ -88,11 +88,8 @@ def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15,
 def airpls_baseline(spectrum, lam: float = 1e5, niter: int = 15, valid_mask=None):
     """使用 airPLS 估计基线，迭代提高负残差位置的拟合权重。"""
     values, weights, penalty_band, valid_mask = _build_baseline_system(spectrum, lam, valid_mask)
-    if valid_mask is not None:
-        stop_scale = float(np.sum(np.abs(values[valid_mask])))
-    else:
-        stop_scale = float(np.sum(np.abs(values)))
-    stop_scale = max(stop_scale, 1e-12)
+    valid_values = values if valid_mask is None else values[valid_mask]
+    stop_scale = max(float(np.sum(np.abs(valid_values))), 1e-12)
 
     baseline = np.zeros(len(values), dtype=np.float64)
     for iteration in range(1, int(niter) + 1):
@@ -108,13 +105,12 @@ def airpls_baseline(spectrum, lam: float = 1e5, niter: int = 15, valid_mask=None
 
         # 复用负残差权重设置两端，随后仍要排除坏波段。
         negative_weights = np.exp(np.clip(iteration * negative / max(negative_sum, 1e-12), -60.0, 60.0))
-        next_weights = np.zeros(len(values), dtype=np.float64)
-        next_weights[negative_mask] = negative_weights
+        weights.fill(0.0)
+        weights[negative_mask] = negative_weights
         if negative_weights.size:
-            next_weights[0] = next_weights[-1] = negative_weights.max()
+            weights[0] = weights[-1] = negative_weights.max()
         if valid_mask is not None:
-            next_weights[~valid_mask] = 0.0
-        weights = next_weights
+            weights[~valid_mask] = 0.0
     return baseline.astype(np.float32, copy=False)
 
 
@@ -154,23 +150,18 @@ def polynomial_baseline(
     if length <= degree:
         raise ValueError(f"谱长 {length} 不足多项式阶数 {degree} + 1")
     positions = np.linspace(-1.0, 1.0, length)
-    weights = np.ones(length, dtype=np.float64)
-    fit_mask = np.ones(length, dtype=bool)
-    if valid_mask is not None:
-        fit_mask = np.asarray(valid_mask, dtype=bool)
-        weights[~fit_mask] = 0.0
+    # 拟合只需有效点，输出仍覆盖整个波数轴。
+    fit_mask = slice(None) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    fit_x, fit_y = positions[fit_mask], values[fit_mask]
+    weights = np.ones(len(fit_x), dtype=np.float64)
     baseline = np.zeros(length, dtype=np.float64)
     for _ in range(int(niter)):
-        coefficients = np.polyfit(
-            positions[fit_mask],
-            values[fit_mask],
-            int(degree),
-            w=np.sqrt(weights[fit_mask]),
-        )
+        coefficients = np.polyfit(fit_x, fit_y, int(degree), w=np.sqrt(weights))
         baseline = np.polyval(coefficients, positions)
-        residual = values - baseline
-        next_weights = np.where(residual > 0.0, float(p), 1.0 - float(p))
-        weights = np.where(fit_mask, next_weights, 0.0)
+        next_weights = np.where(fit_y > baseline[fit_mask], float(p), 1.0 - float(p))
+        if np.array_equal(weights, next_weights):
+            break
+        weights = next_weights
     return baseline.astype(np.float32, copy=False)
 
 
@@ -201,12 +192,19 @@ def interpolate_valid_bands(wavenumbers, spectrum, target_axis, bad_bands):
     source_mask = build_valid_mask(wavenumbers, bands)
     if not build_valid_mask(target_axis, bands).all():
         raise ValueError("插值目标轴不能包含坏波段")
+    return _interpolate_segments(wavenumbers[source_mask], spectrum[source_mask], target_axis, bands)
+
+
+def _interpolate_segments(wavenumbers, spectrum, target_axis, bands):
+    """源轴与目标轴已剔除坏段，按坏段上界分区，避免重复构造掩码。"""
+    if not bands:
+        return np.interp(target_axis, wavenumbers, spectrum)
     upper_edges = sorted(upper for _, upper in bands)
     source_groups = np.searchsorted(upper_edges, wavenumbers)
     target_groups = np.searchsorted(upper_edges, target_axis)
     result = np.empty(len(target_axis), dtype=np.float64)
     for group in np.unique(target_groups):
-        source = source_mask & (source_groups == group)
+        source = source_groups == group
         target = target_groups == group
         if not source.any():
             raise ValueError("插值目标波段没有有效源采样点")
@@ -239,11 +237,10 @@ def fit_baseline_spectrum(
             f"波数与强度长度不一致：wavenumbers={wavenumbers.size}, "
             f"spectrum={spectrum.size}"
         )
-    normalized_bands = normalize_bad_bands(bad_bands)
     fit_mask = (wavenumbers >= baseline_fit_min) & (wavenumbers <= baseline_fit_max)
     fitted_wavenumbers = wavenumbers[fit_mask]
     fitted_spectrum = spectrum[fit_mask]
-    valid_fit_mask = build_valid_mask(fitted_wavenumbers, normalized_bands)
+    valid_fit_mask = build_valid_mask(fitted_wavenumbers, bad_bands)
     valid_count = fitted_wavenumbers.size if valid_fit_mask is None else np.count_nonzero(valid_fit_mask)
     if valid_count < 10:
         return (
@@ -294,19 +291,13 @@ def preprocess_single_spectrum(
     if not corrected.size:
         return None, None
     crop_mask = (fitted_wavenumbers >= cut_min) & (fitted_wavenumbers <= cut_max)
-    cropped_wavenumbers = fitted_wavenumbers[crop_mask]
-    cropped_spectrum = corrected[crop_mask]
     target_axis = reference_wavenumbers
-
     if normalized_bands:
-        source_mask = build_valid_mask(cropped_wavenumbers, normalized_bands)
-        cropped_wavenumbers = cropped_wavenumbers[source_mask]
-        cropped_spectrum = cropped_spectrum[source_mask]
-        target_mask = build_valid_mask(target_axis, normalized_bands)
-        target_axis = target_axis[target_mask]
-    if cropped_wavenumbers.size < 10 or target_axis.size == 0:
+        crop_mask &= build_valid_mask(fitted_wavenumbers, normalized_bands)
+        target_axis = target_axis[build_valid_mask(target_axis, normalized_bands)]
+    if np.count_nonzero(crop_mask) < 10 or target_axis.size == 0:
         return None, None
-    interpolated = interpolate_valid_bands(
-        cropped_wavenumbers, cropped_spectrum, target_axis, normalized_bands,
+    interpolated = _interpolate_segments(
+        fitted_wavenumbers[crop_mask], corrected[crop_mask], target_axis, normalized_bands,
     )
     return target_axis, interpolated

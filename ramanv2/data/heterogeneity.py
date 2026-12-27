@@ -18,7 +18,7 @@ import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
-from ramanv2.data.arc_data import iter_arc_data_paths, read_arc_data
+from ramanv2.data.arc_data import iter_arc_data_paths, iter_arc_dirs, read_arc_data
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_supplement_source_dir, parse_folder_prefix, parse_training_source
 from ramanv2.common.paths import build_natural_key
 from ramanv2.core.config import DataBuildConfig, InputConfig
@@ -195,15 +195,6 @@ def _parse_date(folder_name: str) -> str:
     return match.group(1) if match else ""
 
 
-def _collect_arc_files(folder: Path) -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            (path.name for path in iter_arc_data_paths(folder)),
-            key=build_natural_key,
-        )
-    )
-
-
 def scan_analysis_folders(
     shift_root: Path | str,
     supplement_root: Path | str | None,
@@ -221,82 +212,42 @@ def scan_analysis_folders(
     selected_dates = None if date_names is None else {str(name) for name in date_names}
     folders: list[AnalysisFolder] = []
 
+    def append_folder(folder: Path, date_name: str, source_kind: str) -> None:
+        files = tuple(sorted((path.name for path in iter_arc_data_paths(folder)), key=build_natural_key))
+        if not files:
+            return
+        label = parse_folder_prefix(folder.name, uppercase_enable=True)
+        genus = prefix_to_genus.get(label)
+        is_cosmic = source_kind == COSMIC_SOURCE
+        if genus is None:
+            source = "shift " if is_cosmic else "补充"
+            raise ValueError(f"{source}前缀没有属映射：{label}（{folder}）")
+        key = f"{date_name if is_cosmic else EXTRA_SOURCE_PREFIX}/{folder.name}"
+        # 活动来源白名单只作用于按日期校正的谱，不能过滤补充目录。
+        if is_cosmic and cosmic_folder_keys is not None and key not in cosmic_folder_keys:
+            return
+        folders.append(AnalysisFolder(key, date_name, folder.name, source_kind, folder, label, genus, files))
+
     if shift.is_dir():
-        for date_dir in sorted(
-            (
-                path
-                for path in shift.iterdir()
-                if path.is_dir() and path.name.isdigit() and len(path.name) == 8
-            ),
-            key=lambda path: build_natural_key(path.name),
-        ):
-            if selected_dates is not None and date_dir.name not in selected_dates:
-                continue
-            for folder_dir in sorted(
-                (path for path in date_dir.iterdir() if path.is_dir()),
-                key=lambda path: build_natural_key(path.name),
-            ):
-                if folder_dir.name in SPECIAL_FOLDER_NAMES or folder_dir.name.startswith("."):
-                    continue
-                files = _collect_arc_files(folder_dir)
-                if not files:
-                    continue
-                label = parse_folder_prefix(folder_dir.name, uppercase_enable=True)
-                genus = prefix_to_genus.get(label)
-                if genus is None:
-                    raise ValueError(f"shift 前缀没有属映射：{label}（{folder_dir}）")
-                folder_key = f"{date_dir.name}/{folder_dir.name}"
-                if cosmic_folder_keys is not None and folder_key not in cosmic_folder_keys:
-                    continue
-                folders.append(
-                    AnalysisFolder(
-                        folder_key=folder_key,
-                        date_name=date_dir.name,
-                        folder_name=folder_dir.name,
-                        source_kind=COSMIC_SOURCE,
-                        source_dir=folder_dir,
-                        label=label,
-                        genus=genus,
-                        file_names=files,
-                    )
-                )
+        dates = (
+            path for path in shift.iterdir()
+            if path.name.isdigit() and len(path.name) == 8 and path.is_dir()
+            and (selected_dates is None or path.name in selected_dates)
+        )
+        for date_dir in sorted(dates, key=lambda path: build_natural_key(path.name)):
+            sources = (
+                path for path in date_dir.iterdir()
+                if path.name not in SPECIAL_FOLDER_NAMES and not path.name.startswith(".") and path.is_dir()
+            )
+            for folder in sorted(sources, key=lambda path: build_natural_key(path.name)):
+                append_folder(folder, date_dir.name, COSMIC_SOURCE)
 
     if supplement is not None and supplement.is_dir():
-        for folder_dir in sorted(
-            (
-                path
-                for path in supplement.iterdir()
-                if is_supplement_source_dir(path)
-            ),
-            key=lambda path: build_natural_key(path.name),
-        ):
-            nested = [
-                path
-                for path in iter_arc_data_paths(folder_dir, recursive=True)
-                if path.parent != folder_dir
-            ]
-            if nested:
-                raise ValueError(f"补充文件夹只支持单层光谱：{folder_dir}")
-            files = _collect_arc_files(folder_dir)
-            if not files:
-                continue
-            label = parse_folder_prefix(folder_dir.name, uppercase_enable=True)
-            genus = prefix_to_genus.get(label)
-            if genus is None:
-                raise ValueError(f"补充前缀没有属映射：{label}（{folder_dir}）")
-            date_name = _parse_date(folder_dir.name) or EXTRA_SOURCE_PREFIX
-            folders.append(
-                AnalysisFolder(
-                    folder_key=f"{EXTRA_SOURCE_PREFIX}/{folder_dir.name}",
-                    date_name=date_name,
-                    folder_name=folder_dir.name,
-                    source_kind=EXTRA_SOURCE,
-                    source_dir=folder_dir,
-                    label=label,
-                    genus=genus,
-                    file_names=files,
-                )
-            )
+        sources = (path for path in supplement.iterdir() if is_supplement_source_dir(path))
+        for folder in sorted(sources, key=lambda path: build_natural_key(path.name)):
+            if any(directory != folder for directory, _ in iter_arc_dirs(folder)):
+                raise ValueError(f"补充文件夹只支持单层光谱：{folder}")
+            append_folder(folder, _parse_date(folder.name) or EXTRA_SOURCE_PREFIX, EXTRA_SOURCE)
     return folders
 
 

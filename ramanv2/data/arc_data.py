@@ -76,7 +76,7 @@ def parse_raw_arc_data(text: str) -> tuple[np.ndarray, np.ndarray, int]:
     wavenumbers, intensities = [], []
     malformed_lines = 0
     for line in text.splitlines():
-        fields = line.strip().split()
+        fields = line.split()
         if not fields:
             continue
         if len(fields) != 2:
@@ -110,18 +110,14 @@ def is_hidden_dir_name(name: str) -> bool:
 
 
 def iter_arc_data_paths(root: Path | str, *, recursive: bool = False) -> Iterator[Path]:
-    """按磁盘顺序产出目录下的光谱文件路径；recursive 时遍历整棵子树。"""
+    """单层按磁盘顺序返回，递归时按目录和文件名排序并跳过隐藏目录。"""
     base = Path(root)
     if not base.is_dir():
         return
     if recursive:
-        for current, directory_names, file_names in os.walk(os.fspath(base)):
-            directory_names[:] = sorted(
-                name for name in directory_names if not is_hidden_dir_name(name)
-            )
-            for name in sorted(file_names):
-                if is_arc_data_name(name):
-                    yield Path(current) / name
+        for folder, names in iter_arc_dirs(base):
+            for name in names:
+                yield folder / name
         return
     with os.scandir(base) as entries:
         for entry in entries:

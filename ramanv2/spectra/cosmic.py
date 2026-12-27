@@ -102,8 +102,12 @@ def collect_candidate_runs(candidate_mask, gap: int = 1, blocked_mask=None) -> l
     separate = np.diff(indices) > int(gap) + 1
     if blocked_mask is not None:
         separate |= np.diff(np.cumsum(blocked_mask)[indices]) > 0
-    splits = np.split(indices, np.flatnonzero(separate) + 1)
-    return [(int(run[0]), int(run[-1])) for run in splits]
+    cuts = np.flatnonzero(separate)
+    if not cuts.size:
+        return [(int(indices[0]), int(indices[-1]))]
+    starts = [int(indices[0]), *indices[cuts + 1].tolist()]
+    stops = [*indices[cuts].tolist(), int(indices[-1])]
+    return list(zip(starts, stops))
 
 
 def _per_row_median(intensities):
@@ -217,16 +221,16 @@ def _remove_candidate_runs(
     removed_points = removed_runs = edge_skipped = iterations = repaired = 0
     max_z = 0.0
 
+    signal = _compute_plateau_signal(cleaned, reference, options) if plateau_enable else None
     for _ in range(int(options.max_iterations)):
         if plateau_enable:
-            signal = _compute_plateau_signal(cleaned, reference, options)
             if signal is None:
                 break
             ratio, z, core = signal
-            above = z > options.plateau_z_threshold
             # 跨谱高值作核心，沿两侧延伸至回落。先确定全宽，再判断是否跨越保护峰。
             if not core.any():
                 break
+            above = z > options.plateau_z_threshold
             candidates = (above & (ratio > 1.0)) | (ratio > options.plateau_outside_ratio)
             runs = collect_candidate_runs(candidates, gap=options.run_gap, blocked_mask=guard & ~candidates)
             anchors = np.where(candidates, np.nan, cleaned)
@@ -274,11 +278,13 @@ def _remove_candidate_runs(
         if not changed:
             break
 
+        # 只在修复后更新平台信号，循环结束时可直接复用它统计残留。
+        if plateau_enable:
+            signal = _compute_plateau_signal(cleaned, reference, options)
+
     residual_ranges = ()
-    if plateau_enable:
-        signal = _compute_plateau_signal(cleaned, reference, options)
-        if signal is not None:
-            residual_ranges = tuple(collect_candidate_runs(signal[2], gap=options.run_gap))
+    if signal is not None:
+        residual_ranges = tuple(collect_candidate_runs(signal[2], gap=options.run_gap))
     return SpectrumCosmicStats(
         removed_points=removed_points,
         removed_runs=removed_runs,
@@ -313,12 +319,9 @@ def remove_folder_cosmic_rays(
         spike_stats = _remove_candidate_runs(row, reference, options, plateau_enable=False)
         plateau_stats = _remove_candidate_runs(row, reference, options, plateau_enable=True)
         stats.append(replace(
-            spike_stats,
+            plateau_stats,
             removed_points=spike_stats.removed_points + plateau_stats.removed_points,
             removed_runs=spike_stats.removed_runs + plateau_stats.removed_runs,
-            guard_repaired_points=plateau_stats.guard_repaired_points,
-            residual_ranges=plateau_stats.residual_ranges,
-            plateau_runs=plateau_stats.plateau_runs,
             guarded_points=spike_stats.guarded_points + plateau_stats.guarded_points,
             max_z=max(spike_stats.max_z, plateau_stats.max_z),
             iterations=spike_stats.iterations + plateau_stats.iterations,

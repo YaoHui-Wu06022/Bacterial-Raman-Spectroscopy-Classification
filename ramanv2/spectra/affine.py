@@ -61,8 +61,9 @@ def evaluate_pseudo_voigt(
     lorentz_fraction: float,
 ) -> np.ndarray:
     """计算带一次线性基线的 pseudo-Voigt 峰形。"""
-    gaussian = np.exp(-4.0 * np.log(2.0) * np.square((x - center) / fwhm))
-    lorentz = 1.0 / (1.0 + 4.0 * np.square((x - center) / fwhm))
+    distance = np.square((x - center) / fwhm)
+    gaussian = np.exp(-4.0 * np.log(2.0) * distance)
+    lorentz = 1.0 / (1.0 + 4.0 * distance)
     profile = (1.0 - lorentz_fraction) * gaussian + lorentz_fraction * lorentz
     return baseline + slope * (x - center) + amplitude * profile
 
@@ -82,22 +83,10 @@ def evaluate_double_pseudo_voigt(
 ) -> np.ndarray:
     """计算共享线性基线的双 pseudo-Voigt 峰形。"""
     first = evaluate_pseudo_voigt(
-        x,
-        baseline,
-        slope,
-        first_amplitude,
-        first_center,
-        first_fwhm,
-        first_lorentz_fraction,
+        x, baseline, slope, first_amplitude, first_center, first_fwhm, first_lorentz_fraction,
     )
     second = evaluate_pseudo_voigt(
-        x,
-        0.0,
-        0.0,
-        second_amplitude,
-        second_center,
-        second_fwhm,
-        second_lorentz_fraction,
+        x, 0.0, 0.0, second_amplitude, second_center, second_fwhm, second_lorentz_fraction,
     )
     return first + second
 
@@ -115,12 +104,7 @@ def _is_saturated_peak(intensities: np.ndarray) -> bool:
         return False
     maximum = float(np.max(intensities))
     at_peak = np.isclose(intensities, maximum, rtol=0.0, atol=max(abs(maximum) * 1e-10, 1e-12))
-    longest_run = 0
-    current_run = 0
-    for value in at_peak:
-        current_run = current_run + 1 if value else 0
-        longest_run = max(longest_run, current_run)
-    return longest_run >= 3
+    return bool(np.any(at_peak[:-2] & at_peak[1:-1] & at_peak[2:]))
 
 
 def _fit_pseudo_voigt_peak(
@@ -129,13 +113,20 @@ def _fit_pseudo_voigt_peak(
     target: float,
     center_hint: float,
     radius: float,
+    *,
+    neighbor_hint: float | None = None,
 ) -> PeakFit:
+    """输入已过滤并排序。1583.1 与相邻主峰共用线性基线，只报告第一个峰。"""
     from scipy.optimize import curve_fit
 
-    x_all, y_all = _finite_sorted_arrays(wavenumbers, intensities)
-    mask = np.abs(x_all - center_hint) <= radius
-    x, y = x_all[mask], y_all[mask]
-    if x.size < 9:
+    overlap = neighbor_hint is not None
+    if overlap:
+        left, right = center_hint - radius, neighbor_hint + radius
+        mask = (wavenumbers >= left) & (wavenumbers <= right)
+    else:
+        mask = np.abs(wavenumbers - center_hint) <= radius
+    x, y = wavenumbers[mask], intensities[mask]
+    if x.size < (12 if overlap else 9):
         return PeakFit(target, None, None, None, "window_too_small")
     if _is_saturated_peak(y):
         return PeakFit(target, None, None, None, "saturated")
@@ -145,134 +136,41 @@ def _fit_pseudo_voigt_peak(
     edge_y = np.concatenate((y[:edge_count], y[-edge_count:]))
     slope, baseline = np.polyfit(edge_x - center_hint, edge_y, 1)
     residual = y - (baseline + slope * (x - center_hint))
-    center_initial = float(x[np.argmax(residual)])
-    amplitude_initial = max(float(np.max(residual)), np.finfo(float).eps)
-    value_range = max(float(np.ptp(y)), amplitude_initial, 1.0)
-    step = max(float(np.median(np.diff(x))), np.finfo(float).eps)
-    slope_limit = max(value_range / radius * 5.0, 1.0)
-    lower = [float(np.min(y) - 2.0 * value_range), -slope_limit, 0.0, float(x.min()), step, 0.0]
-    upper = [float(np.max(y) + 2.0 * value_range), slope_limit, 10.0 * value_range, float(x.max()), 2.0 * radius, 1.0]
-    initial = [baseline, slope, amplitude_initial, center_initial, min(max(6.0, step * 2.0), radius), 0.5]
-    try:
-        parameters, _ = curve_fit(
-            evaluate_pseudo_voigt,
-            x,
-            y,
-            p0=np.clip(initial, lower, upper),
-            bounds=(lower, upper),
-            maxfev=30000,
-        )
-    except (RuntimeError, ValueError):
-        return PeakFit(target, None, None, None, "fit_failed")
-
-    fit_residual = y - evaluate_pseudo_voigt(x, *parameters)
-    noise = float(np.std(fit_residual, ddof=1)) if fit_residual.size > 1 else 0.0
-    snr = float(parameters[2] / max(noise, np.finfo(float).eps))
-    status = "ok" if snr >= MIN_SNR else "low_snr"
-    return PeakFit(
-        target,
-        float(parameters[3]),
-        float(np.sqrt(np.mean(np.square(fit_residual)))),
-        snr,
-        status,
-    )
-
-
-def _fit_overlapping_auxiliary_peak(
-    wavenumbers: np.ndarray,
-    intensities: np.ndarray,
-    auxiliary_center_hint: float,
-    primary_center_hint: float,
-) -> PeakFit:
-    """同时拟合 1583.1 和 1602.3，避免相邻主峰干扰。"""
-    from scipy.optimize import curve_fit
-
-    target = AUXILIARY_PEAKS[1]
-    x_all, y_all = _finite_sorted_arrays(wavenumbers, intensities)
-    lower_edge = auxiliary_center_hint - OVERLAP_RADIUS
-    upper_edge = primary_center_hint + OVERLAP_RADIUS
-    mask = (x_all >= lower_edge) & (x_all <= upper_edge)
-    x, y = x_all[mask], y_all[mask]
-    if x.size < 12:
-        return PeakFit(target, None, None, None, "window_too_small")
-    if _is_saturated_peak(y):
-        return PeakFit(target, None, None, None, "saturated")
-
-    edge_count = max(2, x.size // 6)
-    edge_x = np.concatenate((x[:edge_count], x[-edge_count:]))
-    edge_y = np.concatenate((y[:edge_count], y[-edge_count:]))
-    slope, baseline = np.polyfit(edge_x - auxiliary_center_hint, edge_y, 1)
-    residual = y - (baseline + slope * (x - auxiliary_center_hint))
     amplitude = max(float(np.max(residual)), np.finfo(float).eps)
     value_range = max(float(np.ptp(y)), amplitude, 1.0)
     step = max(float(np.median(np.diff(x))), np.finfo(float).eps)
-    slope_limit = max(value_range / max(upper_edge - lower_edge, step) * 5.0, 1.0)
-    initial = [
-        baseline,
-        slope,
-        amplitude * 0.25,
-        auxiliary_center_hint,
-        max(6.0, step * 2.0),
-        0.5,
-        amplitude,
-        primary_center_hint,
-        max(6.0, step * 2.0),
-        0.5,
-    ]
-    lower = [
-        float(np.min(y) - 2.0 * value_range),
-        -slope_limit,
-        0.0,
-        auxiliary_center_hint - AUXILIARY_RADIUS,
-        step,
-        0.0,
-        0.0,
-        primary_center_hint - AUXILIARY_RADIUS,
-        step,
-        0.0,
-    ]
-    upper = [
-        float(np.max(y) + 2.0 * value_range),
-        slope_limit,
-        10.0 * value_range,
-        auxiliary_center_hint + AUXILIARY_RADIUS,
-        2.0 * OVERLAP_RADIUS,
-        1.0,
-        10.0 * value_range,
-        primary_center_hint + AUXILIARY_RADIUS,
-        2.0 * OVERLAP_RADIUS,
-        1.0,
-    ]
+    span = max(right - left, step) if overlap else radius
+    slope_limit = max(value_range / span * 5.0, 1.0)
+    lower = [float(y.min() - 2.0 * value_range), -slope_limit]
+    upper = [float(y.max() + 2.0 * value_range), slope_limit]
+    initial = [baseline, slope]
+    width = max(6.0, step * 2.0)
+    if overlap:
+        # 分别约束两个峰的中心，避免弱辅助峰和强主峰互换。
+        for hint, height in ((center_hint, amplitude * 0.25), (neighbor_hint, amplitude)):
+            initial.extend([height, hint, width, 0.5])
+            lower.extend([0.0, hint - AUXILIARY_RADIUS, step, 0.0])
+            upper.extend([10.0 * value_range, hint + AUXILIARY_RADIUS, 2.0 * radius, 1.0])
+    else:
+        initial.extend([amplitude, float(x[np.argmax(residual)]), min(width, radius), 0.5])
+        lower.extend([0.0, float(x.min()), step, 0.0])
+        upper.extend([10.0 * value_range, float(x.max()), 2.0 * radius, 1.0])
+
+    profile = evaluate_double_pseudo_voigt if overlap else evaluate_pseudo_voigt
     try:
         parameters, _ = curve_fit(
-            evaluate_double_pseudo_voigt,
-            x,
-            y,
-            p0=np.clip(initial, lower, upper),
-            bounds=(lower, upper),
-            maxfev=50000,
+            profile, x, y, p0=np.clip(initial, lower, upper), bounds=(lower, upper),
+            maxfev=50000 if overlap else 30000,
         )
     except (RuntimeError, ValueError):
         return PeakFit(target, None, None, None, "fit_failed")
 
-    fit_residual = y - evaluate_double_pseudo_voigt(x, *parameters)
-    noise = float(np.std(fit_residual, ddof=1)) if fit_residual.size > 1 else 0.0
+    fit_residual = y - profile(x, *parameters)
+    noise = float(np.std(fit_residual, ddof=1))
     snr = float(parameters[2] / max(noise, np.finfo(float).eps))
-    status = "ok" if snr >= OVERLAP_MIN_SNR else "low_snr"
-    return PeakFit(
-        target,
-        float(parameters[3]),
-        float(np.sqrt(np.mean(np.square(fit_residual)))),
-        snr,
-        status,
-    )
-
-
-def _fit_primary(wavenumbers: np.ndarray, intensities: np.ndarray, hints: dict[float, float], radius: float) -> dict[float, PeakFit]:
-    return {
-        target: _fit_pseudo_voigt_peak(wavenumbers, intensities, target, hints[target], radius)
-        for target in PRIMARY_PEAKS
-    }
+    status = "ok" if snr >= (OVERLAP_MIN_SNR if overlap else MIN_SNR) else "low_snr"
+    rmse = float(np.sqrt(np.mean(np.square(fit_residual))))
+    return PeakFit(target, float(parameters[3]), rmse, snr, status)
 
 
 def has_valid_primary(fits: dict[float, PeakFit]) -> bool:
@@ -303,36 +201,20 @@ def fit_auxiliary_peaks(
     wavenumbers: np.ndarray,
     intensities: np.ndarray,
 ) -> dict[float, PeakFit]:
-    corrected_wavenumbers = scale * wavenumbers + offset
-    corrected_primary = {
-        target: scale * primary[target].center + offset
-        for target in PRIMARY_PEAKS
-        if primary[target].center is not None
+    """在已校正轴上拟合辅助峰，沿用相邻主峰的剩余偏移。"""
+    x, y = _finite_sorted_arrays(scale * wavenumbers + offset, intensities)
+    first, second = AUXILIARY_PEAKS
+    middle, last = PRIMARY_PEAKS[1:]
+    middle_center = primary[middle].center
+    last_center = primary[last].center
+    first_hint = first if middle_center is None else first + (scale * middle_center + offset - middle)
+    primary_hint = last if last_center is None else scale * last_center + offset
+    return {
+        first: _fit_pseudo_voigt_peak(x, y, first, first_hint, AUXILIARY_RADIUS),
+        second: _fit_pseudo_voigt_peak(
+            x, y, second, second + (primary_hint - last), OVERLAP_RADIUS, neighbor_hint=primary_hint,
+        ),
     }
-    first_hint = AUXILIARY_PEAKS[0]
-    second_hint = AUXILIARY_PEAKS[1]
-    primary_hint = PRIMARY_PEAKS[-1]
-    if PRIMARY_PEAKS[1] in corrected_primary:
-        first_hint += corrected_primary[PRIMARY_PEAKS[1]] - PRIMARY_PEAKS[1]
-    if PRIMARY_PEAKS[-1] in corrected_primary:
-        primary_hint = corrected_primary[PRIMARY_PEAKS[-1]]
-        second_hint += primary_hint - PRIMARY_PEAKS[-1]
-    fits = {
-        AUXILIARY_PEAKS[0]: _fit_pseudo_voigt_peak(
-            corrected_wavenumbers,
-            intensities,
-            AUXILIARY_PEAKS[0],
-            first_hint,
-            AUXILIARY_RADIUS,
-        )
-    }
-    fits[AUXILIARY_PEAKS[1]] = _fit_overlapping_auxiliary_peak(
-        corrected_wavenumbers,
-        intensities,
-        second_hint,
-        primary_hint,
-    )
-    return fits
 
 
 @lru_cache(maxsize=1)
@@ -419,11 +301,7 @@ def compute_intra_date_spread(primary_fits: list[dict[float, PeakFit]]) -> float
         for fits in primary_fits
         if has_valid_primary(fits) and fits[PRIMARY_PEAKS[1]].center is not None
     ]
-    if not centers:
-        return None
-    if len(centers) < 2:
-        return 0.0
-    return float(max(centers) - min(centers))
+    return max(centers) - min(centers) if centers else None
 
 
 def fit_primary_peaks(
@@ -436,8 +314,12 @@ def fit_primary_peaks(
     estimate = coarse if coarse is not None else compute_coarse_shift(wavenumbers, intensities)
     if not estimate.is_bead or estimate.shift_cm is None:
         return {target: PeakFit(target, None, None, None, "non_bead") for target in PRIMARY_PEAKS}
-    coarse_hints = {target: target - estimate.shift_cm for target in PRIMARY_PEAKS}
-    initial = _fit_primary(wavenumbers, intensities, coarse_hints, REFINED_RADIUS)
+    # 粗拟合和精修共享同一份有序原谱，避免为每个峰反复排序。
+    wavenumbers, intensities = _finite_sorted_arrays(wavenumbers, intensities)
+    initial = {
+        target: _fit_pseudo_voigt_peak(wavenumbers, intensities, target, target - estimate.shift_cm, REFINED_RADIUS)
+        for target in PRIMARY_PEAKS
+    }
     anchors = [target for target in PRIMARY_PEAKS if initial[target].status == "ok"]
     if len(anchors) < 2:
         return initial

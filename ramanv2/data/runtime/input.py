@@ -19,19 +19,10 @@ def build_sg_kernels(
     device: torch.device | str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """按输入规格建立平滑与一阶导数所需的 SG 卷积核。"""
-    smooth_kernel = _build_sg_kernel(input_spec.smooth_window, 0, device)
-    d1_kernel = _build_sg_kernel(input_spec.d1_window, 1, device)
-    return smooth_kernel, d1_kernel
-
-
-def _build_sg_kernel(
-    window_length: int,
-    derivative: int,
-    device: torch.device | str,
-) -> torch.Tensor:
-    """将 Savitzky-Golay 系数包装为单通道一维卷积核。"""
-    coefficients = sg_coeff(window_length, 3, derivative)
-    return torch.tensor(coefficients, dtype=torch.float32, device=device)
+    return (
+        torch.tensor(sg_coeff(input_spec.smooth_window, 3, 0), device=device),
+        torch.tensor(sg_coeff(input_spec.d1_window, 3, 1), device=device),
+    )
 
 
 def _segment_conv1d(
@@ -48,7 +39,7 @@ def _segment_conv1d(
         padded = torch.nn.functional.pad(segment.unsqueeze(1), (padding, padding), mode="replicate")
         windows = padded.squeeze(1).unfold(-1, window_size, 1)
         outputs.append((windows * kernel).sum(dim=-1))
-    return torch.cat(outputs, dim=-1)
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-1)
 
 
 def build_model_input(

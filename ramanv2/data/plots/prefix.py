@@ -230,18 +230,9 @@ def build_folder_median_curves(
         if cached is not None:
             return cached
     input_config = config.input
-    build_config = config.cleaning
-    reference_axis = build_wn_ref(
-        input_config.cut_min,
-        input_config.cut_max,
-        int(input_config.target_points),
-    )
+    reference_axis = build_wn_ref(input_config.cut_min, input_config.cut_max, int(input_config.target_points))
     valid_mask = build_valid_mask(reference_axis, input_config.bad_bands)
-    options = build_preprocess_kwargs(
-        input_config,
-        build_config,
-        reference_axis,
-    )
+    options = build_preprocess_kwargs(input_config, config.cleaning, reference_axis)
     raw_curves = []
     norm_curves = []
     minmax_curves = []
@@ -263,20 +254,8 @@ def build_folder_median_curves(
         if inside.any():
             raw_curve[inside] = np.interp(axis[inside], wavenumbers, intensities)
         raw_curves.append(raw_curve)
-        norm_curves.append(
-            _scatter_valid_segment(
-                axis.shape,
-                valid_mask,
-                normalize_spectrum(corrected, input_config.norm_method),
-            )
-        )
-        minmax_curves.append(
-            _scatter_valid_segment(
-                axis.shape,
-                valid_mask,
-                normalize_spectrum(corrected, "minmax"),
-            )
-        )
+        for curves, method in ((norm_curves, input_config.norm_method), (minmax_curves, "minmax")):
+            curves.append(_scatter_valid_segment(axis.shape, valid_mask, normalize_spectrum(corrected, method)))
     if not raw_curves:
         return None
     curves = tuple(
@@ -441,6 +420,22 @@ def plot_prefix_group(
     save_figure(figure, output_path, dpi=FIGURE_DPI_PREFIX)
 
 
+def _render_prefix_group(folders, axis, config, cache_dir, output_path, group_name: str) -> bool:
+    """全量和指定分组重绘共用缓存与空图清理逻辑，文件摘要由调用方按需提供。"""
+    curves = {}
+    for folder, signature in folders:
+        median = build_folder_median_curves(folder, axis, config, cache_dir, signature)
+        if median is not None:
+            curves[folder.name] = median
+    if not curves:
+        output_path.unlink(missing_ok=True)
+        return False
+    prefix = output_path.stem
+    title = f"{prefix} median spectra" if config.flat else f"{group_name} {prefix} median spectra"
+    plot_prefix_group(curves, axis, output_path, title, config.input.bad_bands, config.input.norm_method)
+    return True
+
+
 def build_prefix_plots(
     init_dir: Path | str,
     output_dir: Path | str,
@@ -462,16 +457,14 @@ def build_prefix_plots(
     folders = iter_init_folders(input_dir, depth)
     render_version = f"{PLOT_RENDER_VERSION}:{_build_plot_config_digest(plot_config)}"
     state = build_plot_state(folders, input_dir, render_version=render_version)
-    signatures = {(row["genus"], row["folder"]): row["file_signature"] for row in state}
     cache_root = _resolve_plot_cache_dir(input_dir, plot_config)
     _prune_plot_cache_buckets(cache_root)
     prior = read_plot_state(figure_dir / "prefix_plot_state.csv", render_version=render_version)
     changed = build_changed_plot_groups(state, prior)
     axis = build_plot_axis(plot_config)
     grouped = {}
-    for folder in folders:
-        group_name = folder.parent.relative_to(input_dir).as_posix()
-        grouped.setdefault((group_name, parse_folder_prefix(folder.name)), []).append(folder)
+    for folder, row in zip(folders, state, strict=True):
+        grouped.setdefault((row["genus"], row["prefix"]), []).append((folder, row["file_signature"]))
     current_groups = set(grouped)
     for group_name, prefix in changed - current_groups:
         stale_output = figure_dir / group_name / f"{prefix}.png"
@@ -487,31 +480,8 @@ def build_prefix_plots(
     for index, (group_name, prefix) in enumerate(targets, start=1):
         group = grouped[(group_name, prefix)]
         output_path = figure_dir / group_name / f"{prefix}.png"
-        curves = {}
-        for folder in group:
-            median_curves = build_folder_median_curves(
-                folder,
-                axis,
-                plot_config,
-                cache_root / group_name,
-                signatures.get((group_name, folder.name)),
-            )
-            if median_curves is not None:
-                curves[folder.name] = median_curves
-        if curves:
-            plot_prefix_group(
-                curves,
-                axis,
-                output_path,
-                f"{prefix} median spectra"
-                if plot_config.flat
-                else f"{group_name.replace('/', ' / ')} {prefix} median spectra",
-                plot_config.input.bad_bands,
-                plot_config.input.norm_method,
-            )
+        if _render_prefix_group(group, axis, plot_config, cache_root / group_name, output_path, group_name.replace("/", " / ")):
             outputs.append(output_path)
-        else:
-            output_path.unlink(missing_ok=True)
         if progress_callback is not None:
             progress_callback(group_name, prefix, index, total)
     _prune_folder_median_cache(cache_root, state)
@@ -545,29 +515,9 @@ def build_prefix_plots_for_groups(
             for folder in sorted(genus_dir.iterdir(), key=lambda item: build_natural_key(item.name))
             if folder.is_dir() and parse_folder_prefix(folder.name).upper() == prefix
         ]
-        curves = {}
-        for folder in folders:
-            median_curves = build_folder_median_curves(
-                folder,
-                axis,
-                plot_config,
-                cache_root / genus,
-                _scan_folder_spectra(folder)[1],
-            )
-            if median_curves is not None:
-                curves[folder.name] = median_curves
-        if not curves:
-            output_path.unlink(missing_ok=True)
-            continue
-        plot_prefix_group(
-            curves,
-            axis,
-            output_path,
-            f"{prefix} median spectra" if plot_config.flat else f"{genus} {prefix} median spectra",
-            plot_config.input.bad_bands,
-            plot_config.input.norm_method,
-        )
-        outputs.append(output_path)
+        group = ((folder, _scan_folder_spectra(folder)[1]) for folder in folders)
+        if _render_prefix_group(group, axis, plot_config, cache_root / genus, output_path, genus):
+            outputs.append(output_path)
     return outputs
 
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ramanv2.data.arc_data import list_arc_data_paths, read_arc_data, write_arc_data
+from ramanv2.data.arc_data import iter_arc_dirs, list_arc_data_paths, read_arc_data, write_arc_data
 from ramanv2.common.paths import build_natural_key
 from ramanv2.spectra.cosmic import FolderCosmicOptions, remove_folder_cosmic_rays
 
@@ -35,12 +35,8 @@ def build_folder_cosmic_options(payload=None) -> FolderCosmicOptions:
         if field.name not in payload:
             continue
         raw = payload[field.name]
-        default = field.default
         try:
-            if isinstance(default, int):
-                values[field.name] = int(raw)
-            elif isinstance(default, float):
-                values[field.name] = float(raw)
+            values[field.name] = type(field.default)(raw)
         except (TypeError, ValueError) as error:
             raise ValueError(f"cosmic_removal.{field.name} 无效：{raw}") from error
     options = FolderCosmicOptions(**values)
@@ -80,8 +76,7 @@ def read_spectrum_folder(folder_path: Path | str, folder_key: str | None = None)
     )
     if not paths:
         raise ValueError(f"未找到 .arc_data：{folder}")
-    nested_paths = list_arc_data_paths(folder, recursive=True)
-    if len(nested_paths) != len(paths):
+    if any(directory != folder or len(names) != len(paths) for directory, names in iter_arc_dirs(folder)):
         raise ValueError(f"{folder.name}：源文件夹包含子目录光谱，请按单个文件夹入库")
     names = tuple(path.name for path in paths)
     wavenumbers = []
@@ -97,11 +92,8 @@ def read_spectrum_folder(folder_path: Path | str, folder_key: str | None = None)
     wavenumbers_array = np.vstack(wavenumbers)
     intensities_array = np.vstack(intensities)
     reference_axis = wavenumbers_array[0]
-    for start in range(1, wavenumbers_array.shape[0]):
-        if wavenumbers_array[start].size != reference_axis.size:
-            raise ValueError(f"{folder.name}：波数点长度不一致")
-        if not np.allclose(wavenumbers_array[start], reference_axis, rtol=0.0, atol=1e-9):
-            raise ValueError(f"{folder.name}：波数轴不一致")
+    if not np.allclose(wavenumbers_array[1:], reference_axis, rtol=0.0, atol=1e-9):
+        raise ValueError(f"{folder.name}：波数轴不一致")
     return SpectrumFolder(
         folder_key=folder_key or folder.name,
         source_dir=folder,
