@@ -78,6 +78,11 @@ class PageContext:
         """读取当前数据集的分类或目录前缀映射。"""
         return self.dataset_spec.load_mapping()
 
+    def is_build_report_stale(self, report: object) -> bool:
+        """建集与训练共用同一分类检查，旧报告缺少签名时不阻断。"""
+        signature = report.get("hierarchy_signature") if isinstance(report, dict) else None
+        return signature is not None and signature != self.dataset_spec.hierarchy_signature()
+
 
 def build_page_context(
     dataset_id: str | None = None,

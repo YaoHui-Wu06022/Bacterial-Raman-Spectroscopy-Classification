@@ -17,7 +17,6 @@ from ramanv2.common.file_ops import read_json, write_text_atomic
 from ramanv2.common.plotting import configure_matplotlib_fonts
 from ramanv2.evaluation.independent_test import evaluate_test_set
 from ramanv2.evaluation.metrics_report import (
-    MAPPED_PARENT_DIR_NAME,
     write_mapped_parent_report,
 )
 from ramanv2.evaluation.model_eval import evaluate_model_run
@@ -387,22 +386,7 @@ def _write_matrix_figure(
                 )
             )
 
-        _draw_top_bands(
-            top_axis,
-            labels,
-            band_colors,
-            font_size=style.band_font_size,
-            font_weight=style.font_weight,
-            border_color=style.grid_color,
-        )
-        _draw_left_bands(
-            left_axis,
-            labels,
-            band_colors,
-            font_size=style.band_font_size,
-            font_weight=style.font_weight,
-            border_color=style.grid_color,
-        )
+        _draw_class_bands(top_axis, left_axis, labels, band_colors, style, style.band_font_size)
         _draw_corner_labels(
             corner_axis,
             panel_label="a" if style.include_treatment_inset_enable else None,
@@ -494,22 +478,7 @@ def _draw_treatment_inset(
         grid_linewidth=0.55,
         outer_linewidth=1.1,
     )
-    _draw_top_bands(
-        b_top,
-        treatment_labels,
-        treatment_colors,
-        font_size=style.inset_band_font_size,
-        font_weight=style.font_weight,
-        border_color=style.grid_color,
-    )
-    _draw_left_bands(
-        b_left,
-        treatment_labels,
-        treatment_colors,
-        font_size=style.inset_band_font_size,
-        font_weight=style.font_weight,
-        border_color=style.grid_color,
-    )
+    _draw_class_bands(b_top, b_left, treatment_labels, treatment_colors, style, style.inset_band_font_size)
     _draw_corner_labels(
         b_corner,
         panel_label="b",
@@ -552,22 +521,7 @@ def _write_treatment_matrix_figure(
             grid_linewidth=0.6,
             outer_linewidth=1.2,
         )
-        _draw_top_bands(
-            top_axis,
-            treatment_labels,
-            treatment_colors,
-            font_size=11.0,
-            font_weight=style.font_weight,
-            border_color=style.grid_color,
-        )
-        _draw_left_bands(
-            left_axis,
-            treatment_labels,
-            treatment_colors,
-            font_size=11.0,
-            font_weight=style.font_weight,
-            border_color=style.grid_color,
-        )
+        _draw_class_bands(top_axis, left_axis, treatment_labels, treatment_colors, style, 11.0)
         _draw_corner_labels(
             corner_axis,
             panel_label=None,
@@ -710,91 +664,43 @@ def _write_cell_text(
     )
 
 
-def _draw_top_bands(
-    axis,
+def _draw_class_bands(
+    top_axis,
+    left_axis,
     labels: Sequence[str],
     colors: Sequence[str],
-    *,
+    style: BidConfusionStyle,
     font_size: float,
-    font_weight: str,
-    border_color: str,
 ) -> None:
-    """绘制顶部彩色类别条与加粗竖排标签（顶边开放，贴近论文样式）。"""
-    axis.set_xlim(0, len(labels))
-    axis.set_ylim(0, 1)
-    axis.set_xticks([])
-    axis.set_yticks([])
-    for spine in axis.spines.values():
-        spine.set_visible(False)
-    for index, (label, color) in enumerate(zip(labels, colors)):
-        axis.add_patch(
-            Rectangle(
-                (index, 0),
-                1,
-                1,
-                facecolor=color,
-                edgecolor="none",
-            )
-        )
-        if index > 0:
-            axis.axvline(index, color=border_color, linewidth=0.5, zorder=3)
-        axis.text(
-            index + 0.5,
-            0.05,
-            label,
-            rotation=90,
-            ha="center",
-            va="bottom",
-            fontsize=font_size,
-            fontweight=font_weight,
-            color=_text_color(color),
-        )
-    axis.axvline(0, color="#1A1A1A", linewidth=0.9, zorder=5)
-    axis.axvline(len(labels), color="#1A1A1A", linewidth=0.9, zorder=5)
-    axis.axhline(0, color="#1A1A1A", linewidth=0.9, zorder=5)
+    """同一类在矩阵顶边和左边共用颜色，左边的顺序随矩阵行号向下递增。"""
+    count = len(labels)
+    top_axis.set_xlim(0, count)
+    top_axis.set_ylim(0, 1)
+    left_axis.set_xlim(0, 1)
+    left_axis.set_ylim(count, 0)
+    for axis in (top_axis, left_axis):
+        axis.set_xticks([])
+        axis.set_yticks([])
+        for spine in axis.spines.values():
+            spine.set_visible(False)
 
-
-def _draw_left_bands(
-    axis,
-    labels: Sequence[str],
-    colors: Sequence[str],
-    *,
-    font_size: float,
-    font_weight: str,
-    border_color: str,
-) -> None:
-    """绘制左侧彩色类别条与加粗横排标签（左边开放，贴近论文样式）。"""
-    axis.set_xlim(0, 1)
-    axis.set_ylim(len(labels), 0)
-    axis.set_xticks([])
-    axis.set_yticks([])
-    for spine in axis.spines.values():
-        spine.set_visible(False)
     for index, (label, color) in enumerate(zip(labels, colors)):
-        axis.add_patch(
-            Rectangle(
-                (0, index),
-                1,
-                1,
-                facecolor=color,
-                edgecolor="none",
-            )
-        )
+        top_axis.add_patch(Rectangle((index, 0), 1, 1, facecolor=color, edgecolor="none"))
+        left_axis.add_patch(Rectangle((0, index), 1, 1, facecolor=color, edgecolor="none"))
         if index > 0:
-            axis.axhline(index, color=border_color, linewidth=0.5, zorder=3)
-        axis.text(
-            0.94,
-            index + 0.5,
-            label,
-            ha="right",
-            va="center",
-            fontsize=font_size,
-            fontweight=font_weight,
-            color=_text_color(color),
-        )
-    axis.axhline(0, color="#1A1A1A", linewidth=0.9, zorder=5)
-    axis.axhline(len(labels), color="#1A1A1A", linewidth=0.9, zorder=5)
-    axis.axvline(1, color="#1A1A1A", linewidth=0.9, zorder=5)
+            top_axis.axvline(index, color=style.grid_color, linewidth=0.5, zorder=3)
+            left_axis.axhline(index, color=style.grid_color, linewidth=0.5, zorder=3)
+        text_style = {"fontsize": font_size, "fontweight": style.font_weight, "color": _text_color(color)}
+        top_axis.text(index + 0.5, 0.05, label, rotation=90, ha="center", va="bottom", **text_style)
+        left_axis.text(0.94, index + 0.5, label, ha="right", va="center", **text_style)
+
+    # 外侧开放，仅画两端及紧靠矩阵的边线。
+    border = {"color": "#1A1A1A", "linewidth": 0.9, "zorder": 5}
+    for edge in (0, count):
+        top_axis.axvline(edge, **border)
+        left_axis.axhline(edge, **border)
+    top_axis.axhline(0, **border)
+    left_axis.axvline(1, **border)
 
 
 def _draw_corner_labels(

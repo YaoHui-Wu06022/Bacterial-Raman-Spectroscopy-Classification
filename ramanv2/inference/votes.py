@@ -8,21 +8,17 @@ def aggregate_top1_votes(
     probabilities: Sequence[float] | None = None,
 ) -> list[tuple[str, int, float]]:
     """按首次出现顺序返回 (label, count, mean_probability)。"""
-    order: list[str] = []
+    # 字典的插入顺序保留首见顺序，文件夹票数相同时据此决胜。
     stats: dict[str, list[float]] = {}
     for index, label in enumerate(labels):
         key = str(label)
-        if key not in stats:
-            order.append(key)
-            stats[key] = [0, 0.0]
-        stats[key][0] += 1
+        item = stats.get(key)
+        if item is None:
+            stats[key] = item = [0, 0.0]
+        item[0] += 1
         if probabilities is not None:
-            stats[key][1] += float(probabilities[index])
+            item[1] += float(probabilities[index])
     return [
-        (
-            key,
-            int(stats[key][0]),
-            float(stats[key][1]) / int(stats[key][0]) if probabilities is not None else 0.0,
-        )
-        for key in order
+        (key, int(count), total / count)
+        for key, (count, total) in stats.items()
     ]

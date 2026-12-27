@@ -1,3 +1,4 @@
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,22 +26,40 @@ from ramanv2.pipeline.state import (
 )
 
 
+AXIS = np.linspace(400, 1800, 16)
+APPROVED = {"status": "manual_approved", "scale": 1.0, "offset": 0.0}
+
+
+def _build_spec(tmp_path, labels):
+    hierarchy = HierarchySpec(
+        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
+        {"level_1": dict.fromkeys(labels, "G"), "level_2": {label: label for label in labels}},
+        explicit=True,
+    )
+    return DatasetSpec("SAMPLE", "Sample", tmp_path, tmp_path / "\u5149\u8c31", (), hierarchy)
+
+
+def _build_mapping(*labels):
+    rows = {label: {"genus": "G", "prefix": label} for label in labels}
+    return DatasetMapping(("genus", "prefix"), "prefix", "genus", rows)
+
+
+def _fail_after_state_write(path, state):
+    """模拟状态已经落盘后失败，检验数据库和文件能否同时回滚。"""
+    write_pipeline_state(path, state)
+    raise RuntimeError("forced failure")
+
+
 @pytest.fixture
 def init_paths(tmp_path):
     date = "20240101"
-    hierarchy = HierarchySpec(
-        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
-        {"level_1": {"A": "G", "B": "G"}, "level_2": {"A": "A", "B": "B"}},
-        explicit=True,
-    )
-    spec = DatasetSpec("SAMPLE", "Sample", tmp_path, tmp_path / "\u5149\u8c31", (), hierarchy)
-    axis = np.linspace(400, 1800, 16)
+    spec = _build_spec(tmp_path, ("A", "B"))
     for root in (spec.cosmic_dir, spec.shift_dir):
         for group in ("A1", "B1"):
-            write_arc_data(root / date / group / "cell1.arc_data", axis, axis)
-    write_json(spec.shift_dir / date / "shift" / "affine.json", {"status": "manual_approved", "scale": 1.0, "offset": 0.0})
+            write_arc_data(root / date / group / "cell1.arc_data", AXIS, AXIS)
+    write_json(spec.shift_dir / date / "shift" / "affine.json", APPROVED)
     extra = tmp_path / "extra"
-    write_arc_data(extra / "cell1.arc_data", axis, axis)
+    write_arc_data(extra / "cell1.arc_data", AXIS, AXIS)
     plan = supplement.SupplementPlan(
         groups=(supplement.SupplementGroup("extra", "A", "G", extra, Path("G/A20230101_01"), 1),),
         errors=(),
@@ -65,9 +84,8 @@ def run_full_init_fixture(args):
 def test_cleaning_and_ingest_scope_to_changed_date(init_paths, monkeypatch):
     spec, state, state_path, _, _ = init_paths
     date, other_date = "20240101", "20240102"
-    axis = np.linspace(400, 1800, 16)
-    for root, current in ((spec.cosmic_dir, other_date), (spec.shift_dir, other_date)):
-        write_arc_data(root / current / "A1" / "cell1.arc_data", axis, axis)
+    for root in (spec.cosmic_dir, spec.shift_dir):
+        write_arc_data(root / other_date / "A1" / "cell1.arc_data", AXIS, AXIS)
     initialize_folder_lineage(spec.cosmic_dir)
     for current in (date, other_date):
         record_output_path(
@@ -116,14 +134,13 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
     spec, state, state_path, _, _ = init_paths
     date, key = "20240101", "20240101/A1"
     raw, target = spec.raw_dir / key, spec.cosmic_dir / key
-    axis = np.linspace(400, 1800, 16)
     for i in range(spec.cosmic_removal.min_spectra):
-        write_arc_data(raw / f"cell{i}.arc_data", axis, np.full_like(axis, 100))
+        write_arc_data(raw / f"cell{i}.arc_data", AXIS, np.full_like(AXIS, 100))
     current = target / "cell1.arc_data"
     original = (raw / "cell1.arc_data").read_bytes()
-    write_arc_data(current, axis + 2, axis)
+    write_arc_data(current, AXIS + 2, AXIS)
     archived = spec.cosmic_dir / "delete/manual" / key / "cell0.arc_data"
-    write_arc_data(archived, axis, axis)
+    write_arc_data(archived, AXIS, AXIS)
     lineage.mark_folders_reviewed(spec.cosmic_dir, [key], reviewed=True)
     lineage.record_affine_approval(spec.cosmic_dir, date, 1, 1, 0)
     state.cleaning.completed_folder_keys.add(key)
@@ -140,7 +157,7 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
     assert [p.read_bytes() for p in (current, archived, state_path)] == before
     assert run_folder_ingest(request)["applied"]
     assert list(target.glob("*.arc_data")) == [current] and archived.read_bytes() == before[1]
-    np.testing.assert_allclose(read_arc_data(current), [axis + 2, np.full_like(axis, 100)])
+    np.testing.assert_allclose(read_arc_data(current), [AXIS + 2, np.full_like(AXIS, 100)])
     saved = load_pipeline_state(state_path)
     assert key not in saved.cleaning.completed_folder_keys and date not in saved.affine_completed_dates
     record = lineage.load_folder_lineage(spec.cosmic_dir)["folders"][key]
@@ -152,16 +169,15 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
 def test_bead_review_isolation_and_regeneration(init_paths):
     spec, state, state_path, _, _ = init_paths
     date = "20250101"
-    axis = np.linspace(400, 1800, 16)
     bead_key = f"{date}/{BEAD_FOLDER_NAME}"
-    raw_a1 = spec.raw_dir / date / "A1"
-    raw_bead = spec.raw_dir / date / BEAD_FOLDER_NAME
+    sample = FolderIngestRequest(spec, spec.raw_dir / date / "A1", date, "A1", apply=True)
+    bead = FolderIngestRequest(spec, spec.raw_dir / bead_key, date, BEAD_FOLDER_NAME, bead=True, apply=True)
     for idx in range(spec.cosmic_removal.min_spectra):
-        write_arc_data(raw_a1 / f"cell{idx}.arc_data", axis, np.full_like(axis, 100.0))
-    write_arc_data(raw_bead / "bead1.arc_data", axis, axis)
-
-    assert run_folder_ingest(FolderIngestRequest(spec, raw_a1, date, "A1", apply=True))["applied"]
-    assert run_folder_ingest(FolderIngestRequest(spec, raw_bead, date, BEAD_FOLDER_NAME, bead=True, apply=True))["applied"]
+        write_arc_data(sample.source_dir / f"cell{idx}.arc_data", AXIS, np.full_like(AXIS, 100.0))
+    bead_path = bead.source_dir / "bead1.arc_data"
+    write_arc_data(bead_path, AXIS, AXIS)
+    for request in (sample, bead):
+        assert run_folder_ingest(request)["applied"]
     state = load_pipeline_state(state_path)
     cleaning.complete_folder(state.cleaning, cleaning.ReviewFolder(f"{date}/A1", date, "A1", ()))
     lineage.mark_folders_reviewed(spec.cosmic_dir, [f"{date}/A1"], reviewed=True)
@@ -171,7 +187,7 @@ def test_bead_review_isolation_and_regeneration(init_paths):
     cleaning.complete_folder(
         state.cleaning, cleaning.ReviewFolder(bead_key, date, BEAD_FOLDER_NAME, ()), bead_fingerprint=bead_fp,
     )
-    write_json(spec.shift_dir / date / "shift" / "affine.json", {"status": "manual_approved", "scale": 1.0, "offset": 0.0})
+    write_json(spec.shift_dir / date / "shift" / "affine.json", APPROVED)
     write_pipeline_state(state_path, state)
     assert date in state.cleaning.completed_date_names
 
@@ -187,9 +203,9 @@ def test_bead_review_isolation_and_regeneration(init_paths):
     cleaning.complete_folder(state.cleaning, reopened[0])
     write_pipeline_state(state_path, state)
 
-    write_arc_data(spec.cosmic_dir / date / "A1" / "cell0.arc_data", axis, np.full_like(axis, 50.0))
-    assert run_folder_ingest(FolderIngestRequest(spec, raw_a1, date, "A1", regenerate=True, apply=True))["applied"]
-    assert not run_folder_ingest(FolderIngestRequest(spec, raw_bead, date, BEAD_FOLDER_NAME, bead=True, regenerate=True, apply=True))["applied"]
+    write_arc_data(spec.cosmic_dir / date / "A1" / "cell0.arc_data", AXIS, np.full_like(AXIS, 50.0))
+    assert run_folder_ingest(replace(sample, regenerate=True))["applied"]
+    assert not run_folder_ingest(replace(bead, regenerate=True))["applied"]
     state = load_pipeline_state(state_path)
     assert f"{date}/A1" not in state.cleaning.completed_folder_keys
     assert bead_key in state.cleaning.completed_folder_keys
@@ -198,8 +214,8 @@ def test_bead_review_isolation_and_regeneration(init_paths):
     write_pipeline_state(state_path, state)
 
     # 小球内容变化后重新生成：仅失效小球审核与校准，保留普通样本完成状态。
-    write_arc_data(raw_bead / "bead1.arc_data", axis, axis + 1.0)
-    assert run_folder_ingest(FolderIngestRequest(spec, raw_bead, date, BEAD_FOLDER_NAME, bead=True, regenerate=True, apply=True))["applied"]
+    write_arc_data(bead_path, AXIS, AXIS + 1.0)
+    assert run_folder_ingest(replace(bead, regenerate=True))["applied"]
     updated = load_pipeline_state(state_path)
     assert calibration.load_date_affine_parameters(spec.shift_dir, date) is None
     assert bead_key not in updated.cleaning.completed_folder_keys
@@ -261,14 +277,10 @@ def test_cleaning_snapshots_only_selected_spectra_and_rolls_back(init_paths, mon
     def forbid_folder_snapshot(*args, **kwargs):
         pytest.fail("逐谱提交不应复制目录")
 
-    def fail_after_write(path, new_state):
-        write_pipeline_state(path, new_state)
-        raise RuntimeError("状态写入后失败")
-
     monkeypatch.setattr(file_ops.shutil, "copytree", forbid_folder_snapshot)
     with monkeypatch.context() as patch:
-        patch.setattr(cleaning, "write_pipeline_state", fail_after_write)
-        with pytest.raises(RuntimeError, match="状态写入后失败"):
+        patch.setattr(cleaning, "write_pipeline_state", _fail_after_state_write)
+        with pytest.raises(RuntimeError, match="forced failure"):
             commit_paths(spec.cosmic_dir, state, state_path, [relative])
     assert source.read_bytes() == data
     assert state_path.read_bytes() == original_database
@@ -290,9 +302,8 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
     assert report["init_output_files"] == 2
     assert report["supplement"]["file_count"] == report["test_files"] == 1
     assert load_pipeline_state(path).dataset_builds["full_init"] == report
-    axis = np.linspace(400, 1800, 16)
-    write_arc_data(spec.cosmic_dir / source / "cell2.arc_data", axis, axis)
-    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"B": {"genus": "G", "prefix": "B"}})
+    write_arc_data(spec.cosmic_dir / source / "cell2.arc_data", AXIS, AXIS)
+    mapping = _build_mapping("B")
     result = calibration.run_folder_offset(
         spec.cosmic_dir, spec.shift_dir, spec.init_dir, mapping, state, path, source, 0.5, spec.fig_dir,
     )
@@ -323,11 +334,7 @@ def test_full_init_failure_keeps_previous_directories_and_database(init_paths, m
     spec, state, state_path, _, _ = init_paths
     original_database = state_path.read_bytes()
 
-    def fail_state_write(path, new_state):
-        write_pipeline_state(path, new_state)
-        raise RuntimeError("forced failure")
-
-    monkeypatch.setattr(supplement, "write_pipeline_state", fail_state_write)
+    monkeypatch.setattr(supplement, "write_pipeline_state", _fail_after_state_write)
     with pytest.raises(RuntimeError, match="forced failure"):
         run_full_init_fixture(init_paths)
     assert (spec.init_dir / "previous.txt").read_text(encoding="utf-8") == "init"
@@ -339,10 +346,9 @@ def test_full_init_failure_keeps_previous_directories_and_database(init_paths, m
 
 def test_optional_supplement_discovery_default_skip_and_conflict_guard(init_paths):
     spec, state, state_path, plan, selection = init_paths
-    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"A": {"genus": "G", "prefix": "A"}, "B": {"genus": "G", "prefix": "B"}})
-    axis = np.linspace(400, 1800, 16)
+    mapping = _build_mapping("A", "B")
     custom_root = spec.dataset_dir / "custom_batch"
-    write_arc_data(custom_root / "A20230101_02" / "cell1.arc_data", axis, axis)
+    write_arc_data(custom_root / "A20230101_02" / "cell1.arc_data", AXIS, AXIS)
     (spec.dataset_dir / ".hidden_dir").mkdir()
     (spec.dataset_dir / "fig_train").mkdir()
 
@@ -359,7 +365,6 @@ def test_optional_supplement_discovery_default_skip_and_conflict_guard(init_path
     with pytest.raises(ValueError, match=f"init_test.*{group}"):
         supplement.run_full_init(spec, state, state_path, None, selected_test_folders=selection, plan=conflicting)
     assert (spec.init_dir / "previous.txt").is_file() and state_path.read_bytes() == original_db
-    import shutil
     shutil.rmtree(duplicate.parent)
 
     report_with = supplement.run_full_init(
@@ -383,9 +388,7 @@ def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatc
     from ramanv2.pipeline.anomaly_removal import execute_analysis_removal
 
     spec, state, state_path, _, _ = init_paths
-    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {
-        label: {"genus": "G", "prefix": label} for label in ("A", "B")
-    })
+    mapping = _build_mapping("A", "B")
     key = "20240101/A1"
     names = [f"cell{i // 2 + 2}_Area01_{i % 2:03}.arc_data" for i in range(20)]
     for root in (spec.cosmic_dir, spec.shift_dir):
@@ -420,50 +423,39 @@ def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatc
 
 
 def test_source_suffix_numbering_stays_stable_after_deleting_01(tmp_path):
-    hierarchy = HierarchySpec(
-        (HierarchyLevel("level_1", "group", True), HierarchyLevel("level_2", "prefix")),
-        {"level_1": {"A": "G"}, "level_2": {"A": "A"}},
-        explicit=True,
-    )
-    spec = DatasetSpec("SAMPLE", "Sample", tmp_path, tmp_path / "\u5149\u8c31", (), hierarchy)
-    mapping = DatasetMapping(("genus", "prefix"), "prefix", "genus", {"A": {"genus": "G", "prefix": "A"}})
-    axis = np.linspace(400, 1800, 16)
+    spec = _build_spec(tmp_path, ("A",))
+    mapping = _build_mapping("A")
     dates = ("20240101", "20240102")
     for date in dates:
-        write_json(spec.shift_dir / date / "shift" / "affine.json", {"status": "manual_approved", "scale": 1.0, "offset": 0.0})
+        write_json(spec.shift_dir / date / "shift" / "affine.json", APPROVED)
+    sources = ("20240101/A01", "20240101/A02", "20240102/A01")
     for root in (spec.cosmic_dir, spec.shift_dir):
-        write_arc_data(root / "20240101" / "A01" / "cell1.arc_data", axis, axis)
-        write_arc_data(root / "20240101" / "A02" / "cell1.arc_data", axis, axis)
-        write_arc_data(root / "20240102" / "A01" / "cell1.arc_data", axis, axis)
+        for source in sources:
+            write_arc_data(root / source / "cell1.arc_data", AXIS, AXIS)
     state = PipelineState(affine_completed_dates=set(dates))
     state_path = pipeline_state_path_for_spec(spec)
     write_pipeline_state(state_path, state)
     initialize_folder_lineage(spec.cosmic_dir)
 
-    supplement.run_full_init(spec, state, state_path, mapping, selected_test_folders=[])
-    assert (spec.init_dir / "G" / "A20240101_01").is_dir()
-    assert (spec.init_dir / "G" / "A20240101_02").is_dir()
-    assert (spec.init_dir / "G" / "A20240102_01").is_dir()
+    def rebuild():
+        supplement.run_full_init(spec, state, state_path, mapping, selected_test_folders=[])
 
-    # 删除 20240101/A01 后，按日期更新与全量重建均保留 A20240101_02，另一日期 A01 独立保持。
-    import shutil
-    shutil.rmtree(spec.cosmic_dir / "20240101" / "A01")
-    shutil.rmtree(spec.shift_dir / "20240101" / "A01")
+    first, second, other = [spec.init_dir / "G" / name for name in ("A20240101_01", "A20240101_02", "A20240102_01")]
+    rebuild()
+    assert all(folder.is_dir() for folder in (first, second, other))
+
+    # 日期更新和全量重建都不能把剩下的 _02 重新编号为 _01。
+    for root in (spec.cosmic_dir, spec.shift_dir):
+        shutil.rmtree(root / sources[0])
     dataset_sync.run_date_dataset_update(
-        spec.cosmic_dir, spec.shift_dir, spec.init_dir, mapping, state, state_path, ["20240101"], [], hierarchy=hierarchy,
+        spec.cosmic_dir, spec.shift_dir, spec.init_dir, mapping, state, state_path, ["20240101"], [], hierarchy=spec.hierarchy,
     )
-    assert not (spec.init_dir / "G" / "A20240101_01").exists()
-    assert (spec.init_dir / "G" / "A20240101_02").is_dir()
-    assert (spec.init_dir / "G" / "A20240102_01").is_dir()
-
-    supplement.run_full_init(spec, state, state_path, mapping, selected_test_folders=[])
-    assert not (spec.init_dir / "G" / "A20240101_01").exists()
-    assert (spec.init_dir / "G" / "A20240101_02").is_dir()
-    assert (spec.init_dir / "G" / "A20240102_01").is_dir()
+    assert not first.exists() and second.is_dir() and other.is_dir()
+    rebuild()
+    assert not first.exists() and second.is_dir() and other.is_dir()
 
 
 def test_train_and_figures_keep_previous_version_on_publication_failure(tmp_path, monkeypatch):
-    from ramanv2.common import file_ops
     from ramanv2.core.config import DataBuildConfig, InputConfig
     from ramanv2.data.builders import train_test
     from ramanv2.data.profiles import DatasetProfile

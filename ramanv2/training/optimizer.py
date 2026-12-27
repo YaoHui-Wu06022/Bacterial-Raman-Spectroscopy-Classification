@@ -61,37 +61,26 @@ def build_optimizer(
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        relative_name = (
-            name.split(".", 1)[1]
-            if name.startswith(("intensity_branch.", "derivative_branch."))
-            else name
-        )
-        if relative_name.startswith("stem_branches"):
+        if name.startswith(("intensity_branch.", "derivative_branch.")):
+            name = name.partition(".")[2]
+        if name.startswith("stem_branches"):
             stem_parameters.append(parameter)
-        elif relative_name.startswith("head"):
+        elif name.startswith("head"):
             head_parameters.append(parameter)
         else:
             backbone_parameters.append(parameter)
 
-    parameter_groups: list[dict[str, Any]] = []
-    if stem_parameters:
-        parameter_groups.append(
-            {
-                "params": stem_parameters,
-                "lr": optimizer_spec.learning_rate * STEM_LEARNING_RATE_SCALE,
-            }
+    # 顺序与检查点中的参数组一致，单塔和双塔均跳过空组。
+    lr = optimizer_spec.learning_rate
+    parameter_groups = [
+        {"params": params, "lr": group_lr}
+        for params, group_lr in (
+            (stem_parameters, lr * STEM_LEARNING_RATE_SCALE),
+            (backbone_parameters, lr),
+            (head_parameters, lr * HEAD_LEARNING_RATE_SCALE),
         )
-    if backbone_parameters:
-        parameter_groups.append(
-            {"params": backbone_parameters, "lr": optimizer_spec.learning_rate}
-        )
-    if head_parameters:
-        parameter_groups.append(
-            {
-                "params": head_parameters,
-                "lr": optimizer_spec.learning_rate * HEAD_LEARNING_RATE_SCALE,
-            }
-        )
+        if params
+    ]
     if not parameter_groups:
         raise ValueError("当前模型没有可训练参数")
     # fused AdamW 只在 CUDA 参数上可用；CPU 路径保持默认实现。

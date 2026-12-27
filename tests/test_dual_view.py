@@ -45,8 +45,10 @@ def test_dual_view_config_switch_and_legacy_snapshot_compatibility(tmp_path):
 
     # 一份旧快照覆盖训练、模型和归因新增配置的默认值。
     legacy_values = build_config({"dual_view_use": False}).to_dict()
-    legacy_values.pop("supcon_cross_source_weight")
-    for key in ("head_dropout", "dual_view_use", "compile_use", "ig_amp_use", "intensity_fusion_weight"):
+    for key in (
+        "supcon_cross_source_weight", "head_dropout", "dual_view_use",
+        "compile_use", "ig_amp_use", "intensity_fusion_weight",
+    ):
         legacy_values.pop(key)
     legacy_values["source_balanced_sampling_use"] = True
     legacy_values["parent_loss_weight"] = 0.0
@@ -87,23 +89,18 @@ def test_dual_view_probability_fusion_gradient_isolation_and_optimizer_groups():
         "pooling_type": "stat",
         "head_dropout": 0.0,
     })
-    input_spec = build_input_spec(cfg.input)
-    model_spec = build_model_spec(cfg.model, input_spec)
-    model = build_model(5, model_spec)
+    model = build_model(5, build_model_spec(cfg.model, build_input_spec(cfg.input)))
     assert isinstance(model, DualViewRamanClassifier)
 
     # 验证两塔的 stem 与 head 参数均正确进入对应学习率分组。
     opt_spec = OptimizerSpec(1e-3, 1e-4, 5.0, 10, 1e-5)
     optimizer = build_optimizer(model, opt_spec)
-    lrs = {round(group["lr"], 7): len(group["params"]) for group in optimizer.param_groups}
-    assert round(1e-3 * STEM_LEARNING_RATE_SCALE, 7) in lrs
-    assert round(1e-3 * HEAD_LEARNING_RATE_SCALE, 7) in lrs
-    assert lrs[round(1e-3 * STEM_LEARNING_RATE_SCALE, 7)] == 2 * len(
-        [p for n, p in model.intensity_branch.named_parameters() if n.startswith("stem_branches")]
-    )
-    assert lrs[round(1e-3 * HEAD_LEARNING_RATE_SCALE, 7)] == 2 * len(
-        [p for n, p in model.intensity_branch.named_parameters() if n.startswith("head")]
-    )
+    groups = {round(group["lr"], 7): group["params"] for group in optimizer.param_groups}
+    for prefix, scale in (("stem_branches", STEM_LEARNING_RATE_SCALE), ("head", HEAD_LEARNING_RATE_SCALE)):
+        params = groups[round(opt_spec.learning_rate * scale, 7)]
+        expected = [p for branch in (model.intensity_branch, model.derivative_branch)
+                    for name, p in branch.named_parameters() if name.startswith(prefix)]
+        assert sorted(map(id, params)) == sorted(map(id, expected))
 
     model.eval()
     x = torch.randn(4, 3, 32)

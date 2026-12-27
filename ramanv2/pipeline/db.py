@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Iterator
 
 from ramanv2.common.file_ops import create_temporary_path, publish_file
 from ramanv2.data.arc_data import list_arc_data_paths

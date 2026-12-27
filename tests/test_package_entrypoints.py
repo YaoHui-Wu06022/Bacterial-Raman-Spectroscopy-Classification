@@ -1,4 +1,5 @@
 import json
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import numpy as np
@@ -27,20 +28,15 @@ def test_cli_and_incremental_archive_with_unicode_data_root(tmp_path, monkeypatc
     bundle = build_platform_bundle("PB", bundle_base / "20261204_01", bundle_root)
     with ZipFile(bundle["package_archive"]["output_path"]) as archive:
         assert archive.namelist() == ["ramanv2/__init__.py"]
-    read_calls = []
-    real_read = platform_bundle.read_arc_data
-
-    def tracked_read(path):
-        read_calls.append(path)
-        return real_read(path)
-
-    monkeypatch.setattr(platform_bundle, "read_arc_data", tracked_read)
+    read = Mock(wraps=platform_bundle.read_arc_data)
+    monkeypatch.setattr(platform_bundle, "read_arc_data", read)
     build_platform_bundle("PB", bundle_base / "20261204_02", bundle_root)
-    assert read_calls == []
+    read.assert_not_called()
 
     write_arc_data(dataset / "init" / "A" / "cell2.arc_data", axis, axis + 5)
     updated = build_platform_bundle("PB", bundle_base / "20261204_03", bundle_root)
-    assert [path.name for path in read_calls] == ["cell2.arc_data"]
+    read.assert_called_once()
+    assert read.call_args.args[0].name == "cell2.arc_data"
     restore_root = tmp_path / "restored"
     report = restore_data_archive(updated["data_archive"]["output_path"], restore_root)
     assert report["sample_counts"] == {"init": 2, "init_test": 1}

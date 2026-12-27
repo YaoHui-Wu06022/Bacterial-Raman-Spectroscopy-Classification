@@ -74,12 +74,9 @@ def render_training_page(context) -> None:
     """渲染本地训练与数据包导出两个相互独立的操作区。"""
     st.title("训练配置")
     state = load_page_state(context)
-    report = state.dataset_builds.get("full_init")
-    if isinstance(report, dict):
-        signature = report.get("hierarchy_signature")
-        if signature is not None and signature != context.dataset_spec.hierarchy_signature():
-            st.warning("分类配置已变化，请先在「数据集获取」重建 init 和 train")
-            return
+    if context.is_build_report_stale(state.dataset_builds.get("full_init")):
+        st.warning("分类配置已变化，请先在「数据集获取」重建 init 和 train")
+        return
     profile = context.profile()
     profile_id = profile.profile_id
     profile_hierarchy = context.hierarchy
@@ -184,37 +181,28 @@ def _render_gpu_status() -> None:
 
 def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, Any]:
     """用中文点击控件生成现有 build_config 所需的局部覆盖值。"""
-    defaults = build_config(
-        {
-            "dataset_id": context.dataset_id,
-            "profile_id": profile_id,
-            "label_schema": hierarchy.label_schema,
-            "bad_bands": context.bad_bands,
-        }
-    )
+    dataset_values = {
+        "dataset_id": context.dataset_id,
+        "profile_id": profile_id,
+        "label_schema": hierarchy.label_schema,
+        "bad_bands": context.bad_bands,
+    }
+    defaults = build_config(dataset_values)
     training = defaults.training
     input_config = defaults.input
     model = defaults.model
     execution = defaults.execution
-    epoch_default = int(training.epochs)
-    patience_default = int(training.patience)
-    split_default = float(training.train_split)
-    batch_default = int(training.batch_size)
-    persistent_default = bool(training.loader_persistent_workers)
-    amp_default = bool(execution.use_amp)
+    weight_decays = (0.0, 1e-5, 1e-4, 1e-3, 3e-3)
 
     use_gpu = st.checkbox("使用显卡", value=execution.use_gpu, key="training_gpu")
     if use_gpu:
         _render_gpu_status()
     values: dict[str, Any] = {
-        "dataset_id": context.dataset_id,
-        "label_schema": hierarchy.label_schema,
-        "bad_bands": context.bad_bands,
-        "profile_id": profile_id,
-        "epochs": st.slider("训练轮数", 1, 300, epoch_default, key="training_epochs"),
-        "patience": st.slider("早停等待轮数", 1, 150, patience_default, key="training_patience"),
-        "train_split": st.slider("训练集比例", 0.50, 0.95, split_default, 0.05, key="training_split"),
-        "batch_size": st.selectbox("批大小", BATCH_SIZES, index=BATCH_SIZES.index(batch_default), key="training_batch"),
+        **dataset_values,
+        "epochs": st.slider("训练轮数", 1, 300, int(training.epochs), key="training_epochs"),
+        "patience": st.slider("早停等待轮数", 1, 150, int(training.patience), key="training_patience"),
+        "train_split": st.slider("训练集比例", 0.50, 0.95, float(training.train_split), 0.05, key="training_split"),
+        "batch_size": st.selectbox("批大小", BATCH_SIZES, index=BATCH_SIZES.index(int(training.batch_size)), key="training_batch"),
         "seed": st.number_input(
             "随机种子",
             min_value=0,
@@ -226,10 +214,8 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
         "learning_rate": st.selectbox("学习率", (1e-5, 5e-5, 1e-4, 2e-4, 4e-4, 1e-3), index=4, key="training_lr"),
         "weight_decay": st.selectbox(
             "权重衰减",
-            (0.0, 1e-5, 1e-4, 1e-3, 3e-3),
-            index=(0.0, 1e-5, 1e-4, 1e-3, 3e-3).index(training.weight_decay)
-            if training.weight_decay in (0.0, 1e-5, 1e-4, 1e-3, 3e-3)
-            else 3,
+            weight_decays,
+            index=weight_decays.index(training.weight_decay) if training.weight_decay in weight_decays else 3,
             key="training_decay",
         ),
         "train_loader_num_workers": _select_loader_worker_count(
@@ -239,7 +225,7 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
             "验证加载进程数", training.val_loader_num_workers, key="validation_workers",
         ),
         "use_gpu": use_gpu,
-        "use_amp": st.checkbox("使用混合精度", value=amp_default, key="training_amp"),
+        "use_amp": st.checkbox("使用混合精度", value=bool(execution.use_amp), key="training_amp"),
         "deterministic": st.checkbox("启用确定性训练", value=execution.deterministic, key="training_deterministic"),
         "norm_method": st.radio("输入归一化", ("SNV 标准化", "不归一化"), index=0 if input_config.norm_method == "snv" else 1, key="training_norm"),
         "target_points": st.selectbox("输入点数", TARGET_POINTS, index=TARGET_POINTS.index(input_config.target_points), key="training_points"),
@@ -260,7 +246,7 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
         values["d1_use"] = st.checkbox("加入一阶导谱", value=input_config.d1_use, key="training_d1")
     with st.expander("更多训练设置", expanded=False):
         values["loader_pin_memory"] = st.checkbox("固定内存加载", value=training.loader_pin_memory, key="training_pin")
-        values["loader_persistent_workers"] = st.checkbox("保持加载进程", value=persistent_default, key="training_persistent")
+        values["loader_persistent_workers"] = st.checkbox("保持加载进程", value=bool(training.loader_persistent_workers), key="training_persistent")
         values["loader_prefetch_factor"] = st.selectbox("预取批次数", (1, 2, 4, 8), index=1, key="training_prefetch")
         values["grad_clip_norm"] = st.select_slider("梯度裁剪", options=(0.0, 1.0, 2.0, 5.0, 10.0), value=training.grad_clip_norm, key="training_clip")
         values["scheduler_eta_min"] = st.select_slider("最低学习率", options=(0.0, 1e-6, 1e-5, 1e-4), value=training.scheduler_eta_min, key="training_eta")
@@ -270,22 +256,10 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
         values["early_stop_w_f1"] = st.select_slider("早停 F1 权重", options=(0.0, 0.25, 0.5, 0.6, 0.75, 1.0), value=training.early_stop_w_f1, key="training_stop_f1")
         values["early_stop_w_acc"] = st.select_slider("早停准确率权重", options=(0.0, 0.25, 0.4, 0.5, 0.75, 1.0), value=training.early_stop_w_acc, key="training_stop_acc")
         values["se_use"] = st.checkbox("启用通道注意力", value=model.se_use, key="training_se")
-    loss_columns = st.columns(3)
-    values["use_align_loss"] = loss_columns[0].checkbox(
-        "Align Loss",
-        value=training.use_align_loss,
-        key="training_align",
-    )
-    values["use_supcon_loss"] = loss_columns[1].checkbox(
-        "SupCon Loss",
-        value=training.use_supcon_loss,
-        key="training_supcon",
-    )
-    values["use_ema"] = loss_columns[2].checkbox(
-        "EMA",
-        value=training.use_ema,
-        key="training_ema",
-    )
+    align, supcon, ema = st.columns(3)
+    values["use_align_loss"] = align.checkbox("Align Loss", value=training.use_align_loss, key="training_align")
+    values["use_supcon_loss"] = supcon.checkbox("SupCon Loss", value=training.use_supcon_loss, key="training_supcon")
+    values["use_ema"] = ema.checkbox("EMA", value=training.use_ema, key="training_ema")
     if len(hierarchy.level_names) == 2:
         values["parent_loss_weight"] = st.number_input(
             f"{hierarchy.levels[0].display_name}分类辅助损失权重",

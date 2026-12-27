@@ -21,6 +21,7 @@ from ramanv2.pipeline.cleaning import (
     complete_folder,
     compute_bead_fingerprint,
     discard_removed_folder,
+    mark_paths,
     refresh_completed_dates,
     reconcile_cleaning_records,
     reopen_date_review,
@@ -29,11 +30,9 @@ from ramanv2.pipeline.cleaning import (
     scan_review_folders,
     sync_folder_catalog,
     sync_legacy_approved_bead,
-    toggle_mark_path,
     unmark_paths,
 )
 from ramanv2.pipeline.deleted_data import (
-    DeletedFolder,
     DeletedSpectrum,
     purge_deleted_spectra,
     restore_deleted_folder,
@@ -72,32 +71,6 @@ from ramanv2.ui.page_state import (
 
 DATE_CACHE_KEY = "cleaning_current_date_cache"
 DATE_CACHE_NAME_KEY = "cleaning_current_date_name"
-
-
-def _normalize_relative_path(path: object) -> str:
-    """把组件回传的路径统一为正斜杠形式。"""
-    return str(path).replace("\\", "/")
-
-
-def _apply_page_selection(page_paths: set[str], marked: set[str], chosen: set[str], *, remove, add) -> bool:
-    """把页内选中差集应用到当前选择；无变化时返回 False。"""
-    current = marked.intersection(page_paths)
-    target = chosen.intersection(page_paths)
-    if target == current:
-        return False
-    remove(current - target)
-    add(target - current)
-    return True
-
-
-def _deleted_records(data_root: Path | str, mapping: DatasetMapping) -> list[DeletedSpectrum]:
-    """每次进入恢复区或切换筛选重扫目录，避免跨会话复用失效的归档清单。"""
-    return scan_deleted_spectra(Path(data_root), mapping, include_bead=True)
-
-
-def _deleted_folders(data_root: Path | str) -> list[DeletedFolder]:
-    """扫描整夹删除区，同样不缓存（理由见 ``_deleted_records``）。"""
-    return scan_deleted_folders(Path(data_root))
 
 
 def _clear_date_cache() -> None:
@@ -301,7 +274,8 @@ def _render_restore_section(context: PageContext) -> None:
         render_action_error("Profile 配置加载", error)
         return
     try:
-        records = _deleted_records(context.data_root, mapping)
+        # 恢复区每次按磁盘重扫，避免复用其他会话操作前的归档清单。
+        records = scan_deleted_spectra(context.data_root, mapping, include_bead=True)
     except UI_ACTION_ERRORS as error:
         render_action_error("删除数据扫描", error)
         return
@@ -545,7 +519,7 @@ def _render_folder_restore_section(context: PageContext) -> None:
     if not st.checkbox("整夹删除恢复", key="folder_restore_open"):
         return
     try:
-        folders = _deleted_folders(context.data_root)
+        folders = scan_deleted_folders(context.data_root)
     except UI_ACTION_ERRORS as error:
         render_action_error("整夹删除扫描", error)
         return
@@ -578,43 +552,42 @@ def _render_folder_restore_section(context: PageContext) -> None:
             render_action_error("整夹恢复", error)
 
 
+def _load_page_selection(grid_key: str, page_paths: set[str]) -> set[str] | None:
+    """只接受当前页的选择。None 表示没有选择事件，空集表示清空本页。"""
+    event = st.session_state.get(grid_key)
+    if not isinstance(event, dict) or event.get("event") != "selection":
+        return None
+    chosen = {str(path).replace("\\", "/") for path in event.get("selected_paths", [])}
+    return chosen & page_paths
+
+
 def _save_grid_selection(
     context: PageContext, grid_key: str, folder_key: str, page_paths: set[str],
 ) -> None:
-    """从 SQLite 读取审核草稿，保存当前网格的差集，无需重新计算日期门禁。"""
-    event = st.session_state.get(grid_key)
-    if not isinstance(event, dict) or event.get("event") != "selection":
+    """从 SQLite 读取审核草稿，只更新当前页的差集，保留已有标记原因。"""
+    chosen = _load_page_selection(grid_key, page_paths)
+    if chosen is None:
         return
     state = load_pipeline_state(context.state_file)
     if state.cleaning.current_folder_key != folder_key:
         return
-    chosen = {_normalize_relative_path(path) for path in event.get("selected_paths", [])}
-
-    def remove(paths: set[str]) -> None:
-        unmark_paths(state.cleaning, paths)
-
-    def add(paths: set[str]) -> None:
-        for path in paths:
-            toggle_mark_path(state.cleaning, path)
-
-    if _apply_page_selection(page_paths, state.cleaning.marked_paths, chosen, remove=remove, add=add):
+    current = state.cleaning.marked_paths & page_paths
+    if current != chosen:
+        unmark_paths(state.cleaning, current - chosen)
+        mark_paths(state.cleaning, chosen - current, "manual_selection")
         write_pipeline_state(context.state_file, state)
     # 组件回调先于片段重跑，重用刚读取并保存的状态。
     st.session_state["cleaning_grid_state"] = (context.state_file, state)
 
 
 def _save_restore_selection(grid_key: str, page_paths: set[str]) -> None:
-    """删除恢复区与主网格共用同一套页内选中差集逻辑。"""
-    event = st.session_state.get(grid_key)
-    if not isinstance(event, dict) or event.get("event") != "selection":
+    """替换恢复区本页选择，保留其他页的勾选。"""
+    chosen = _load_page_selection(grid_key, page_paths)
+    if chosen is None:
         return
     selected = set(st.session_state.get("restore_selected_paths", set()))
-    chosen = {_normalize_relative_path(path) for path in event.get("selected_paths", [])}
-    if not _apply_page_selection(
-        page_paths, selected, chosen, remove=selected.difference_update, add=selected.update
-    ):
-        return
-    st.session_state["restore_selected_paths"] = selected
+    if (selected & page_paths) != chosen:
+        st.session_state["restore_selected_paths"] = (selected - page_paths) | chosen
 
 
 ANALYSIS_EDITOR_KEY = "analysis_removal_editor"

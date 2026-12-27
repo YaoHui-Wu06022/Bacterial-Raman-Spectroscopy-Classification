@@ -12,6 +12,7 @@ from ramanv2.core.config import build_config
 from ramanv2.core.input_spec import build_input_spec
 from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.hierarchy_spec import HierarchySpec
+from ramanv2.data.runtime import index
 from ramanv2.data.runtime.index import DatasetIndex
 from ramanv2.experiments.data_context import (
     _preload_train_archive_intensities,
@@ -191,13 +192,13 @@ def test_preload_train_archive_respects_flag_and_validates_split(tmp_path, monke
     ctx = load_experiment_data_context(
         exp_dir, train_dir=train_root, load_intensity_enable=False, preload_train_archive_enable=True,
     )
-    called: list[str] = []
-    real_loader = __import__("ramanv2.data.runtime.index", fromlist=["load_arc_intensity"]).load_arc_intensity
-    monkeypatch.setattr("ramanv2.data.runtime.index.load_arc_intensity", lambda path: (called.append(path.name), real_loader(path))[1])
+    load = Mock(wraps=index.load_arc_intensity)
+    monkeypatch.setattr(index, "load_arc_intensity", load)
     np.testing.assert_allclose(ctx.dataset_index.get_raw_intensity(0), sp0)
-    assert called == []
+    load.assert_not_called()
     np.testing.assert_allclose(ctx.dataset_index.get_raw_intensity(1), sp1)
-    assert called == ["b.arc_data"]
+    load.assert_called_once()
+    assert load.call_args.args[0].name == "b.arc_data"
 
     mismatch = DatasetIndex(train_root, hierarchy=hierarchy, load_intensity_enable=False)
     assert _preload_train_archive_intensities(exp_dir, mismatch, np.array([1], dtype=np.int64)) == 0

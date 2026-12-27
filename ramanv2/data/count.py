@@ -25,9 +25,8 @@ def build_count_tree(root_dir: Path | str) -> dict:
     root_path = Path(root_dir)
     tree: dict = {}
     for leaf_dir, filenames in iter_arc_dirs(root_path):
-        relative_dir = leaf_dir.relative_to(root_path)
         node = tree
-        for name in (() if relative_dir == Path(".") else relative_dir.parts):
+        for name in leaf_dir.relative_to(root_path).parts:
             node = node.setdefault(name, {})
         node["__count__"] = node.get("__count__", 0) + len(filenames)
     _compute_totals(tree)
@@ -49,41 +48,25 @@ def summarize_dataset(root_dir: Path | str) -> dict[str, int | bool]:
     if not root_path.is_dir():
         return {"exists": False, "genus_count": 0, "species_count": 0, "folder_count": 0, "file_count": 0}
 
-    tree, total_files = count_dataset(root_path)
-
-    def folder_count(node: dict) -> int:
-        count = 1 if node.get("__count__", 0) else 0
-        return count + sum(
-            folder_count(child)
-            for name, child in node.items()
-            if not name.startswith("__")
-        )
-
-    species_keys = {
-        (genus, parse_folder_prefix(folder, uppercase_enable=True))
-        for genus, genus_tree in tree.items()
-        if not genus.startswith("__")
-        for folder, group in genus_tree.items()
-        if not folder.startswith("__") and group.get("__total__", 0)
-    }
+    genera = set()
+    species_keys = set()
+    folder_count = total_files = 0
+    for directory, filenames in iter_arc_dirs(root_path):
+        parts = directory.relative_to(root_path).parts
+        folder_count += 1
+        total_files += len(filenames)
+        # 根目录的谱只计入总数，深层来源仍按前两级目录归类。
+        if parts:
+            genera.add(parts[0])
+        if len(parts) >= 2:
+            species_keys.add((parts[0], parse_folder_prefix(parts[1], uppercase_enable=True)))
     return {
         "exists": True,
-        "genus_count": sum(1 for name in tree if not name.startswith("__")),
+        "genus_count": len(genera),
         "species_count": len(species_keys),
-        "folder_count": folder_count(tree),
+        "folder_count": folder_count,
         "file_count": total_files,
     }
-
-
-def _collect_leaf_dirs(node: dict, parts: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], int]]:
-    """递归收集含光谱的叶子目录及其相对路径层级。"""
-    leaves: list[tuple[tuple[str, ...], int]] = []
-    if node.get("__count__", 0):
-        leaves.append((parts, int(node["__count__"])))
-    for name, child in node.items():
-        if not name.startswith("__"):
-            leaves.extend(_collect_leaf_dirs(child, (*parts, name)))
-    return leaves
 
 
 def summarize_dataset_hierarchy(root_dir: Path | str, hierarchy: HierarchySpec) -> dict[str, object]:
@@ -91,8 +74,10 @@ def summarize_dataset_hierarchy(root_dir: Path | str, hierarchy: HierarchySpec) 
     root_path = Path(root_dir)
     if not root_path.is_dir():
         return {"exists": False, "levels": [], "folder_count": 0, "file_count": 0}
-    tree = build_count_tree(root_path)
-    leaves = _collect_leaf_dirs(tree)
+    leaves = [
+        (directory.relative_to(root_path).parts, len(filenames))
+        for directory, filenames in iter_arc_dirs(root_path)
+    ]
     levels: list[dict[str, object]] = []
     for depth, level in enumerate(hierarchy.levels):
         if level.directory:

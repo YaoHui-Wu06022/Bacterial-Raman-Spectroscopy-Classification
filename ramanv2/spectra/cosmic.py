@@ -177,46 +177,7 @@ def remove_spectrum_spikes(
 ) -> tuple[np.ndarray, SpectrumCosmicStats]:
     """逐谱检测局部中值离群点，并按连续段插值替换。"""
     cleaned = np.asarray(values, dtype=np.float64).copy()
-    guard = reference.guard_mask
-    guarded_hit = np.zeros(cleaned.shape, dtype=bool)
-    removed_points = 0
-    removed_runs = 0
-    edge_skipped = 0
-    max_z = 0.0
-    iterations = 0
-
-    for _ in range(int(options.max_iterations)):
-        local = median_filter_1d(cleaned, options.local_window, dtype=np.float64)
-        z = compute_robust_z(cleaned - local)
-        if z is None:
-            break
-        above = z > options.z_threshold
-        guarded_hit |= above & guard
-        runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard)
-        if not runs:
-            break
-        iterations += 1
-        changed = False
-        for start, stop in runs:
-            max_z = max(max_z, float(np.max(z[start:stop + 1])))
-            if _fill_run(cleaned, start, stop, options.neighbor_points):
-                edge_skipped += 1
-                continue
-            removed_points += stop - start + 1
-            removed_runs += 1
-            changed = True
-        if not changed:
-            break
-
-    stats = SpectrumCosmicStats(
-        removed_points=removed_points,
-        removed_runs=removed_runs,
-        guarded_points=int(guarded_hit.sum()),
-        max_z=max_z,
-        iterations=iterations,
-        edge_skipped_runs=edge_skipped,
-    )
-    return cleaned, stats
+    return cleaned, _remove_candidate_runs(cleaned, reference, options, plateau_enable=False)
 
 
 def remove_spectrum_plateau_leaks(
@@ -226,59 +187,74 @@ def remove_spectrum_plateau_leaks(
 ) -> tuple[np.ndarray, SpectrumCosmicStats]:
     """按跨谱归一化中值补充清理平台型/多像素射线。"""
     cleaned = np.asarray(values, dtype=np.float64).copy()
+    return cleaned, _remove_candidate_runs(cleaned, reference, options, plateau_enable=True)
+
+
+def _remove_candidate_runs(
+    cleaned: np.ndarray,
+    reference: FolderCosmicReference,
+    options: FolderCosmicOptions,
+    *,
+    plateau_enable: bool,
+) -> SpectrumCosmicStats:
+    """原位修复异常段。两种检测共用保护区、插值和停止条件。"""
     guard = reference.guard_mask
     guarded_hit = np.zeros(cleaned.shape, dtype=bool)
-    removed_points = 0
-    removed_runs = 0
-    plateau_runs = 0
-    edge_skipped = 0
+    removed_points = removed_runs = edge_skipped = iterations = 0
     max_z = 0.0
-    iterations = 0
 
     for _ in range(int(options.max_iterations)):
-        base = float(np.median(cleaned))
-        if base <= _EPS:
-            break
-        normalized = cleaned / base
-        z = (normalized - reference.normalized_median) / np.maximum(reference.normalized_mad, _EPS)
-        above = z > options.plateau_z_threshold
+        if plateau_enable:
+            base = float(np.median(cleaned))
+            if base <= _EPS:
+                break
+            normalized = cleaned / base
+            z = (normalized - reference.normalized_median) / np.maximum(reference.normalized_mad, _EPS)
+            above = z > options.plateau_z_threshold
+        else:
+            local = median_filter_1d(cleaned, options.local_window, dtype=np.float64)
+            z = compute_robust_z(cleaned - local)
+            if z is None:
+                break
+            above = z > options.z_threshold
+
         guarded_hit |= above & guard
-        ratio = normalized / np.maximum(reference.normalized_median, _EPS)
         runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard)
         if not runs:
             break
+        if plateau_enable:
+            ratio = normalized / np.maximum(reference.normalized_median, _EPS)
         iterations += 1
         changed = False
         for start, stop in runs:
+            # max_z 记录所有候选段，包括随后因宽度或邻域限制被跳过的段。
             max_z = max(max_z, float(np.max(z[start:stop + 1])))
-            if stop - start + 1 > options.plateau_run_max:
-                continue
-            inside = float(np.max(ratio[start:stop + 1]))
-            outside = np.concatenate(_run_neighbors(ratio, start, stop, _PLATEAU_OUTSIDE_POINTS))
-            if inside < options.plateau_inside_ratio:
-                continue
-            if outside.size and float(np.max(outside)) > options.plateau_outside_ratio:
-                continue
+            if plateau_enable:
+                if stop - start + 1 > options.plateau_run_max:
+                    continue
+                if float(np.max(ratio[start:stop + 1])) < options.plateau_inside_ratio:
+                    continue
+                outside = np.concatenate(_run_neighbors(ratio, start, stop, _PLATEAU_OUTSIDE_POINTS))
+                if outside.size and float(np.max(outside)) > options.plateau_outside_ratio:
+                    continue
             if _fill_run(cleaned, start, stop, options.neighbor_points):
                 edge_skipped += 1
                 continue
             removed_points += stop - start + 1
             removed_runs += 1
-            plateau_runs += 1
             changed = True
         if not changed:
             break
 
-    stats = SpectrumCosmicStats(
+    return SpectrumCosmicStats(
         removed_points=removed_points,
         removed_runs=removed_runs,
-        plateau_runs=plateau_runs,
+        plateau_runs=removed_runs if plateau_enable else 0,
         guarded_points=int(guarded_hit.sum()),
         max_z=max_z,
         iterations=iterations,
         edge_skipped_runs=edge_skipped,
     )
-    return cleaned, stats
 
 
 def _repair_guarded_spikes(cleaned: np.ndarray, reference: FolderCosmicReference) -> tuple[int, int, float]:
@@ -323,26 +299,19 @@ def remove_folder_cosmic_rays(
     values = np.asarray(intensities, dtype=np.float64)
     if values.ndim != 2:
         raise ValueError(f"文件夹光谱必须是二维数组，当前维度为 {values.ndim}")
-    clean_copy = values.copy()
-    zero_stats = tuple(SpectrumCosmicStats() for _ in range(values.shape[0]))
-    if values.shape[0] < options.min_spectra:
-        return FolderCosmicResult("skipped_small", clean_copy, zero_stats, None, values.shape[0])
-
-    reference = build_folder_cosmic_reference(values, options)
-    if reference is None:
-        return FolderCosmicResult("skipped_small", clean_copy, zero_stats, None, values.shape[0])
-
+    count = values.shape[0]
+    reference = build_folder_cosmic_reference(values, options) if count >= options.min_spectra else None
     cleaned = values.copy()
+    if reference is None:
+        zero_stats = tuple(SpectrumCosmicStats() for _ in range(count))
+        return FolderCosmicResult("skipped_small", cleaned, zero_stats, None, count)
+
+    # 只复制一次整批输入。两轮检测依次修改同一行，参考谱始终来自原始数据。
     stats: list[SpectrumCosmicStats] = []
-    for index in range(values.shape[0]):
-        spike_cleaned, spike_stats = remove_spectrum_spikes(
-            values[index], reference, options,
-        )
-        plateau_cleaned, plateau_stats = remove_spectrum_plateau_leaks(
-            spike_cleaned, reference, options,
-        )
-        repaired, runs, guard_z = _repair_guarded_spikes(plateau_cleaned, reference)
-        cleaned[index] = plateau_cleaned
+    for row in cleaned:
+        spike_stats = _remove_candidate_runs(row, reference, options, plateau_enable=False)
+        plateau_stats = _remove_candidate_runs(row, reference, options, plateau_enable=True)
+        repaired, runs, guard_z = _repair_guarded_spikes(row, reference)
         stats.append(replace(
             spike_stats,
             removed_points=spike_stats.removed_points + plateau_stats.removed_points + repaired,
@@ -355,4 +324,4 @@ def remove_folder_cosmic_rays(
             edge_skipped_runs=spike_stats.edge_skipped_runs + plateau_stats.edge_skipped_runs,
         ))
 
-    return FolderCosmicResult("applied", cleaned, tuple(stats), reference, values.shape[0])
+    return FolderCosmicResult("applied", cleaned, tuple(stats), reference, count)

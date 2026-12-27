@@ -89,8 +89,8 @@ def prepare_single_spectrum(
     )
 
 
-def plot_raw_spectrum(prepared: PreparedSpectrum) -> None:
-    """单独绘制一条原始谱。"""
+def _build_raw_figure(prepared: PreparedSpectrum):
+    """三个单谱视图共用原始曲线，基线和第二纵轴由各自的视图追加。"""
     import matplotlib.pyplot as plt
 
     figure, axis = plt.subplots(figsize=(13, 5.5))
@@ -101,6 +101,14 @@ def plot_raw_spectrum(prepared: PreparedSpectrum) -> None:
         linewidth=1.1,
         label="原始谱",
     )
+    return figure, axis
+
+
+def plot_raw_spectrum(prepared: PreparedSpectrum) -> None:
+    """单独绘制一条原始谱。"""
+    import matplotlib.pyplot as plt
+
+    figure, axis = _build_raw_figure(prepared)
     _style_axis(axis, f"单条原始谱：{prepared.path.name}")
     figure.tight_layout()
     plt.show()
@@ -114,14 +122,7 @@ def plot_baseline_fit(
     """使用同一强度坐标轴展示原始谱与实际扣除的计算基线。"""
     import matplotlib.pyplot as plt
 
-    figure, axis = plt.subplots(figsize=(13, 5.5))
-    axis.plot(
-        prepared.raw_wavenumbers,
-        prepared.raw_intensity,
-        color="#4C72B0",
-        linewidth=1.1,
-        label="原始谱",
-    )
+    figure, axis = _build_raw_figure(prepared)
     axis.plot(
         prepared.baseline_wavenumbers,
         prepared.baseline,
@@ -143,14 +144,7 @@ def plot_baseline_comparison(
     """在限定横轴范围内对照原始谱和基线去除谱。"""
     import matplotlib.pyplot as plt
 
-    figure, axis = plt.subplots(figsize=(13, 5.5))
-    axis.plot(
-        prepared.raw_wavenumbers,
-        prepared.raw_intensity,
-        color="#4C72B0",
-        linewidth=1.1,
-        label="原始谱",
-    )
+    figure, axis = _build_raw_figure(prepared)
     raw_min = float(np.nanmin(prepared.raw_intensity))
     raw_max = float(np.nanmax(prepared.raw_intensity))
     raw_padding = max((raw_max - raw_min) * 0.05, 1.0)

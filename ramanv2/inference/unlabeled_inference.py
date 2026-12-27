@@ -279,18 +279,15 @@ def _predict_folder(
 
     top_labels = [str(row["predictions"][0]["label"]) for row in rows]
     top_probabilities = [float(row["predictions"][0]["probability"]) for row in rows]
-    ranked = sorted(
-        aggregate_top1_votes(top_labels, top_probabilities),
-        key=lambda item: (-item[1], -item[2], item[0]),
-    )
-    predicted_label = ranked[0][0] if ranked else ""
-    majority_count = int(ranked[0][1]) if ranked else 0
+
+    def rank_votes(labels):
+        """无标签推理先按票数排序，平票依次比较平均概率和标签名。"""
+        votes = aggregate_top1_votes(labels, top_probabilities)
+        return sorted(votes, key=lambda item: (-item[1], -item[2], item[0]))
+
+    ranked = rank_votes(top_labels)
+    predicted_label, majority_count, _ = ranked[0] if ranked else ("", 0, 0.0)
     total_count = len(rows)
-    mean_probability = (
-        sum(row["predictions"][0]["probability"] for row in rows) / total_count
-        if total_count
-        else 0.0
-    )
     report = {
         "folder": folder.name,
         "status": "ok" if rows else "failed",
@@ -299,23 +296,16 @@ def _predict_folder(
         "total_count": total_count,
         "failed_count": len(failures),
         "majority_ratio": majority_count / total_count if total_count else 0.0,
-        "mean_top1_probability": mean_probability,
+        "mean_top1_probability": sum(top_probabilities) / total_count if total_count else 0.0,
         "label_votes": [
-            {
-                "label": label,
-                "count": int(count),
-                "mean_probability": float(mean),
-            }
+            {"label": label, "count": count, "mean_probability": mean}
             for label, count, mean in ranked
         ],
         "rows": rows,
         "failures": failures,
     }
     if predictor.parent_labels is not None:
-        parent_ranked = sorted(
-            aggregate_top1_votes([row["parent_label"] for row in rows], top_probabilities),
-            key=lambda item: (-item[1], -item[2], item[0]),
-        )
+        parent_ranked = rank_votes([row["parent_label"] for row in rows])
         report["parent_vote"] = {
             "predicted_label": parent_ranked[0][0] if parent_ranked else "",
             "majority_count": parent_ranked[0][1] if parent_ranked else 0,

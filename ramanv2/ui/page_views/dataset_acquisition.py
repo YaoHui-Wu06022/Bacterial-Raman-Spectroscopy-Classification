@@ -270,7 +270,7 @@ def _render_date_dataset_update(
         return
     with panel:
         render_flash("date_update")
-        if _build_report_stale(context, state.dataset_builds.get("full_init")):
+        if context.is_build_report_stale(state.dataset_builds.get("full_init")):
             st.warning("分类配置已变化，请先重建全量 init。")
             return
         if not candidates:
@@ -305,12 +305,7 @@ def _render_date_dataset_update(
             st.info("请先在「仿射校准」更新所选日期的 shift_data。")
             return
         detected = [str(item["date"]) for item in candidates if item["status"] in {"new", "changed"}]
-        signature = tuple(
-            (
-                item["date"], item["status"],
-            )
-            for item in candidates
-        )
+        signature = tuple((item["date"], item["status"]) for item in candidates)
         selection_scope = (str(context.init_root), signature)
         if "date_update_dates" not in st.session_state or st.session_state.get("date_update_signature") != selection_scope:
             st.session_state["date_update_dates"] = detected
@@ -506,8 +501,10 @@ def _cached_date_source_folders(
     return tuple(folders)
 
 
-def _list_test_sources(context: PageContext, date_names: list[str]) -> list[str]:
+def _list_test_sources(context: PageContext, date_names: list[str] | set[str]) -> list[str]:
     """列出指定日期中可放入 init_test 的测试文件夹。"""
+    if not date_names:
+        return []
     dates = tuple(sorted(date_names, key=build_natural_key))
     version = (ui_cache_version("dataset"), pipeline_lineage_revision(context))
     shift = set(_cached_date_source_folders(str(context.shift_root.resolve()), dates, version))
@@ -530,21 +527,19 @@ def _sync_test_selection(
     defaults_key = f"{selection_key}_defaults"
     suppressed_key = f"{selection_key}_suppressed_defaults"
     scope = (str(context.state_file), _TEST_SELECTION_LOGIC_VERSION)
-    scope_changed = st.session_state.get(version_key) != scope
-    previous_defaults = set(st.session_state.get(defaults_key, []))
-    current_candidates = set(candidates)
     defaults = set(default_sources)
 
     # 首次初始化或默认规则升级时直接采用当前规则的默认选择。
-    if scope_changed:
+    if st.session_state.get(version_key) != scope:
         selected = defaults
         suppressed_defaults: set[str] = set()
     else:
-        selected = set(st.session_state.get(selection_key, [])) & current_candidates
+        previous_defaults = set(st.session_state.get(defaults_key, []))
+        selected = set(st.session_state.get(selection_key, [])).intersection(candidates)
         selected.difference_update(previous_defaults - defaults)
-        suppressed_defaults = set(st.session_state.get(suppressed_key, [])) & defaults
-        suppressed_defaults.update((previous_defaults & defaults) - selected)
-        suppressed_defaults.difference_update(selected)
+        # 手工取消的旧默认项不能自动勾回，首次出现的默认项仍要补上。
+        suppressed = set(st.session_state.get(suppressed_key, []))
+        suppressed_defaults = ((suppressed | previous_defaults) & defaults) - selected
 
     st.session_state[selection_key] = sorted(selected | (defaults - suppressed_defaults), key=build_natural_key)
     st.session_state[defaults_key] = sorted(defaults, key=build_natural_key)
@@ -577,14 +572,6 @@ def _render_test_selection(
         format_func=lambda value: value.replace("/", " / "),
         key=selection_key,
     )
-
-
-def _build_report_stale(context: PageContext, report: object) -> bool:
-    """构建报告中的分类配置发生变化时视为待重建。"""
-    if not isinstance(report, dict):
-        return False
-    signature = report.get("hierarchy_signature")
-    return signature is not None and signature != context.dataset_spec.hierarchy_signature()
 
 
 def _render_supplement_selector(
@@ -703,7 +690,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     )
     full_report = state.dataset_builds.get("full_init")
     has_report = isinstance(full_report, dict)
-    stale = _build_report_stale(context, full_report)
+    stale = context.is_build_report_stale(full_report)
     candidates: tuple[dict[str, object], ...] = ()
     pending_dates: set[str] = set()
     if has_report and full_summary["exists"]:
@@ -745,7 +732,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
                 f"已发布的补充光谱有 {published} 条，构建记录为 {supplement['file_count']} 条。"
                 "如需同步请重建全量 init。"
             )
-    if isinstance(full_report, dict) and not full_init_ready:
+    if has_report and not full_init_ready:
         if pending_dates:
             st.caption("待同步日期：" + "、".join(sorted(pending_dates)) + "。在下方「按日期更新 init / init_test」处理。")
         if full_report.get("supplement_pending") or (full_report.get("status") == "pending" and not full_report.get("pending_dates")):
@@ -765,8 +752,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         catalog is not None
         and (supplement_plan is None or not supplement_plan.errors)
     )
-    eligible_dates = sorted(state.affine_completed_dates, key=build_natural_key)
-    test_candidates = _list_test_sources(context, eligible_dates)
+    test_candidates = _list_test_sources(context, state.affine_completed_dates)
     test_selection_key = "full_init_test_selection"
     returned_source = st.session_state.pop("test_return_removed_source", None)
     if returned_source is not None:

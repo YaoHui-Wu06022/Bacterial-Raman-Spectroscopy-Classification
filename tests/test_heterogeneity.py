@@ -27,30 +27,30 @@ def _analyze(tmp_path, anomalies, *, paired=True):
 
 
 def test_local_peak_requires_normal_repeat_and_is_not_a_cluster(tmp_path):
+    peak = np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)
     for amplitude in (3.6, 1.95):
-        bump = amplitude * np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)
+        bump = amplitude * peak
         report = _analyze(tmp_path, {0: bump})
         assert report is not None and report.auto_candidate_count == 1
         assert report.samples[0].reason == "局部异峰" and report.minority_count == 0
         shared = _analyze(tmp_path, {0: bump, 1: bump})
         assert shared is None or not shared.auto_candidate_count
-    assert _analyze(tmp_path, {0: 3.6 * np.exp(-0.5 * ((np.arange(1000) - 400) / 4) ** 2)}, paired=False) is None
+    assert _analyze(tmp_path, {0: 3.6 * peak}, paired=False) is None
 
 
 def test_auto_selects_all_detected_anomalies_and_ignores_normal_folder(tmp_path):
     offset = 0.65 * np.cos(np.arange(1000) / 5)
-    single = _analyze(tmp_path, {2: offset}, paired=False)
-    assert single is not None and single.auto_candidate_count == 1
-    assert single.samples[2].reason == "整谱偏离"
-    two_unpaired = _analyze(tmp_path, {2: offset, 5: offset}, paired=False)
-    assert two_unpaired is not None and two_unpaired.auto_candidate_count == 2
-    assert [s.reason for s in two_unpaired.samples if s.reason] == ["整谱偏离"] * 2
-    pair = _analyze(tmp_path, {2: offset, 3: offset})
-    assert pair is not None and pair.auto_candidate_count == 2
-    assert [s.reason for s in pair.samples if s.reason] == ["成对偏离"] * 2
-    moderate = _analyze(tmp_path, {2: offset * 0.8, 3: offset * 0.8})
-    assert moderate is not None and moderate.auto_candidate_count == 2
-    assert [s.reason for s in moderate.samples if s.reason] == ["成对偏离"] * 2
+    for indices, paired, scale, reason in (
+        ((2,), False, 1.0, "整谱偏离"),
+        ((2, 5), False, 1.0, "整谱偏离"),
+        ((2, 3), True, 1.0, "成对偏离"),
+        ((2, 3), True, 0.8, "成对偏离"),
+    ):
+        report = _analyze(tmp_path, dict.fromkeys(indices, offset * scale), paired=paired)
+        assert report is not None and report.auto_candidate_count == len(indices)
+        assert [i for i, sample in enumerate(report.samples) if sample.reason] == list(indices)
+        assert all(report.samples[i].reason == reason for i in indices)
+
     cluster = _analyze(tmp_path, {i: offset for i in range(3)})
     assert cluster is not None and cluster.minority_count == 3 and cluster.auto_candidate_count == 3
     assert all(s.reason == "少数样本子簇" and s.auto_candidate for s in cluster.samples[:3])

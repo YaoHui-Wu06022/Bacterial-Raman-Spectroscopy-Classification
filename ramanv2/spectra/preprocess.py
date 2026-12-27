@@ -26,21 +26,12 @@ def _build_baseline_penalty_band(length: int, lam: float) -> np.ndarray:
         raise ValueError(f"基线拟合谱长至少需要 3 个点，当前为 {length}")
     band = np.zeros((3, length), dtype=np.float64)
     band[0, 2:] = 1.0
-    if length == 3:
-        band[1, 1] = -2.0
-        band[1, 2] = -2.0
-        band[2, 0] = 1.0
-        band[2, 1] = 4.0
-        band[2, 2] = 1.0
-    else:
-        band[1, 1] = -2.0
-        band[1, 2 : length - 1] = -4.0
-        band[1, length - 1] = -2.0
-        band[2, 0] = 1.0
-        band[2, 1] = 5.0
-        band[2, 2 : length - 2] = 6.0
-        band[2, length - 2] = 5.0
-        band[2, length - 1] = 1.0
+    band[1, 2:-1] = -4.0
+    band[1, 1] = band[1, -1] = -2.0
+    band[2, 0] = band[2, -1] = 1.0
+    # 仅有一个二阶差分时，主对角线为 (1, 4, 1)。
+    band[2, 1] = band[2, -2] = 4.0 if length == 3 else 5.0
+    band[2, 2:-2] = 6.0
     band *= float(lam)
     band.setflags(write=False)
     return band
@@ -64,8 +55,8 @@ def _solve_whittaker_system(
     )
 
 
-def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15, valid_mask=None):
-    """使用 AsLS 估计基线；坏波段可通过掩码完全排除。"""
+def _build_baseline_system(spectrum, lam: float, valid_mask):
+    """AsLS 和 airPLS 共用初始方程，掩码外的值也要清零，避免 0 × NaN。"""
     values = np.asarray(spectrum, dtype=np.float64)
     length = len(values)
     penalty_band = _build_baseline_penalty_band(length, float(lam))
@@ -74,17 +65,19 @@ def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15,
         valid_mask = np.asarray(valid_mask, dtype=bool)
         weights[~valid_mask] = 0.0
         values = np.where(valid_mask, values, 0.0)
+    return values, weights, penalty_band, valid_mask
 
-    baseline = np.zeros(length, dtype=np.float64)
+
+def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15, valid_mask=None):
+    """使用 AsLS 估计基线；坏波段可通过掩码完全排除。"""
+    values, weights, penalty_band, valid_mask = _build_baseline_system(spectrum, lam, valid_mask)
+
+    baseline = np.zeros(len(values), dtype=np.float64)
     for _ in range(int(niter)):
         baseline = _solve_whittaker_system(penalty_band, weights, values)
-        if valid_mask is None:
-            next_weights = np.where(values > baseline, p, 1 - p)
-        else:
-            next_weights = np.zeros(length, dtype=np.float64)
-            next_weights[valid_mask] = np.where(
-                values[valid_mask] > baseline[valid_mask], p, 1 - p
-            )
+        next_weights = np.where(values > baseline, p, 1 - p)
+        if valid_mask is not None:
+            next_weights[~valid_mask] = 0.0
         # 权重固定时，后续迭代会求解同一个线性系统。
         if np.array_equal(next_weights, weights):
             break
@@ -94,42 +87,31 @@ def asls_baseline(spectrum, lam: float = 1e5, p: float = 0.005, niter: int = 15,
 
 def airpls_baseline(spectrum, lam: float = 1e5, niter: int = 15, valid_mask=None):
     """使用 airPLS 估计基线，迭代提高负残差位置的拟合权重。"""
-    values = np.asarray(spectrum, dtype=np.float64)
-    length = len(values)
-    penalty_band = _build_baseline_penalty_band(length, float(lam))
-    weights = np.ones(length, dtype=np.float64)
+    values, weights, penalty_band, valid_mask = _build_baseline_system(spectrum, lam, valid_mask)
     if valid_mask is not None:
-        valid_mask = np.asarray(valid_mask, dtype=bool)
-        weights[~valid_mask] = 0.0
-        values = np.where(valid_mask, values, 0.0)
         stop_scale = float(np.sum(np.abs(values[valid_mask])))
     else:
         stop_scale = float(np.sum(np.abs(values)))
     stop_scale = max(stop_scale, 1e-12)
 
-    baseline = np.zeros(length, dtype=np.float64)
+    baseline = np.zeros(len(values), dtype=np.float64)
     for iteration in range(1, int(niter) + 1):
         baseline = _solve_whittaker_system(penalty_band, weights, values)
         residual = values - baseline
         negative_mask = residual < 0
         if valid_mask is not None:
             negative_mask &= valid_mask
-        negative_sum = float(np.sum(np.abs(residual[negative_mask])))
+        negative = np.abs(residual[negative_mask])
+        negative_sum = float(np.sum(negative))
         if negative_sum <= 1e-3 * stop_scale:
             break
 
-        next_weights = np.zeros(length, dtype=np.float64)
-        next_weights[negative_mask] = np.exp(
-            np.clip(
-                iteration * np.abs(residual[negative_mask]) / max(negative_sum, 1e-12),
-                -60.0,
-                60.0,
-            )
-        )
-        if next_weights[negative_mask].size > 0:
-            edge_weight = float(next_weights[negative_mask].max())
-            next_weights[0] = edge_weight
-            next_weights[-1] = edge_weight
+        # 复用负残差权重设置两端，随后仍要排除坏波段。
+        negative_weights = np.exp(np.clip(iteration * negative / max(negative_sum, 1e-12), -60.0, 60.0))
+        next_weights = np.zeros(len(values), dtype=np.float64)
+        next_weights[negative_mask] = negative_weights
+        if negative_weights.size:
+            next_weights[0] = next_weights[-1] = negative_weights.max()
         if valid_mask is not None:
             next_weights[~valid_mask] = 0.0
         weights = next_weights
