@@ -12,6 +12,7 @@ import numpy as np
 
 
 ARC_DATA_SUFFIX = ".arc_data"
+_DROP_NUMERIC_CHARS = str.maketrans("", "", "0123456789+-.eE \t\r\n")
 _UNSUPPORTED_ASCII_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -32,40 +33,31 @@ def read_raw_arc_data(path: Path | str) -> tuple[np.ndarray, np.ndarray, int]:
 
 
 def _try_parse_clean_arc_data(text: str) -> tuple[np.ndarray, np.ndarray] | None:
-    """对规整的两列 ASCII 数值文本走 C 层批量解析；遇到异常格式返回 None 回退逐行解析。"""
-    if not text.isascii():
+    """常规十进制谱按行批量解析，防止缺列和多列互相抵消。"""
+    if not text.isascii() or not text.strip():
         return None
-    normalized = text.replace("\r\n", "\n")
-    if _UNSUPPORTED_ASCII_CONTROL.search(normalized):
-        return None
-    stripped = normalized.strip()
-    if not stripped:
-        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-    if "x" in stripped or "X" in stripped:
-        return None
-    raw = stripped.encode("ascii")
-    buf = np.frombuffer(raw, dtype=np.uint8)
-    is_token = buf > 32
-    token_start = np.empty(buf.size, dtype=bool)
-    token_start[0] = is_token[0]
-    token_start[1:] = is_token[1:] & ~is_token[:-1]
-    is_newline = buf == 10
-    events = token_start[token_start | is_newline]
-    if (events.size + 1) % 3 != 0:
-        return None
-    if not (events[0::3].all() and events[1::3].all() and not events[2::3].any()):
-        return None
-    line_count = (events.size + 1) // 3
     try:
-        float(stripped.rsplit(None, 1)[-1])
+        if not text.translate(_DROP_NUMERIC_CHARS):
+            values = np.loadtxt(text.splitlines(), comments=None, ndmin=2)
+            return (values[:, 0].copy(), values[:, 1].copy()) if values.shape[1] == 2 else None
+
+        # fromstring 还接受 nan(...) 等特殊数值，沿用旧版行宽和末字段检查。
+        normalized = text.replace("\r\n", "\n")
+        if _UNSUPPORTED_ASCII_CONTROL.search(normalized) or "x" in normalized or "X" in normalized:
+            return None
+        stripped = normalized.strip()
+        lines = stripped.split("\n")
+        if any(len(line.split()) != 2 for line in lines):
+            return None
+        float(lines[-1].split()[-1])
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             values = np.fromstring(stripped, dtype=np.float64, sep=" ")
-    except (DeprecationWarning, ValueError):
-        return None
-    if values.size != line_count * 2:
-        return None
-    return values[0::2].copy(), values[1::2].copy()
+        if values.size == 2 * len(lines):
+            return values[0::2].copy(), values[1::2].copy()
+    except (ValueError, DeprecationWarning):
+        pass
+    return None
 
 
 def parse_raw_arc_data(text: str) -> tuple[np.ndarray, np.ndarray, int]:
@@ -73,35 +65,34 @@ def parse_raw_arc_data(text: str) -> tuple[np.ndarray, np.ndarray, int]:
     parsed = _try_parse_clean_arc_data(text)
     if parsed is not None:
         return parsed[0], parsed[1], 0
+
     wavenumbers, intensities = [], []
     malformed_lines = 0
     for line in text.splitlines():
         fields = line.split()
         if not fields:
             continue
-        if len(fields) != 2:
-            malformed_lines += 1
-            continue
         try:
-            wn_value = float(fields[0])
-            intensity_value = float(fields[1])
+            wn_value, intensity_value = map(float, fields)
         except ValueError:
             malformed_lines += 1
             continue
         wavenumbers.append(wn_value)
         intensities.append(intensity_value)
-    return (
-        np.asarray(wavenumbers, dtype=np.float64),
-        np.asarray(intensities, dtype=np.float64),
-        malformed_lines,
-    )
+    return np.asarray(wavenumbers), np.asarray(intensities), malformed_lines
 
 
 def write_arc_data(path: Path | str, wavenumbers, intensities, fmt: str = "%.8f") -> None:
     """以两列文本格式写出一条光谱，并自动创建父目录。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    np.savetxt(target, np.column_stack([wavenumbers, intensities]), fmt=[fmt, fmt])
+    data = np.column_stack([wavenumbers, intensities])
+    if data.shape[1] == 2 and data.dtype.kind in "fiu" and target.suffix.lower() == ARC_DATA_SUFFIX:
+        # 常规单谱约千行，沿用 savetxt 的格式与行尾，一次写入整条谱。
+        line = f"{fmt} {fmt}\n"
+        target.write_text("".join(line % pair for pair in zip(*data.T)), encoding="utf-8")
+    else:
+        np.savetxt(target, data, fmt=[fmt, fmt])
 
 
 def is_hidden_dir_name(name: str) -> bool:
@@ -154,7 +145,9 @@ def list_arc_data_paths(
 
 def count_arc_data(root: Path | str, *, recursive: bool = False) -> int:
     """统计目录下的光谱文件数量。"""
-    return sum(1 for _ in iter_arc_data_paths(root, recursive=recursive))
+    if recursive:
+        return sum(len(names) for _, names in iter_arc_dirs(root))
+    return sum(1 for _ in iter_arc_data_paths(root))
 
 
 def has_arc_data(root: Path | str, *, recursive: bool = False) -> bool:

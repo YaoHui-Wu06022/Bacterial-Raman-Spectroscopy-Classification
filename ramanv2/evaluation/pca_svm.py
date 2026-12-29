@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -92,6 +92,8 @@ def predict_baseline_test(
     level_name: str,
     sample_paths: Sequence[Path],
     spec: BaselineSpec,
+    *,
+    load_intensity: Callable[[Path], np.ndarray] = load_arc_intensity,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """在调用方抽取的测试谱上预测，并返回本次基线的配置与拟合标识。"""
     fit_key = _compute_fit_key(context, level_name, spec)
@@ -110,7 +112,7 @@ def predict_baseline_test(
         _save_baseline(model_path, fit_key, baseline)
 
     test_features = _collect_spectrum_features(
-        (load_arc_intensity(path) for path in sample_paths), context.input_spec, spec.all_channels_enable,
+        map(load_intensity, sample_paths), context.input_spec, spec.all_channels_enable,
     )
     return baseline.predict(test_features), _build_baseline_metadata(baseline, spec, fit_key)
 

@@ -313,30 +313,34 @@ def _compute_auxiliary_weights(train_spec: TrainingSpec, epoch: int) -> tuple[fl
     return align_weight * decay, supcon_weight * decay
 
 
-def _select_mixup_partners(
-    group: torch.Tensor,
-    positions: torch.Tensor,
-    sample_paths: Sequence[str],
-) -> torch.Tensor:
-    """优先从同类别不同采集来源中抽取 Mixup 配对；无跨来源候选时回退同类别其他样本。"""
-    group_indices = group.tolist()
-    sources = [parse_training_source(sample_paths[index])[0] for index in group_indices]
-    partner_indices: list[int] = []
-    for position in positions.tolist():
-        current_source = sources[position]
-        cross_candidates = [
-            group_indices[offset]
-            for offset, source in enumerate(sources)
-            if source != current_source
-        ]
-        candidates = cross_candidates or [
-            group_indices[offset]
-            for offset in range(len(group_indices))
-            if offset != position
-        ]
-        pick = int(torch.randint(0, len(candidates), (1,), device=group.device).item())
-        partner_indices.append(candidates[pick])
-    return torch.tensor(partner_indices, dtype=group.dtype, device=group.device)
+def _build_mixup_indices(
+    labels: torch.Tensor, sample_paths: Sequence[str], probability: float,
+) -> torch.Tensor | None:
+    """同类内优先跨采集来源配对，无候选时回退到同类其他样本。"""
+    groups: dict[int, list[int]] = {}
+    for index, label in enumerate(labels.tolist()):
+        if label >= 0:
+            groups.setdefault(label, []).append(index)
+
+    # 保持原先 unique 的类别顺序和组内样本顺序，确保相同种子消耗相同的随机数。
+    selected, partners = [], []
+    for label in sorted(groups):
+        group = groups[label]
+        if len(group) < 2:
+            continue
+        chosen = torch.rand(len(group), device=labels.device) < probability
+        positions = [pos for pos, use in enumerate(chosen.tolist()) if use]
+        if not positions:
+            continue
+        sources = [parse_training_source(sample_paths[i])[0] for i in group]
+        for pos in positions:
+            candidates = [i for i, source in zip(group, sources) if source != sources[pos]]
+            if not candidates:
+                candidates = group[:pos] + group[pos + 1:]
+            pick = torch.randint(0, len(candidates), (1,), device=labels.device).item()
+            selected.append(group[pos])
+            partners.append(candidates[pick])
+    return torch.tensor([selected, partners], device=labels.device) if selected else None
 
 
 def _build_supcon_source_ids(
@@ -377,23 +381,9 @@ def _apply_same_class_mixup(
     if level_labels.ndim != 1:
         return inputs, None
 
-    selected_groups = []
-    partner_groups = []
-    for class_id in level_labels[level_labels >= 0].unique():
-        group = torch.nonzero(level_labels == class_id, as_tuple=False).flatten()
-        if group.numel() < 2:
-            continue
-        positions = torch.nonzero(
-            torch.rand(group.numel(), device=group.device) < mixup.probability, as_tuple=True,
-        )[0]
-        if positions.numel() == 0:
-            continue
-        selected_groups.append(group[positions])
-        partner_groups.append(_select_mixup_partners(group, positions, sample_paths))
-    if not selected_groups:
+    indices = _build_mixup_indices(level_labels, sample_paths, mixup.probability)
+    if indices is None:
         return inputs, None
-
-    indices = torch.stack((torch.cat(selected_groups), torch.cat(partner_groups)))
     selected, partners = indices.to(inputs.device, non_blocking=True)
     alpha = torch.tensor(mixup.alpha, device=labels_cpu.device)
     lam = torch.distributions.Beta(alpha, alpha).sample((selected.numel(),))

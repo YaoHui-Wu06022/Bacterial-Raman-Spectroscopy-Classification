@@ -3,7 +3,7 @@ from pathlib import Path
 
 import torch
 
-from ramanv2.training.loop import _build_supcon_source_ids
+from ramanv2.training.loop import _build_mixup_indices, _build_supcon_source_ids
 from ramanv2.training.losses import SupConLoss, build_supcon_anchor_indices
 from ramanv2.training.sampler import SourceBalancedBatchSampler, parse_training_source
 
@@ -52,7 +52,9 @@ def test_supcon_sources_support_single_measurements_unknown_and_mixup():
     assert _build_supcon_source_ids(paths[4:], None) is None
     assert _build_supcon_source_ids(paths[:2], None) is None
     assert _build_supcon_source_ids(paths, None).tolist() == [0, 0, 1, 2, -1, -1]
-    pairs = torch.tensor([[0, 2, 3], [1, 3, 2]])
+    # 同源回退、跨来源优先、单例及未知标签跳过，按类别升序抽取。
+    pairs = _build_mixup_indices(torch.tensor([1, 1, 0, 0, 2, -1]), paths, probability=1.0)
+    assert pairs.tolist() == [[2, 3, 0, 1], [3, 2, 1, 0]]
     assert _build_supcon_source_ids(paths, pairs).tolist() == [0, 0, -1, -1, -1, -1]
 
 

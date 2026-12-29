@@ -12,6 +12,7 @@ from ramanv2.analysis.integrated_gradients import compute_integrated_gradients
 from ramanv2.analysis.layer_attribution import compute_layer_attribution, merge_layer_attribution_scores
 from ramanv2.common.file_ops import read_json, write_json
 from ramanv2.core.config import build_config
+from ramanv2.data import arc_data
 from ramanv2.data.arc_data import write_arc_data
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.datasets import write_dataset_config
@@ -174,7 +175,9 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
     val_dir = evaluate_baseline_slot(context, resolve_run_entry(context), spec)
     train_sample = Path(context.dataset_index.samples[context.train_indices[0]])
     write_arc_data(train_sample, axis, np.cos(axis))
-    baseline = evaluate_test_set(slot, "cpu", test_dir, train_dir=train_dir, baseline_spec=spec)
+    with patch.object(arc_data, "read_arc_data", wraps=arc_data.read_arc_data) as read:
+        baseline = evaluate_test_set(slot, "cpu", test_dir, train_dir=train_dir, baseline_spec=spec)
+    assert read.call_count == baseline["sample_count"]  # 模型与 PCA-SVM 共用同一批光谱。
     val_key = read_json(val_dir / "metrics.json")["baseline"]["fit_key"]
     assert read_json(Path(baseline["baseline_result_dir"]) / "metrics.json")["baseline"]["fit_key"] == val_key
 

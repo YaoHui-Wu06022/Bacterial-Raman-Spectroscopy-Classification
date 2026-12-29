@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -95,8 +96,10 @@ def evaluate_test_set(
 
     predictor = load_predictor(run_entry.run_dir, target_device)
     is_cuda = predictor.device.type == "cuda"
+    # 双模型只在本次独测内共享强度，单模型仍按批读取。
+    load_intensity = cache(load_arc_intensity) if baseline_spec is not None else load_arc_intensity
     predicted = predictor.predict_intensity_class_ids(
-        (load_arc_intensity(path) for path in test_paths),
+        map(load_intensity, test_paths),
         batch_size=256 if is_cuda else 64,
         probability_order_enable=not is_cuda,
     )
@@ -107,7 +110,7 @@ def evaluate_test_set(
     if baseline_spec is not None:
         baseline_dir = run_entry.run_dir / BASELINE_TEST_RESULT_DIR_NAME
         baseline_predictions, baseline_metadata = predict_baseline_test(
-            context, run_entry.run_dir, level_name, test_paths, baseline_spec
+            context, run_entry.run_dir, level_name, test_paths, baseline_spec, load_intensity=load_intensity,
         )
         outputs.append((baseline_dir, "pca_svm", baseline_predictions.tolist(), {"baseline": baseline_metadata}))
 

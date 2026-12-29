@@ -296,16 +296,13 @@ def load_state_payload(path: Path | str) -> dict[str, object] | None:
     return payload if isinstance(payload, dict) else None
 
 
-
-
-
-
 def fingerprint_paths(paths: Iterable[Path], root: Path) -> str:
     """按相对名、大小和 mtime 生成稳定指纹，不读取光谱内容。"""
     digest = hashlib.sha256()
-    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
+    relative_paths = ((path.relative_to(root).as_posix(), path) for path in paths)
+    for name, path in sorted(relative_paths):
         stat = path.stat()
-        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(name.encode("utf-8"))
         digest.update(str(stat.st_size).encode("ascii"))
         digest.update(str(stat.st_mtime_ns).encode("ascii"))
     return digest.hexdigest()

@@ -216,7 +216,7 @@ def _build_train_mean_bank(predictor: Predictor) -> dict[str, np.ndarray]:
     train_dir = selection.dataset_dir / selection.profile.root_train_clean
     if not train_dir.is_dir():
         raise FileNotFoundError(f"训练目录不存在：{train_dir}")
-    values_by_label: dict[str, list[np.ndarray]] = defaultdict(list)
+    paths_by_label: dict[str, list[Path]] = defaultdict(list)
     index = DatasetIndex(
         train_dir,
         hierarchy=resolve_hierarchy_from_meta(predictor.meta),
@@ -224,15 +224,17 @@ def _build_train_mean_bank(predictor: Predictor) -> dict[str, np.ndarray]:
     )
     for sample_index, spectrum_path in enumerate(index.samples):
         label = index.get_level_key(sample_index, predictor.predict_level)
-        if label is None:
-            continue
-        inputs = preprocess_spectrum_path(spectrum_path, preprocessor, predictor.input_config.bad_bands)
-        values_by_label[label].append(inputs[0, 0].cpu().numpy())
-    return {
-        label: np.mean(np.stack(values, axis=0), axis=0)
-        for label, values in values_by_label.items()
-        if values
-    }
+        if label is not None:
+            paths_by_label[label].append(spectrum_path)
+    # CUDA 批量归一化会改变舍入。仍按单谱归一化，每类只回传一次，再按原顺序求均值。
+    means = {}
+    for label, paths in paths_by_label.items():
+        values = [
+            preprocess_spectrum_path(path, preprocessor, predictor.input_config.bad_bands)[0, 0]
+            for path in paths
+        ]
+        means[label] = torch.stack(values).cpu().numpy().mean(axis=0)
+    return means
 
 
 __all__ = ["run_independent_inference"]

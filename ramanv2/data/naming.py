@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -52,6 +53,8 @@ def parse_folder_prefix(name: str, uppercase_enable: bool = False) -> str:
     return prefix.upper() if uppercase_enable else prefix
 
 
+# 每轮 Mixup 和 SupCon 都会重复解析相同路径。结果只取决于名称，不缓存文件内容。
+@lru_cache(maxsize=16384)
 def parse_training_source(path: Path | str, *, fallback_to_parent_enable: bool = True) -> tuple[str, str]:
     """恢复来源和测量编号。目录回退仅用于分组，关闭后未知来源返回空串。"""
     sample = Path(path)
