@@ -17,7 +17,6 @@ SPECIAL_FOLDER_NAMES = PIPELINE_RESERVED_FOLDER_NAMES | NON_TRAINING_FOLDER_NAME
 MANUAL_DELETE_RELATIVE = Path("delete") / "manual"
 FOLDER_DELETE_RELATIVE = Path("delete") / "folder_delete"
 ANALYSIS_DELETE_RELATIVE = Path("analysis_delete")
-EXTRA_MANUAL_DELETE_DIR_NAME = "manual_delete"
 
 CANONICAL_FOLDER_PATTERN = re.compile(r"^([A-Za-z]+)(\d{8})_(\d+)$")
 DATE_PATTERN = re.compile(r"^\d{8}$")
@@ -25,14 +24,24 @@ _TRAIN_SOURCE_PATTERN = re.compile(r"^(([a-z]+)\d{8}(?:_\d+)?)_(.+)$", re.IGNORE
 _MEASUREMENT_PATTERN = re.compile(r"^([a-z]+)(\d+)(?=[_-]|$)", re.IGNORECASE)
 
 
-def is_supplement_source_dir(path: Path) -> bool:
-    """只识别活动补充组，跳过人工移除归档。"""
-    return path.is_dir() and not path.name.startswith(".") and path.name.casefold() != EXTRA_MANUAL_DELETE_DIR_NAME
-
-
 def is_date_name(name: str) -> bool:
     """判断目录名是否为八位日期。"""
     return bool(DATE_PATTERN.fullmatch(str(name)))
+
+
+def is_2019_spectrum(path: Path | str) -> bool:
+    """从 init 来源夹、日期/样本目录或导出谱的来源前缀判断采集年。"""
+    sample = Path(path)
+    folder = sample.parent
+    if folder.name == "shift_data":
+        folder = folder.parent
+    match = CANONICAL_FOLDER_PATTERN.fullmatch(folder.name)
+    if match:
+        return match[2].startswith("2019")
+    if is_date_name(folder.parent.name):
+        return folder.parent.name.startswith("2019")
+    source, _ = parse_training_source(sample, fallback_to_parent_enable=False)
+    return bool(re.match(r"^[a-z]+2019", source))
 
 
 def parse_folder_prefix(name: str, uppercase_enable: bool = False) -> str:

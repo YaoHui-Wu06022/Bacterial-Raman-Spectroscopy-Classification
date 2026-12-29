@@ -352,7 +352,7 @@ def _validate_date_shift_coverage(active: dict[str, set[str]], shift_root: Path,
 
 
 def _merge_date_init_report(previous: dict, update: dict, dates: set[str]) -> dict:
-    """只替换本次日期的统计和分流，保留全量构建的配置和补充数据记录。"""
+    """只替换本次日期的统计和分流，保留全量构建的配置。"""
     merged = dict(previous)
     for key in ("date_status", "date_stats"):
         merged[key] = {**previous.get(key, {}), **update[key]}
@@ -433,7 +433,6 @@ def run_date_dataset_update(
         selected_test_folders={entry["source"] for entry in previous_exports} | new_selected,
         hierarchy=hierarchy, mapping=mapping, progress_callback=progress_callback,
         previous_test_targets={entry["source"]: entry["target"] for entry in previous_exports},
-        protected_init_folders=tuple(report.get("supplement", {}).get("targets", [])),
         record_report=record_report, state_path=state_file,
     )
     state.__dict__.update(working.__dict__)

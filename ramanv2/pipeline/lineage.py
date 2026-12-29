@@ -531,10 +531,7 @@ def load_pipeline_progress(
 
 def sync_pipeline_state_from_lineage(data_root: Path | str, state: PipelineState) -> PipelineState:
     """只从已有走向文件刷新日期摘要，并按磁盘排除已彻底消失的来源。"""
-    cleaning_dates, affine_dates, init_dates = collect_lineage_date_progress(data_root)
-    state.cleaning.completed_date_names = cleaning_dates - state.cleaning.pending_catalog_dates()
-    state.affine_completed_dates = affine_dates
-    state.init_generated_dates = init_dates
+    state.apply_lineage_progress(*collect_lineage_date_progress(data_root))
     return state
 
 
@@ -550,18 +547,40 @@ def collect_lineage_date_progress(data_root: Path | str) -> tuple[set[str], set[
     init_dates: set[str] = set()
     cleaning_dates: set[str] = set()
     for date_name, records in by_date.items():
-        if records and all(is_folder_reviewed(item) for item in records):
-            cleaning_dates.add(date_name)
-        if records and all(isinstance(item.get("affine"), dict) and item["affine"].get("status") == "approved" for item in records):
-            affine_dates.add(date_name)
         output_records = [item for item in records if item.get("folder_status") != "folder_deleted"]
-        if output_records and not any(item.get("init_pending") for item in records) and all(
+        if not output_records:
+            continue
+        if all(is_folder_reviewed(item) for item in records):
+            cleaning_dates.add(date_name)
+        if all(isinstance(item.get("affine"), dict) and item["affine"].get("status") == "approved" for item in records):
+            affine_dates.add(date_name)
+        if not any(item.get("init_pending") for item in records) and all(
             isinstance(item.get("outputs"), dict)
             and (item["outputs"].get("init") or item["outputs"].get("test"))
             for item in output_records
         ):
             init_dates.add(date_name)
     return cleaning_dates, affine_dates, init_dates
+
+
+def retire_unbuilt_dates(root: Path, dates: set[str]) -> set[str]:
+    """撤销无样本、无产物的建集任务，保留逐谱操作历史和指纹。"""
+    payload = load_folder_lineage(root)
+    records = [record for record in payload["folders"].values() if record.get("date") in dates]
+    retired = dates - {
+        record["date"] for record in records
+        if record.get("active_file_count") or any(record.get("outputs", {}).values())
+    }
+    changed = False
+    for record in records:
+        if record["date"] in retired and record.get("init_pending"):
+            record["init_pending"] = False
+            record["updated_at"] = datetime.now(timezone.utc).isoformat()
+            changed = True
+    if changed:
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        write_folder_lineage(root, payload)
+    return retired
 
 
 def has_active_source_folders(data_root: Path | str, date_name: str) -> bool:
@@ -579,13 +598,15 @@ def has_active_source_folders(data_root: Path | str, date_name: str) -> bool:
         return False
 
 
+def remove_source_folder(data_root: Path | str, source_id: str) -> dict[str, object]:
+    """直接归档整夹及已有单谱归档。"""
+    with stage_folder_removal(data_root, source_id) as result:
+        return result
 
 
-def remove_source_folder(
-    data_root: Path | str,
-    source_id: str,
-) -> dict[str, object]:
-    """只归档 cosmic 整夹及其已有单谱归档；失败时恢复文件与走向记录。"""
+@contextmanager
+def stage_folder_removal(data_root: Path | str, source_id: str, *, state_path: Path | str | None = None):
+    """文件移动、走向记录和调用方的清洗状态写入共用一份回滚快照。"""
     root = Path(data_root).resolve()
     parts = str(source_id).replace("\\", "/").split("/")
     if len(parts) != 2:
@@ -600,15 +621,20 @@ def remove_source_folder(
         raise ValueError("归档路径超出 cosmic 目录")
     if archive.exists() and not archive.is_dir():
         raise FileExistsError(f"整夹归档目标不是文件夹：{archive}")
-    if not source.is_dir() and not manual.is_dir():
-        if not archive.is_dir():
-            raise FileNotFoundError(f"源文件夹不存在：{source}")
-        paths = [
-            f"{date_name}/{folder_name}/{path.relative_to(archive).as_posix()}"
-            for path in list_arc_data_paths(archive, recursive=True)
-        ]
-        return {"status": "already_ready", "source_id": source_id, "moved_paths": paths}
-    with preserve_paths([source, manual, archive, lineage_path(root)]):
+    already_archived = not source.is_dir() and not manual.is_dir()
+    if already_archived and not archive.is_dir():
+        raise FileNotFoundError(f"源文件夹不存在：{source}")
+    snapshots = [] if already_archived else [source, manual, archive, lineage_path(root)]
+    if state_path is not None:
+        snapshots.append(Path(state_path))
+    with preserve_paths(snapshots):
+        if already_archived:
+            paths = [
+                f"{date_name}/{folder_name}/{path.relative_to(archive).as_posix()}"
+                for path in list_arc_data_paths(archive, recursive=True)
+            ]
+            yield {"status": "already_ready", "source_id": source_id, "moved_paths": paths}
+            return
         if manual.exists():
             if source.exists():
                 _move_folder_contents(manual, source)
@@ -629,41 +655,27 @@ def remove_source_folder(
         else:
             shutil.move(str(source), str(archive))
         record_folder_move(root, paths)
-    return {"status": "ready", "source_id": source_id, "moved_paths": paths}
+        yield {"status": "ready", "source_id": source_id, "moved_paths": paths}
 
 
-def _move_folder_contents(source_folder: Path, target_folder: Path) -> list[tuple[Path, Path]]:
-    """将源文件夹内容合并到已有目标，并在冲突前完成预检查。"""
+def _move_folder_contents(source_folder: Path, target_folder: Path) -> None:
+    """在整夹快照内合并文件，移动前先检查所有冲突。"""
     source_files = sorted(
         (item for item in source_folder.rglob("*") if item.is_file()),
         key=lambda item: build_natural_key(item.relative_to(source_folder).as_posix()),
     )
-    conflicts = [
-        target_folder / item.relative_to(source_folder)
-        for item in source_files
-        if (target_folder / item.relative_to(source_folder)).exists()
-    ]
+    moves = [(item, target_folder / item.relative_to(source_folder)) for item in source_files]
+    conflicts = [target for _, target in moves if target.exists()]
     if conflicts:
         names = "; ".join(str(path) for path in conflicts[:5])
         if len(conflicts) > 5:
             names += f"；另有 {len(conflicts) - 5} 个冲突"
         raise FileExistsError(f"人工删除目标存在同名文件：{names}")
 
-    moved: list[tuple[Path, Path]] = []
-    try:
-        for source in source_files:
-            target = target_folder / source.relative_to(source_folder)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            moved.append((source, target))
-        shutil.rmtree(source_folder)
-    except Exception:
-        for source, target in reversed(moved):
-            if target.exists() and not source.exists():
-                source.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(target), str(source))
-        raise
-    return moved
+    for source, target in moves:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+    shutil.rmtree(source_folder)
 
 
 __all__ = [
@@ -684,6 +696,8 @@ __all__ = [
     "record_output_path",
     "record_purge",
     "remove_source_folder",
+    "retire_unbuilt_dates",
+    "stage_folder_removal",
     "write_folder_lineage",
     "sync_pipeline_state_from_lineage",
 ]

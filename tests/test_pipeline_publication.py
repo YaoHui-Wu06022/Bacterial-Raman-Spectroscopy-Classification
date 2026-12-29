@@ -1,6 +1,5 @@
 import shutil
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,7 +13,7 @@ from ramanv2.data.datasets import DatasetSpec
 from ramanv2.data.hierarchy_spec import HierarchyLevel, HierarchySpec
 from ramanv2.data.naming import BEAD_FOLDER_NAME
 from ramanv2.common import file_ops
-from ramanv2.pipeline import calibration, cleaning, dataset_sync, db, folder_ingest, lineage, reconcile, supplement
+from ramanv2.pipeline import calibration, cleaning, dataset_sync, db, folder_ingest, init_builder, lineage, reconcile
 from ramanv2.pipeline.cleaning import commit_paths
 from ramanv2.pipeline.folder_ingest import FolderIngestRequest, run_folder_ingest, scan_raw_batches
 from ramanv2.pipeline.lineage import initialize_folder_lineage, record_output_path
@@ -51,20 +50,13 @@ def _fail_after_state_write(path, state):
 
 
 @pytest.fixture
-def init_paths(tmp_path):
-    date = "20240101"
+def init_paths(tmp_path, request):
+    date = getattr(request, "param", "20240101")
     spec = _build_spec(tmp_path, ("A", "B"))
     for root in (spec.cosmic_dir, spec.shift_dir):
         for group in ("A1", "B1"):
             write_arc_data(root / date / group / "cell1.arc_data", AXIS, AXIS)
     write_json(spec.shift_dir / date / "shift" / "affine.json", APPROVED)
-    extra = tmp_path / "extra"
-    write_arc_data(extra / "cell1.arc_data", AXIS, AXIS)
-    plan = supplement.SupplementPlan(
-        groups=(supplement.SupplementGroup("extra", "A", "G", extra, Path("G/A20230101_01"), 1),),
-        errors=(),
-        unbacked_init_folders=(),
-    )
     for root in (spec.init_dir, spec.init_test_dir):
         root.mkdir()
         (root / "previous.txt").write_text(root.name, encoding="utf-8")
@@ -72,17 +64,11 @@ def init_paths(tmp_path):
     state_path = pipeline_state_path_for_spec(spec)
     write_pipeline_state(state_path, state)
     initialize_folder_lineage(spec.cosmic_dir)
-    return spec, state, state_path, plan, [f"{date}/B1"]
-
-
-def run_full_init_fixture(args):
-    spec, state, state_path, plan, selection = args
-    return supplement.run_full_init(spec, state, state_path, None,
-                                    selected_test_folders=selection, plan=plan)
+    return spec, state, state_path, [f"{date}/B1"]
 
 
 def test_cleaning_and_ingest_scope_to_changed_date(init_paths, monkeypatch):
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, _ = init_paths
     date, other_date = "20240101", "20240102"
     for root in (spec.cosmic_dir, spec.shift_dir):
         write_arc_data(root / other_date / "A1" / "cell1.arc_data", AXIS, AXIS)
@@ -131,7 +117,7 @@ def test_cleaning_and_ingest_scope_to_changed_date(init_paths, monkeypatch):
 
 
 def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, monkeypatch):
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, _ = init_paths
     date, key = "20240101", "20240101/A1"
     raw, target = spec.raw_dir / key, spec.cosmic_dir / key
     for i in range(spec.cosmic_removal.min_spectra):
@@ -167,7 +153,7 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
 
 
 def test_identity_requires_current_folder_reviews(init_paths, monkeypatch):
-    spec, state, path, _, _ = init_paths
+    spec, state, path, _ = init_paths
     root, shift, date = spec.cosmic_dir, spec.shift_dir, "20240101"
     report = shift / date / "shift/affine.json"
     original = report.read_bytes()
@@ -194,14 +180,14 @@ def test_identity_requires_current_folder_reviews(init_paths, monkeypatch):
     assert calibration.run_identity_affine(root, [date], shift)[0]["status"] == "error"
     assert not (shift / date / "A2").exists()
     added.unlink()
-    cleaning.reopen_date_review(state.cleaning, date, folders)
+    cleaning.reopen_date_review(state.cleaning, date, folders, selected_names={"B1"})
     write_pipeline_state(path, state)
     assert calibration.rebuild_shift_data(root, shift, [date])[0]["status"] == "error"
     assert report.read_bytes() == original
 
 
 def test_review_and_lineage_commit_together(init_paths, monkeypatch):
-    spec, state, path, _, _ = init_paths
+    spec, state, path, _ = init_paths
     root, date = spec.cosmic_dir, "20240101"
     folders = {f.key: f for f in cleaning.scan_review_folders(root, [date])}
     cleaning.sync_folder_catalog(state.cleaning, list(folders.values()))
@@ -212,13 +198,50 @@ def test_review_and_lineage_commit_together(init_paths, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(db, "_write_folder_index", Mock(side_effect=RuntimeError("index failed")))
         with pytest.raises(RuntimeError, match="index failed"):
-            cleaning.run_reopen_review(root, spec.shift_dir, state, date, {"A1", "B1"})
+            cleaning.run_reopen_review(root, spec.shift_dir, state, date, {"A1", "B1"}, {"A1"})
     assert state.to_payload() == load_pipeline_state(path).to_payload() == before
     assert lineage.load_folder_lineage(root)["folders"][f"{date}/A1"]["reviewed"]
 
 
+def test_reopen_selected_folders():
+    state = PipelineState().cleaning
+    date = "20250101"
+    names = ["A1", "A10", "B1", BEAD_FOLDER_NAME]
+    folders = [cleaning.ReviewFolder(f"{date}/{name}", date, name, ()) for name in names]
+    for folder in folders:
+        cleaning.complete_folder(state, folder, bead_fingerprint="same")
+    for folder in folders[:3]:
+        state.folder_page_indices[folder.key] = 2
+        path = f"{folder.key}/cell.arc_data"
+        state.marked_paths.add(path)
+        state.mark_reasons[path] = {"test"}
+
+    before = state.to_payload()
+    assert not cleaning.reopen_date_review(state, date, folders, selected_names=set())
+    with pytest.raises(ValueError):
+        cleaning.reopen_date_review(state, date, folders, selected_names={"A1", "missing"})
+    assert state.to_payload() == before
+
+    reopened = cleaning.reopen_date_review(
+        state, date, folders, selected_names={"A1", "B1"}, bead_fingerprint="same",
+    )
+    assert reopened == [folders[0], folders[2]]
+    assert state.folder_catalog[date] == set(names)
+    assert date not in state.completed_date_names
+    assert state.completed_folder_keys == {folders[1].key, folders[3].key}
+    assert state.folder_page_indices == {folders[1].key: 2}
+    assert state.marked_paths == {f"{date}/A10/cell.arc_data"}
+    assert state.mark_reasons == {f"{date}/A10/cell.arc_data": {"test"}}
+    for folder in reopened:
+        cleaning.complete_folder(state, folder)
+    assert date in state.completed_date_names
+    assert cleaning.reopen_date_review(
+        state, date, folders, selected_names={"B1"}, bead_fingerprint="changed",
+    ) == folders[2:]
+
+
 def test_bead_review_isolation_and_regeneration(init_paths):
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, _ = init_paths
     date = "20250101"
     bead_key = f"{date}/{BEAD_FOLDER_NAME}"
     sample = FolderIngestRequest(spec, spec.raw_dir / date / "A1", date, "A1", apply=True)
@@ -275,9 +298,126 @@ def test_bead_review_isolation_and_regeneration(init_paths):
     assert f"{date}/A1" in updated.cleaning.completed_folder_keys
 
 
+def test_page_self_check_cache(init_paths, monkeypatch):
+    from ramanv2.ui import page_state
+
+    spec, state, path, _ = init_paths
+    context = SimpleNamespace(data_root=spec.cosmic_dir, state_file=path)
+    clock = Mock(return_value=0.0)
+    scan = Mock(wraps=cleaning.reconcile_cleaning_records)
+    monkeypatch.setattr(page_state.st, "session_state", {})
+    monkeypatch.setattr(page_state, "_cache_version_registry", Mock(return_value={}))
+    monkeypatch.setattr(page_state, "monotonic", clock)
+    monkeypatch.setattr(page_state, "reconcile_cleaning_records", scan)
+
+    _, catalog = page_state.load_checked_page_state(context)
+    assert catalog["20240101"] == {"A1", "B1"}
+    write_arc_data(spec.cosmic_dir / "20240102/A1/one.arc_data", AXIS, AXIS)
+    state.cleaning.current_date_name = "20240101"
+    write_pipeline_state(path, state)
+    clock.return_value = 59.9
+    latest, cached = page_state.load_checked_page_state(context)
+    assert latest.cleaning.current_date_name == "20240101"
+    assert cached == catalog and scan.call_count == 1
+
+    clock.return_value = 60.0
+    assert "20240102" in page_state.load_checked_page_state(context)[1]
+    page_state.invalidate_ui_cache(*page_state.INVALIDATE_CLEANING_DATASET)
+    page_state.load_checked_page_state(context)
+    page_state.invalidate_ui_cache(*page_state.INVALIDATE_ALL)
+    page_state.load_checked_page_state(context)
+    assert scan.call_count == 4
+    other_root = spec.cosmic_dir.parent / "other" / "cosmic_data"
+    other_root.mkdir(parents=True)
+    other = SimpleNamespace(data_root=other_root, state_file=lineage.lineage_path(other_root))
+    assert page_state.load_checked_page_state(other)[1] == {}
+    assert page_state.load_checked_page_state(context)[1]["20240101"] == {"A1", "B1"}
+
+
+def test_reopen_lists_only_pending_spectra(init_paths, monkeypatch):
+    import streamlit as st
+    from ramanv2.ui.page_views.cleaning import _load_current_date
+
+    spec, state, path, _ = init_paths
+    date = "20240101"
+    context = SimpleNamespace(data_root=spec.cosmic_dir, state_file=path)
+    folders = cleaning.scan_review_folders(spec.cosmic_dir, [date])
+    for folder in folders:
+        cleaning.complete_folder(state.cleaning, folder)
+    cleaning.reopen_date_review(state.cleaning, date, folders, selected_names={"B1"})
+    collect = Mock(wraps=cleaning._collect_paths)
+    monkeypatch.setattr(cleaning, "_collect_paths", collect)
+    monkeypatch.setattr(st, "session_state", {})
+    catalog = _load_current_date(context, state, date, {"A1", "B1"})
+    assert list(catalog) == [f"{date}/B1"]
+    collect.assert_called_once_with(spec.cosmic_dir, spec.cosmic_dir / date / "B1")
+    assert state.cleaning.folder_catalog[date] == {"A1", "B1"}
+
+
+def test_rescan_retired_dates_and_empty_shift_dirs(tmp_path):
+    spec = _build_spec(tmp_path, ["A"])
+    root, shift = spec.cosmic_dir, spec.shift_dir
+    removed, archived, live, built = ("20240101", "20240102", "20240103", "20240104")
+    state = PipelineState()
+    write_arc_data(root / archived / "A1/one.arc_data", AXIS, AXIS)
+    write_arc_data(root / live / "A1/one.arc_data", AXIS, AXIS)
+    initialize_folder_lineage(root)
+    lineage.remove_source_folder(root, f"{archived}/A1")
+    for date in (removed, archived):
+        bead = root / date / BEAD_FOLDER_NAME / "b.arc_data"
+        write_arc_data(bead, AXIS, AXIS)
+        key = f"{date}/{BEAD_FOLDER_NAME}"
+        state.cleaning.folder_catalog[date] = {BEAD_FOLDER_NAME}
+        state.cleaning.completed_folder_keys.add(key)
+        state.cleaning.bead_review_fingerprints[date] = cleaning.compute_bead_fingerprint(root, date)
+    shutil.rmtree(root / removed)
+    state.cleaning.current_date_name = removed
+    state.cleaning.current_folder_key = f"{removed}/{BEAD_FOLDER_NAME}"
+    state.cleaning.folder_catalog[live] = {"A1", "gone"}
+    state.cleaning.completed_folder_keys.update({f"{live}/A1", f"{live}/gone"})
+    state.affine_completed_dates.update({removed, live})
+    (root / archived / "empty").mkdir()
+    export = "20240105"
+    state.dataset_builds["full_init"] = {
+        "pending_dates": [archived, built, live, export], "source_dates": [built], "status": "pending",
+        "test_exports": [{"source": f"{export}/A1"}],
+    }
+    for date in (live, removed):
+        (shift / date / "shift").mkdir(parents=True)
+    (shift / live / "gone").mkdir()
+    write_arc_data(shift / live / "A1/one.arc_data", AXIS, AXIS)
+    write_json(shift / built / "shift/affine.json", APPROVED)
+
+    assert cleaning.reconcile_cleaning_records(root, state)
+    assert not cleaning.reconcile_cleaning_records(root, state)
+    assert state.cleaning.current_date_name is state.cleaning.current_folder_key is None
+    assert state.cleaning.completed_folder_keys == {f"{live}/A1", f"{archived}/{BEAD_FOLDER_NAME}"}
+    assert set(state.cleaning.bead_review_fingerprints) == {archived}
+    assert state.cleaning.completed_date_names == {live}
+    write_arc_data(root / live / "A2/two.arc_data", AXIS, AXIS)
+    assert cleaning.reconcile_cleaning_records(root, state)
+    assert live not in state.cleaning.completed_date_names
+    assert state.cleaning.folder_catalog[live] == {"A1", "A2"}
+    assert f"{live}/A1" in state.cleaning.completed_folder_keys
+    assert not cleaning.reconcile_cleaning_records(root, state)
+    assert state.affine_completed_dates == {live}
+    assert set(state.dataset_builds["full_init"]["pending_dates"]) == {live, built, export}
+    assert not (shift / removed).exists() and not (shift / live / "gone").exists()
+    assert not (shift / live / "shift").exists()
+    assert (shift / live / "A1/one.arc_data").is_file()
+    assert bead.is_file() and (shift / built / "shift/affine.json").is_file()
+    record = lineage.load_folder_lineage(root)["folders"][f"{archived}/A1"]
+    assert record["deleted_file_count"] == 1 and not record["init_pending"]
+    assert archived not in lineage.collect_lineage_date_progress(root)[0]
+    write_arc_data(root / archived / "A2/two.arc_data", AXIS, AXIS)
+    assert [f.key for f in cleaning.scan_review_folders(
+        root, [archived], state.cleaning.folder_catalog, state.cleaning.completed_folder_keys,
+    )] == [f"{archived}/A2"]
+
+
 @pytest.mark.parametrize("action", ["rescan", "rebuild", "purge"])
 def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action):
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, _ = init_paths
     date = "20240101"
     root, shift = spec.cosmic_dir, spec.shift_dir
     key = f"{date}/{BEAD_FOLDER_NAME}"
@@ -319,7 +459,7 @@ def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action
 
 
 def test_cleaning_snapshots_only_selected_spectra_and_rolls_back(init_paths, monkeypatch):
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, _ = init_paths
     relative = "20240101/A1/cell1.arc_data"
     source = spec.cosmic_dir / relative
     data = source.read_bytes()
@@ -344,14 +484,40 @@ def test_cleaning_snapshots_only_selected_spectra_and_rolls_back(init_paths, mon
     assert (archive / relative).read_bytes() == data
 
 
+def test_folder_removal_snapshots_once_and_rolls_back(init_paths, monkeypatch):
+    spec, state, state_path, _ = init_paths
+    root = spec.cosmic_dir
+    folder = cleaning.ReviewFolder("20240101/A1", "20240101", "A1", ())
+    source = root / folder.key
+    manual = root / "delete/manual" / folder.key
+    archive = root / "delete/folder_delete" / folder.key
+    write_arc_data(manual / "cell2.arc_data", AXIS, AXIS)
+    originals = {p: p.read_bytes() for p in (source / "cell1.arc_data", manual / "cell2.arc_data", state_path)}
+    before = state.to_payload()
+    copytree = Mock(wraps=shutil.copytree)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "copytree", copytree)
+        patch.setattr(cleaning, "write_pipeline_state", _fail_after_state_write)
+        with pytest.raises(RuntimeError, match="forced failure"):
+            cleaning.commit_folder_items(root, state, state_path, folder)
+    assert state.to_payload() == before and not archive.exists()
+    assert all(path.read_bytes() == content for path, content in originals.items())
+    assert copytree.call_count == 2  # 活动夹与人工移除夹各一次
+
+    result = cleaning.commit_folder_items(root, state, state_path, folder)
+    assert len(result.moved_paths) == 2 and not source.exists() and not manual.exists()
+    assert {p.name for p in archive.iterdir()} == {"cell1.arc_data", "cell2.arc_data"}
+    assert load_pipeline_state(state_path).dataset_builds["full_init"]["pending_dates"] == [folder.date_name]
+
+
 def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypatch):
-    spec, state, path, _, selection = init_paths
+    spec, state, path, selection = init_paths
     source, = selection
     date = source.split("/")[0]
-    report = run_full_init_fixture(init_paths)
-    assert report["count"]["file_count"] == 2
-    assert report["init_output_files"] == 2
-    assert report["supplement"]["file_count"] == report["test_files"] == 1
+    write_arc_data(spec.dataset_dir / "unrelated/A1/cell1.arc_data", AXIS, AXIS)
+    report = init_builder.run_full_init(spec, state, path, None, selected_test_folders=selection)
+    assert report["count"]["file_count"] == report["init_output_files"] == 1
+    assert report["test_files"] == 1
     assert load_pipeline_state(path).dataset_builds["full_init"] == report
     write_arc_data(spec.cosmic_dir / source / "cell2.arc_data", AXIS, AXIS)
     mapping = _build_mapping("B")
@@ -382,21 +548,21 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
     report = state.dataset_builds["full_init"]
     assert report["test_files"] == report["date_stats"][date]["test_files"] == 0
     assert report["selected_test_folders"] == []
-    assert report["init_output_files"] == report["count"]["file_count"] == 4
+    assert report["init_output_files"] == report["count"]["file_count"] == 3
     dataset_sync.run_init_to_test(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
     report = load_pipeline_state(path).dataset_builds["full_init"]
     assert report["selected_test_folders"] == selection
     assert report["test_files"] == report["date_stats"][date]["test_files"] == 2
-    assert report["init_output_files"] == 2
+    assert report["init_output_files"] == 1
 
 
 def test_full_init_failure_keeps_previous_directories_and_database(init_paths, monkeypatch):
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, selection = init_paths
     original_database = state_path.read_bytes()
 
-    monkeypatch.setattr(supplement, "write_pipeline_state", _fail_after_state_write)
+    monkeypatch.setattr(init_builder, "write_pipeline_state", _fail_after_state_write)
     with pytest.raises(RuntimeError, match="forced failure"):
-        run_full_init_fixture(init_paths)
+        init_builder.run_full_init(spec, state, state_path, None, selected_test_folders=selection)
     assert (spec.init_dir / "previous.txt").read_text(encoding="utf-8") == "init"
     assert (spec.init_test_dir / "previous.txt").read_text(encoding="utf-8") == "init_test"
     assert state_path.read_bytes() == original_database
@@ -404,52 +570,22 @@ def test_full_init_failure_keeps_previous_directories_and_database(init_paths, m
     assert not list(spec.dataset_dir.glob(".*.tmp"))
 
 
-def test_optional_supplement_discovery_default_skip_and_conflict_guard(init_paths):
-    spec, state, state_path, plan, selection = init_paths
-    mapping = _build_mapping("A", "B")
-    custom_root = spec.dataset_dir / "custom_batch"
-    write_arc_data(custom_root / "A20230101_02" / "cell1.arc_data", AXIS, AXIS)
-    (spec.dataset_dir / ".hidden_dir").mkdir()
-    (spec.dataset_dir / "fig_train").mkdir()
-
-    # 仅列出非保留且非隐藏的子目录，不写死补充目录名称。
-    assert supplement.list_supplement_candidate_dirs(spec.dataset_dir) == (custom_root.resolve(),)
-
-    # 补充目录不得与独立测试组同名，冲突时保留原产物与状态。
-    group = "B20240101_01"
-    duplicate = custom_root / group / "cell1.arc_data"
-    duplicate.parent.mkdir(parents=True)
-    duplicate.write_bytes((spec.shift_dir / selection[0] / duplicate.name).read_bytes())
-    conflicting = replace(plan, groups=(supplement.SupplementGroup(group, "B", "G", duplicate.parent, Path("G") / group, 1),))
-    original_db = state_path.read_bytes()
-    with pytest.raises(ValueError, match=f"init_test.*{group}"):
-        supplement.run_full_init(spec, state, state_path, None, selected_test_folders=selection, plan=conflicting)
-    assert (spec.init_dir / "previous.txt").is_file() and state_path.read_bytes() == original_db
-    shutil.rmtree(duplicate.parent)
-
-    report_with = supplement.run_full_init(
-        spec, state, state_path, mapping, selected_test_folders=selection, supplement_roots=[custom_root],
-    )
-    published = spec.init_dir / "G" / "A20230101_02"
-    assert (published / "cell1.arc_data").is_file()
-    assert report_with["supplement"]["folder_count"] == report_with["supplement"]["file_count"] == 1
-    assert report_with["count"]["file_count"] == 2
-
-    report_default = supplement.run_full_init(
-        spec, state, state_path, mapping, selected_test_folders=selection,
-    )
-    assert not published.exists()
-    assert report_default["supplement"] == {"status": "ready", "folder_count": 0, "file_count": 0, "targets": []}
-    assert report_default["count"]["file_count"] == report_default["test_files"] == 1
+def test_default_test_sources_only_use_available_folders():
+    candidates = [f"2024010{i}/A1" for i in range(1, 6)] + ["20240101/B1"]
+    assert init_builder.resolve_default_test_sources(None, candidates) == ["20240103/A1"]
+    assert init_builder.resolve_default_test_sources((), candidates) == []
+    assert init_builder.resolve_default_test_sources(("20240101/B1", "20240102/B1"), candidates) == ["20240101/B1"]
 
 
+
+@pytest.mark.parametrize("init_paths", ["20190101"], indirect=True)
 def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatch):
     from ramanv2.data import heterogeneity
-    from ramanv2.pipeline.anomaly_removal import execute_analysis_removal
+    from ramanv2.pipeline.anomaly_removal import build_removal_targets, execute_analysis_removal
 
-    spec, state, state_path, _, _ = init_paths
+    spec, state, state_path, _ = init_paths
     mapping = _build_mapping("A", "B")
-    key = "20240101/A1"
+    key = "20190101/A1"
     names = [f"cell{i // 2 + 2}_Area01_{i % 2:03}.arc_data" for i in range(20)]
     for root in (spec.cosmic_dir, spec.shift_dir):
         for name in names:
@@ -457,21 +593,26 @@ def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatc
     axis = heterogeneity.expected_wavenumbers(heterogeneity.INPUT_CONFIG)
     base = np.sin(axis / 15) + np.cos(axis / 25)
     bump = 3.6 * np.exp(-0.5 * ((axis - 755) / 6) ** 2)
-    preprocess = Mock(side_effect=lambda p, cfg: base + bump if p.name == names[0] else base.copy())
+    preprocess = Mock(side_effect=lambda p, cfg, **kw: base + bump if p.name == names[0] else base.copy())
     monkeypatch.setattr(heterogeneity, "preprocess_sample", preprocess)
 
     def scan():
-        return heterogeneity.analyze_library(spec.shift_dir, None, mapping, cosmic_folder_keys={key})
+        return heterogeneity.analyze_library(spec.shift_dir, mapping, cosmic_folder_keys={key})
 
     report = scan()
     assert report.scanned_samples == 21 and report.folders[0].auto_candidate_count == 1
-    (spec.shift_dir / key / names[1]).write_text("1 200", encoding="utf-8")
     selected = [f"{key}/{names[0]}"]
-    args = spec.cosmic_dir, spec.shift_dir, None, state, state_path
+    write_arc_data(spec.shift_dir / "20190101/B1/cell2.arc_data", AXIS, AXIS)
+    with pytest.raises(ValueError, match="重新分析"):
+        build_removal_targets(spec.cosmic_dir, spec.shift_dir, report, selected)
+    report = scan()
+    calls = preprocess.call_count
+    (spec.shift_dir / key / names[1]).write_text("1 200", encoding="utf-8")
+    args = spec.cosmic_dir, spec.shift_dir, state, state_path
     with pytest.raises(ValueError, match="重新分析"):
         execute_analysis_removal(*args, report, selected)
     refreshed = scan()
-    assert preprocess.call_count == 22
+    assert preprocess.call_count == calls + 1
     result = execute_analysis_removal(*args, refreshed, selected)
     assert result["shift_removed_count"] == 1
     archive = spec.dataset_dir / "analysis_delete" / selected[0]
@@ -498,7 +639,7 @@ def test_source_suffix_numbering_stays_stable_after_deleting_01(tmp_path):
     initialize_folder_lineage(spec.cosmic_dir)
 
     def rebuild():
-        supplement.run_full_init(spec, state, state_path, mapping, selected_test_folders=[])
+        init_builder.run_full_init(spec, state, state_path, mapping, selected_test_folders=[])
 
     first, second, other = [spec.init_dir / "G" / name for name in ("A20240101_01", "A20240101_02", "A20240102_01")]
     rebuild()

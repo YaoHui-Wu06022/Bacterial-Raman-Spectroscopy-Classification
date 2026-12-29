@@ -129,7 +129,7 @@ def test_archive_checks_cached_spectra_by_path_not_row_number(tmp_path):
     for i in range(2):
         write_arc_data(root / "A" / f"cell{i}.arc_data", [400, 1100, 1800], [i, 2, 3])
     dataset = DatasetIndex(root, HierarchySpec.flat())
-    config = build_config({"target_points": 3})
+    config = build_config({"cut_min": 400, "cut_max": 1800, "target_points": 3})
     context = open_experiment_context(tmp_path / "run", config)
     save_or_validate_train_archive(context, dataset, [1, 0], config.input)
     save_or_validate_train_archive(context, dataset, [0, 1], config.input)

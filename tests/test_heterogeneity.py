@@ -17,10 +17,10 @@ def _analyze(tmp_path, anomalies, *, paired=True):
         f"cell{i // 2}_Area01_{i % 2:03}_cos.arc_data" if paired else f"spectrum{i}.arc_data"
         for i in range(len(spectra))
     )
-    folder = heterogeneity.AnalysisFolder("20240101/A01", "20240101", "A01", "cosmic", tmp_path, "A", "G", names)
+    folder = heterogeneity.AnalysisFolder("20240101/A01", "20240101", "A01", tmp_path, "A", "G", names)
     samples = [
         heterogeneity.SampleReport(f"{folder.folder_key}/{name}", folder.folder_key,
-                                   folder.date_name, "A01", "cosmic", "A", "G", name, values)
+                                   folder.date_name, "A01", "A", "G", name, values)
         for name, values in zip(names, spectra)
     ]
     return heterogeneity._analyze_folder_structure(folder, samples, axis, ((0, len(axis)),))

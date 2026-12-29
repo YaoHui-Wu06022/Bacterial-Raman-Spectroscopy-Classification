@@ -16,7 +16,6 @@ from ramanv2.pipeline.calibration import (
     run_date_rebuild,
     run_identity_affine,
 )
-from ramanv2.pipeline.cleaning import reconcile_cleaning_records, scan_review_folder_names
 from ramanv2.pipeline.lineage import has_active_source_folders, lineage_path, load_folder_lineage
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.read_cache import cached_calibration_reports, render_cached_image
@@ -25,7 +24,7 @@ from ramanv2.ui.page_state import (
     INVALIDATE_CLEANING_AFFINE_DATASET,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
-    load_page_state,
+    load_checked_page_state,
     render_action_error,
     render_flash,
     set_flash,
@@ -439,13 +438,10 @@ def _render_identity_affine_page(context: PageContext, state, reviewed_dates: se
 
 
 def render_affine_calibration_page(context: PageContext) -> None:
-    state = load_page_state(context)
-    if reconcile_cleaning_records(context.data_root, state):
-        write_page_state(context, state)
+    state, catalog = load_checked_page_state(context)
     reviewed_dates = {
-        date for date in state.cleaning.completed_date_names
-        if has_active_source_folders(context.data_root, date)
-        and state.cleaning.is_reviewed_date(date, scan_review_folder_names(context.data_root / date))
+        date for date, names in catalog.items()
+        if names - {BEAD_FOLDER_NAME} and state.cleaning.is_reviewed_date(date, names)
     }
     has_bead = any(
         has_arc_data(date_dir / BEAD_FOLDER_NAME, recursive=True)

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ramanv2.core.config import DataBuildConfig, InputConfig
-from ramanv2.spectra.axis import build_wn_ref
+from ramanv2.core.config import DEFAULT_BUILD_CONFIG, DataBuildConfig, InputConfig
+from ramanv2.spectra.axis import build_wn_ref, resolve_baseline_fit_range
 from ramanv2.spectra.bad_bands import build_valid_mask, contiguous_valid_slices
 
 
@@ -63,21 +63,33 @@ def build_input_spec(input_config: InputConfig) -> InputSpec:
     )
 
 
-def build_preprocess_kwargs(
-    input_config: InputConfig,
-    build_config: DataBuildConfig,
-    reference_axis,
-) -> dict:
-    """构造 preprocess_single_spectrum 的统一参数，避免各入口漏配字段。"""
+def build_baseline_kwargs(input_config: InputConfig, build_config: DataBuildConfig) -> dict:
+    """训练、推理和单谱预览使用相同的拟合窗及坏段。"""
+    fit_min, fit_max = resolve_baseline_fit_range(
+        input_config.cut_min, input_config.cut_max, build_config.baseline_fit_min, build_config.baseline_fit_max,
+    )
     return {
-        "cut_min": input_config.cut_min,
-        "cut_max": input_config.cut_max,
-        "reference_wavenumbers": reference_axis,
         "bad_bands": input_config.bad_bands,
         "baseline_lam": build_config.baseline_lam,
         "baseline_asls_p": build_config.baseline_asls_p,
         "baseline_max_iter": build_config.baseline_max_iter,
-        "baseline_fit_min": build_config.baseline_fit_min,
-        "baseline_fit_max": build_config.baseline_fit_max,
+        "baseline_fit_min": fit_min,
+        "baseline_fit_max": fit_max,
         "baseline_method": build_config.baseline_method,
+    }
+
+
+def build_preprocess_kwargs(
+    input_config: InputConfig,
+    build_config: DataBuildConfig = DEFAULT_BUILD_CONFIG,
+    reference_axis=None,
+) -> dict:
+    """默认按输入规格生成完整参考轴，独测构建可复用训练时的参考轴。"""
+    if reference_axis is None:
+        reference_axis = build_wn_ref(input_config.cut_min, input_config.cut_max, int(input_config.target_points))
+    return {
+        "cut_min": input_config.cut_min,
+        "cut_max": input_config.cut_max,
+        "reference_wavenumbers": reference_axis,
+        **build_baseline_kwargs(input_config, build_config),
     }

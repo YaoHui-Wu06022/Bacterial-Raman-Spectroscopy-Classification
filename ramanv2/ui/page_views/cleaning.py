@@ -20,13 +20,9 @@ from ramanv2.pipeline.cleaning import (
     commit_folder_items,
     commit_folder_review,
     commit_paths,
-    discard_removed_folder,
     mark_paths,
     refresh_completed_dates,
-    reconcile_cleaning_records,
     run_reopen_review,
-    scan_date_names,
-    scan_review_folder_names,
     scan_review_folders,
     sync_folder_catalog,
     sync_legacy_approved_bead,
@@ -58,6 +54,7 @@ from ramanv2.ui.page_state import (
     INVALIDATE_SPECTRA,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
+    load_checked_page_state,
     load_page_review_state,
     load_page_state,
     render_action_error,
@@ -85,23 +82,22 @@ def _load_current_date(
 ) -> dict[str, ReviewFolder]:
     cached = st.session_state.get(DATE_CACHE_KEY)
     cached_date = st.session_state.get(DATE_CACHE_NAME_KEY)
-    revision = (str(context.data_root), date_name, frozenset(physical_names), ui_cache_version("cleaning"))
+    cleaning = state.cleaning
+    known = cleaning.folder_catalog.get(date_name, set())
+    completed = {f"{date_name}/{name}" for name in known} & cleaning.completed_folder_keys
+    revision = (context.data_root, date_name, frozenset(physical_names), completed, ui_cache_version("cleaning"))
     if cached_date == revision and isinstance(cached, dict):
         return cached
-    folders = scan_review_folders(
-        context.data_root,
-        [date_name],
-        state.cleaning.folder_catalog,
-        set(),
-    )
-    before = {key: set(value) for key, value in state.cleaning.folder_catalog.items()}
     legacy_bead_synced = (
         BEAD_FOLDER_NAME in physical_names
-        and sync_legacy_approved_bead(context.data_root, context.shift_root, state.cleaning, date_name)
+        and sync_legacy_approved_bead(context.data_root, context.shift_root, cleaning, date_name)
     )
-    sync_folder_catalog(state.cleaning, folders)
-    refresh_completed_dates(state.cleaning)
-    if legacy_bead_synced or state.cleaning.folder_catalog != before:
+    # 复审少数文件夹时，已完成夹只参与进度统计，不再枚举其中的光谱。
+    before = len(known)
+    folders = scan_review_folders(context.data_root, [date_name], cleaning.folder_catalog, completed)
+    sync_folder_catalog(cleaning, folders)
+    refresh_completed_dates(cleaning)
+    if legacy_bead_synced or len(cleaning.folder_catalog.get(date_name, ())) != before:
         write_page_state(context, state)
     catalog = {folder.key: folder for folder in folders}
     st.session_state[DATE_CACHE_KEY] = catalog
@@ -152,7 +148,7 @@ def _render_reopen_section(
     dates: list[str],
     physical_catalog: dict[str, set[str]],
 ) -> None:
-    """让已完成日期的普通样本重新进入审核队列；小球数据未变化时保留审核状态。"""
+    """按日期选择要重新审核的普通样本文件夹。"""
     completed = [
         name
         for name in dates
@@ -162,26 +158,44 @@ def _render_reopen_section(
     if not completed:
         return
     with st.expander("重新审核已完成日期", expanded=False):
-        st.caption("重置所选日期普通样本的审核状态；小球数据未变化时保留已审核状态")
+        st.caption("只重置选中的普通样本文件夹。小球数据未变化时保留审核状态。")
         selected = st.selectbox("选择日期", completed, key="cleaning_reopen_date")
-        if st.button("重新审核该日期", key="cleaning_reopen_confirm", width="stretch"):
+        names = sorted(physical_catalog[selected] - {BEAD_FOLDER_NAME}, key=build_natural_key)
+        selection_key = f"cleaning_reopen_folders:{context.dataset_id}:{selected}"
+        picker, select_all, clear = st.columns([5, 1, 1], vertical_alignment="bottom")
+        if select_all.button("全选", key="cleaning_reopen_all", width="stretch"):
+            st.session_state[selection_key] = names
+        if clear.button("清空", key="cleaning_reopen_clear", width="stretch"):
+            st.session_state[selection_key] = []
+        chosen = set(picker.multiselect(
+            "选择普通样本文件夹", names, placeholder="输入文件夹名搜索，可多选", key=selection_key,
+        ))
+        if st.button(
+            f"重新审核所选文件夹（{len(chosen)}/{len(names)}）",
+            key="cleaning_reopen_confirm", width="stretch", disabled=not chosen,
+        ):
             try:
                 reopened = run_reopen_review(
-                    context.data_root, context.shift_root, state, selected, physical_catalog[selected],
+                    context.data_root, context.shift_root, state, selected, physical_catalog[selected], chosen,
                 )
             except UI_ACTION_ERRORS as error:
                 render_action_error("重新审核", error)
                 return
             if not reopened:
+                st.session_state.pop(selection_key, None)
                 invalidate_ui_cache(*INVALIDATE_CLEANING)
                 set_flash("cleaning", "文件夹列表已变化，请重新选择。", kind="warning")
                 st.rerun()
+            for folder in reopened:
+                st.session_state.pop(f"cleaning_page_index:{folder.key}", None)
+            st.session_state.pop("cleaning_grid_state", None)
             _clear_date_cache()
             invalidate_ui_cache(*INVALIDATE_CLEANING)
-            if BEAD_FOLDER_NAME in physical_catalog[selected] and f"{selected}/{BEAD_FOLDER_NAME}" in state.cleaning.completed_folder_keys:
-                set_flash("cleaning", f"{selected} 的普通样本已重新进入审核队列（保留小球审核状态）")
-            else:
-                set_flash("cleaning", f"{selected} 已重新进入审核队列")
+            message = f"{selected} 已将 {len(chosen)} 个普通样本文件夹加入复审队列"
+            if BEAD_FOLDER_NAME in physical_catalog[selected]:
+                bead_done = f"{selected}/{BEAD_FOLDER_NAME}" in state.cleaning.completed_folder_keys
+                message += "（保留小球审核状态）" if bead_done else "（小球需复审）"
+            set_flash("cleaning", message)
             st.rerun()
 
 
@@ -513,7 +527,7 @@ def _save_restore_selection(grid_key: str, page_paths: set[str]) -> None:
 
 
 ANALYSIS_EDITOR_KEY = "analysis_removal_editor"
-ANALYSIS_REPORT_KEY = "analysis_removal_report_v3"
+ANALYSIS_REPORT_KEY = "analysis_removal_report_v4"
 
 
 def _clear_analysis_editor_state() -> None:
@@ -533,7 +547,6 @@ def _run_analysis_removal_analysis(context: PageContext, mapping, gate) -> None:
             progress = st.progress(0.0, text="扫描来源文件夹")
             report = analyze_library(
                 context.shift_root,
-                None,
                 mapping,
                 cosmic_folder_keys=set(gate.cosmic_folder_keys),
                 progress_callback=update,
@@ -581,12 +594,8 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
     gate = check_analysis_gate(
         context.data_root,
         context.shift_root,
-        None,
-        context.init_root,
-        mapping,
         state.cleaning.folder_catalog,
         state.cleaning.completed_folder_keys,
-        hierarchy=context.hierarchy,
     )
     report = st.session_state.get(ANALYSIS_REPORT_KEY)
     if not isinstance(report, HeterogeneityReport):
@@ -646,7 +655,6 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                 "folder_key",
                 "label",
                 "genus",
-                "source_kind",
                 "n_samples",
                 "minority_count",
                 "minority_fraction",
@@ -710,13 +718,7 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
             image = BytesIO()
             plot_analysis_evidence(report.folders_by_key[sample.folder_key], sample, image, report.feature_axis)
             st.image(image.getvalue(), width="stretch")
-        selected_frame = sample_frame[sample_frame["sample_id"].isin(selected_ids)]
-        cosmic_count = int((selected_frame["source_kind"] == "cosmic").sum())
-        extra_count = int((selected_frame["source_kind"] == "extra").sum())
-        st.caption(
-            f"已选 {len(selected_ids)} 条（cosmic {cosmic_count}，extra {extra_count}）；"
-            "init 只标记待重建"
-        )
+        st.caption(f"已选 {len(selected_ids)} 条光谱，剔除后 init 待重建")
         if st.button("重置为自动候选", key="analysis_reset_selection"):
             st.session_state.pop(editor_key, None)
             st.rerun()
@@ -741,7 +743,6 @@ def _render_analysis_removal_section(context: PageContext, state: PipelineState)
                     result = execute_analysis_removal(
                         context.data_root,
                         context.shift_root,
-                        None,
                         state,
                         context.state_file,
                         report,
@@ -783,29 +784,21 @@ def render_cleaning_page(context: PageContext) -> None:
     if not context.data_root.is_dir():
         st.info("cosmic_data 不存在：请先到「宇宙射线去除」生成")
         return
-    try:
-        physical_catalog = {
-            date: scan_review_folder_names(context.data_root / date) for date in scan_date_names(context.data_root)
-        }
-    except FileNotFoundError as error:
-        st.error(str(error))
-        return
-    state = load_page_state(context)
-    if reconcile_cleaning_records(context.data_root, state, physical_catalog=physical_catalog):
-        _clear_date_cache()
-        write_page_state(context, state)
-    dates = [name for name, folders in physical_catalog.items() if folders]
-
     if st.button("重新扫描", key="cleaning_rescan"):
         _clear_date_cache()
         invalidate_ui_cache(*INVALIDATE_ALL)
-        st.rerun()
+    try:
+        state, physical_catalog = load_checked_page_state(context)
+    except FileNotFoundError as error:
+        st.error(str(error))
+        return
+    dates = [name for name, folders in physical_catalog.items() if folders - {BEAD_FOLDER_NAME}]
     # 临时提示与复审入口占同一个固定位置，避免整页刷新后网格和恢复区的位置偏移。
     with st.container():
         render_flash("cleaning")
         _render_reopen_section(context, state, dates, physical_catalog)
     if not dates:
-        st.warning("dataset/cosmic_data 下没有找到日期目录")
+        st.warning("cosmic_data 下没有包含普通样本的日期")
         _render_auxiliary_sections(context, state, physical_catalog)
         return
 
@@ -831,15 +824,14 @@ def render_cleaning_page(context: PageContext) -> None:
         refresh_completed_dates(state.cleaning)
         advance_review(state.cleaning, dates)
         _clear_date_cache()
+        invalidate_ui_cache(*INVALIDATE_CLEANING)
         write_page_state(context, state)
         st.rerun()
 
-    folder_keys = {folder.key for folder in folders}
-    if state.cleaning.current_folder_key not in folder_keys:
-        state.cleaning.current_folder_key = folders[0].key
+    current_folder = next((f for f in folders if f.key == state.cleaning.current_folder_key), folders[0])
+    if state.cleaning.current_folder_key != current_folder.key:
+        state.cleaning.current_folder_key = current_folder.key
         write_page_state(context, state)
-    current_index = next(index for index, folder in enumerate(folders) if folder.key == state.cleaning.current_folder_key)
-    current_folder = folders[current_index]
     _render_current_folder(context, dates, catalog, current_folder)
     _render_auxiliary_sections(context, state, physical_catalog)
     st.caption("完成文件夹审核后可进行全库异常剔除")
@@ -869,8 +861,9 @@ def _render_current_folder(
     )
     st.session_state[page_key] = page_index
     current_pending = state.cleaning.marked_paths.intersection(current_folder.relative_paths)
-    date_total = len(catalog)
-    date_done = sum(key in state.cleaning.completed_folder_keys for key in catalog)
+    date_folders = state.cleaning.folder_catalog[current_date]
+    date_total = len(date_folders)
+    date_done = sum(f"{current_date}/{name}" in state.cleaning.completed_folder_keys for name in date_folders)
 
     st.caption(
         f"当前日期 {current_date} · 当前文件夹 {current_folder.folder_name} · 点击光谱卡片切换移除状态"
@@ -931,21 +924,14 @@ def _render_current_folder(
             st.rerun()
         def remove_current_folder() -> None:
             state = load_page_state(context)
-            result = commit_folder_items(context.data_root, state, context.state_file, current_folder)
-            if result.missing_paths:
-                st.warning(f"有 {len(result.missing_paths)} 条文件不存在，当前夹暂未完成")
-            else:
-                catalog.pop(current_folder.key, None)
-                discard_removed_folder(state.cleaning, current_folder)
-                advance_review(state.cleaning, dates, catalog)
-                _clear_date_cache()
-                invalidate_ui_cache(*INVALIDATE_CLEANING_DATASET)
-                set_flash(
-                    "cleaning",
-                    f"已整夹删除 {current_folder.folder_name}，init 待重建",
-                )
-                write_page_state(context, state)
-                st.rerun()
+            commit_folder_items(context.data_root, state, context.state_file, current_folder)
+            catalog.pop(current_folder.key, None)
+            advance_review(state.cleaning, dates, catalog)
+            _clear_date_cache()
+            invalidate_ui_cache(*INVALIDATE_CLEANING_DATASET)
+            set_flash("cleaning", f"已整夹删除 {current_folder.folder_name}，init 待重建")
+            write_page_state(context, state)
+            st.rerun()
 
         if st.button("文件夹移除", width="stretch"):
             _confirm_folder_removal(current_folder.key, remove_current_folder)

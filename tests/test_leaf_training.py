@@ -51,7 +51,8 @@ def test_dual_view_leaf_training_resumes_and_publishes_results(tmp_path, monkeyp
             write_arc_data(train_dir / folder / f"cell{cell}.arc_data", axis, waveform)
     config = build_config({
         "dataset_id": dataset_id, "profile_id": dataset_id, "label_schema": selection.hierarchy.label_schema,
-        "target_points": len(axis), "dual_view_use": True, "se_use": True,
+        "cut_min": float(axis[0]), "cut_max": float(axis[-1]), "target_points": len(axis),
+        "dual_view_use": True, "se_use": True,
         "backbone_type": "cnn", "encoder_type": "none", "pooling_type": "stat",
         "epochs": 2, "batch_size": 4, "parent_loss_weight": 0.2,
         "train_loader_num_workers": 0, "val_loader_num_workers": 0,

@@ -3,8 +3,9 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from ramanv2.core.config import DEFAULT_BUILD_CONFIG
-from ramanv2.core.input_spec import InputSpec
+from ramanv2.analysis.spectrum_viewer import prepare_single_spectrum
+from ramanv2.core.config import DEFAULT_BUILD_CONFIG, InputConfig
+from ramanv2.core.input_spec import InputSpec, build_preprocess_kwargs
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.evaluation import pca_svm
 from ramanv2.spectra import preprocess
@@ -81,6 +82,34 @@ def test_cosmic_wide_runs_preserve_real_peaks_and_reject_dirty_anchors():
     assert result.stats[1].guard_repaired_points == 16
     assert result.stats[3].residual_ranges == ((0, 11),)
     assert not result.stats[4].residual_ranges
+
+
+def test_baseline_fit_follows_both_cut_limits_and_respects_explicit_bounds():
+    for lo, hi in [(600, 1800), (400, 1800), (510, 1630)]:
+        config = InputConfig(cut_min=lo, cut_max=hi)
+        axis = np.linspace(lo, hi, 100)
+        options = build_preprocess_kwargs(config, DEFAULT_BUILD_CONFIG, axis)
+        assert (options["baseline_fit_min"], options["baseline_fit_max"]) == (lo - 200, hi + 200)
+        manual = replace(DEFAULT_BUILD_CONFIG, baseline_fit_min=250, baseline_fit_max=1950)
+        options = build_preprocess_kwargs(config, manual, axis)
+        assert (options["baseline_fit_min"], options["baseline_fit_max"]) == (250, 1950)
+
+
+def test_baseline_window_uses_available_points_without_changing_output_axis(tmp_path):
+    config = InputConfig(cut_min=600, cut_max=1800, bad_bands=((900, 940),))
+    x = np.arange(450., 2110.)
+    y = 300 + np.sin(x / 45) + np.maximum(x - 1930, 0)
+    path = tmp_path / "sample.arc_data"
+    np.savetxt(path, np.column_stack((x, y)))
+    preview = prepare_single_spectrum(path, config)
+    np.testing.assert_array_equal(preview.baseline_wavenumbers, np.arange(450, 2001))
+    axis = np.arange(600., 1801.)
+    options = build_preprocess_kwargs(config, DEFAULT_BUILD_CONFIG, axis)
+    del options["baseline_fit_min"], options["baseline_fit_max"]
+    actual_axis, values = preprocess.preprocess_single_spectrum(x, y, **options)
+    valid = (axis < 900) | (axis > 940)
+    np.testing.assert_array_equal(actual_axis, axis[valid])
+    np.testing.assert_allclose(values, preview.corrected_intensity[valid], atol=1e-4)
 
 
 def test_asls_default_config_and_dc_invariance(monkeypatch):

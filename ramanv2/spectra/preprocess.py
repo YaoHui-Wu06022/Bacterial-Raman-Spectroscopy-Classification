@@ -10,6 +10,7 @@ import numpy as np
 from scipy.linalg import solveh_banded
 from scipy.signal import savgol_filter
 
+from .axis import resolve_baseline_fit_range
 from .bad_bands import build_valid_mask, contiguous_valid_slices, normalize_bad_bands
 
 
@@ -259,6 +260,45 @@ def fit_baseline_spectrum(
     return fitted_wavenumbers, fitted_spectrum - baseline, baseline
 
 
+def compute_valley_depth(axis: np.ndarray, values: np.ndarray) -> float | None:
+    """710 cm⁻¹ 相对两侧的谷深。缺少完整窗口时不估计。"""
+    windows = [values[np.abs(axis - center) <= 3] for center in (698, 710, 722)]
+    if any(not window.size for window in windows):
+        return None
+    left, center, right = (window.mean() for window in windows)
+    return float((left + right) / 2 - center)
+
+
+VALLEY_DEPTH_LIMIT = 0.12907947301864625
+
+
+def _subtract_local_background_2019(
+    axis: np.ndarray, values: np.ndarray, day_depth: float = 0.0,
+) -> np.ndarray:
+    """先逐谱扣左端残差，再按当天 SNV 谷深超出参考上限的部分补一半。"""
+    left = (axis >= 600) & (axis <= 616)
+    shoulder = (axis >= 640) & (axis <= 675)
+    scale = values.std()
+    if scale == 0 or not left.any() or not shoulder.any():
+        return values
+    z = (values - values.mean()) / scale
+    excess = max(0.0, np.median(z[left]) + 0.6105943184933016)
+    broad = np.clip(np.median(z[shoulder]) + 0.6067106112974977, 0.0, excess)
+
+    def cosine_weight(start, end):
+        return 0.5 * (1 + np.cos(np.pi * np.clip((axis - start) / (end - start), 0, 1)))
+
+    corrected = values - scale * ((excess - broad) * cosine_weight(590, 660) + broad * cosine_weight(645, 740))
+    if day_depth > VALLEY_DEPTH_LIMIT:
+        profile = np.exp(-0.5 * ((axis - 710) / 5) ** 2)
+        profile[np.abs(axis - 710) >= 30] = 0
+        response = compute_valley_depth(axis, profile)
+        if response is not None and response < 0:
+            # 以扣除左端后的标准差换回强度单位，保留后续 SNV / minmax 的统一入口。
+            corrected += profile * corrected.std() * (day_depth - VALLEY_DEPTH_LIMIT) / (-2 * response)
+    return corrected
+
+
 def preprocess_single_spectrum(
     wavenumbers,
     spectrum,
@@ -272,11 +312,12 @@ def preprocess_single_spectrum(
     baseline_fit_min=None,
     baseline_fit_max=None,
     baseline_method: str = "asls",
+    local_background_enable: bool = False,
+    day_depth: float = 0.0,
 ):
     """完成单谱基线校正、裁剪、坏段删除和插值。"""
     normalized_bands = normalize_bad_bands(bad_bands)
-    fit_min = cut_min if baseline_fit_min is None else float(baseline_fit_min)
-    fit_max = cut_max if baseline_fit_max is None else float(baseline_fit_max)
+    fit_min, fit_max = resolve_baseline_fit_range(cut_min, cut_max, baseline_fit_min, baseline_fit_max)
     fitted_wavenumbers, corrected, _baseline = fit_baseline_spectrum(
         wavenumbers,
         spectrum,
@@ -300,4 +341,6 @@ def preprocess_single_spectrum(
     interpolated = _interpolate_segments(
         fitted_wavenumbers[crop_mask], corrected[crop_mask], target_axis, normalized_bands,
     )
+    if local_background_enable:
+        interpolated = _subtract_local_background_2019(target_axis, interpolated, day_depth)
     return target_axis, interpolated

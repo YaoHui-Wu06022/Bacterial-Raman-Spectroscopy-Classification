@@ -6,6 +6,8 @@ import os
 import json
 import re
 import shutil
+from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,10 +18,11 @@ from ramanv2.data.arc_data import (
     list_arc_data_paths,
     parse_raw_arc_data,
 )
-from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, DATE_PATTERN, SPECIAL_FOLDER_NAMES
+from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, DATE_PATTERN, SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, read_json, stage_directory
 from ramanv2.data.count import summarize_dataset
+from ramanv2.data.datasets import DatasetSpec, annotate_dataset_build
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import TEST_ROOT_NAME
 from ramanv2.data.dataset_mapping import DatasetMapping
@@ -32,6 +35,7 @@ from ramanv2.pipeline.lineage import (
     write_folder_lineage,
 )
 from ramanv2.pipeline.init_report import update_init_report_counts
+from ramanv2.pipeline.state import PipelineState, write_pipeline_state
 
 
 BuildMode = Literal["full", "replace_dates"]
@@ -64,6 +68,58 @@ class InitBuildConflictError(FileExistsError):
         super().__init__("增量构建目标已存在：" + "; ".join(conflicts))
 
 
+def resolve_default_test_sources(
+    configured: tuple[str, ...] | None,
+    candidates: Sequence[str],
+) -> list[str]:
+    """优先使用显式名单，未配置时按前缀从至少五个来源中取自然排序倒数第三个。"""
+    available = set(candidates)
+    if configured is not None:
+        return sorted(available.intersection(configured), key=build_natural_key)
+
+    by_prefix: dict[str, list[str]] = defaultdict(list)
+    for source in sorted(available, key=build_natural_key):
+        prefix = parse_folder_prefix(source.rsplit("/", 1)[-1], uppercase_enable=True)
+        by_prefix[prefix].append(source)
+    return sorted((sources[-3] for sources in by_prefix.values() if len(sources) >= 5), key=build_natural_key)
+
+
+def run_full_init(
+    spec: DatasetSpec,
+    state: PipelineState,
+    state_path: Path,
+    mapping: DatasetMapping | None,
+    *,
+    shift_root: Path | str | None = None,
+    init_root: Path | str | None = None,
+    selected_test_folders: Sequence[str] | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+) -> dict[str, object]:
+    """从已批准的 shift_data 全量重建，并在发布事务内登记构建报告。"""
+    working = state.copy()
+
+    def record_report(report: dict[str, object]) -> None:
+        working.dataset_builds["full_init"] = annotate_dataset_build(report, spec)
+        working.init_generated_dates = set(report["source_dates"])
+        write_pipeline_state(state_path, working)
+
+    report = build_full_init(
+        shift_root if shift_root is not None else spec.shift_dir,
+        init_root if init_root is not None else spec.init_dir,
+        mapping,
+        state.affine_completed_dates,
+        test_root=spec.init_test_dir,
+        selected_test_folders=tuple(selected_test_folders) if selected_test_folders is not None else None,
+        hierarchy=spec.hierarchy,
+        progress_callback=progress_callback,
+        record_report=record_report,
+        state_path=state_path,
+    )
+    state.dataset_builds = working.dataset_builds
+    state.init_generated_dates = working.init_generated_dates
+    return report
+
+
 def collect_init_dates(init_root: Path) -> set[str]:
     """全量门禁和增量更新共用已发布日期，只匹配目录名，不逐谱查询文件属性。"""
     return {
@@ -84,7 +140,6 @@ def build_full_init(
     *,
     hierarchy: HierarchySpec,
     progress_callback: Callable[[str, int, int], None] | None = None,
-    supplement_groups: tuple[tuple[Path, Path], ...] | None = None,
     record_report: Callable[[dict[str, object]], None] | None = None,
     state_path: Path | None = None,
 ) -> dict[str, object]:
@@ -119,7 +174,6 @@ def build_full_init(
         hierarchy=hierarchy,
         progress_callback=progress_callback,
         mapping=mapping,
-        supplement_groups=supplement_groups,
         record_report=record_report,
         state_path=state_path,
     )
@@ -152,11 +206,9 @@ def build_init_datasets(
     hierarchy: HierarchySpec,
     mapping: DatasetMapping | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
-    supplement_groups: tuple[tuple[Path, Path], ...] | None = None,
     record_report: Callable[[dict[str, object]], None] | None = None,
     state_path: Path | None = None,
     previous_test_targets: Mapping[str, str] | None = None,
-    protected_init_folders: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """构建 init；按日期发布只替换有变化的来源组。"""
     if mode not in {"full", "replace_dates"}:
@@ -223,7 +275,6 @@ def build_init_datasets(
             if path.is_dir() and (match := CANONICAL_FOLDER_PATTERN.fullmatch(path.name))
             and match.group(2) in eligible_dates
         )
-        replaced.difference_update(full_root / path for path in protected_init_folders)
         if resolved_test_root is not None and resolved_test_root.is_dir():
             replaced.update(
                 path for path in resolved_test_root.iterdir()
@@ -233,12 +284,6 @@ def build_init_datasets(
                         and match.group(2) in eligible_dates)
                 )
             )
-    if supplement_groups:
-        # 测试组写在另一棵目录中，必须在复制前单独核对组名。
-        test_names = {group.target_name.casefold() for group in groups if group.is_test}
-        overlaps = sorted({relative.name for _, relative in supplement_groups if relative.name.casefold() in test_names})
-        if overlaps:
-            raise ValueError("补充组与 init_test 来源组同名：" + "、".join(overlaps))
     temporary_roots: dict[str, Path] = {}
     date_stats: dict[str, dict[str, int]] = {
         date_name: {"source_files": 0, "output_files": 0, "folder_count": 0, "test_files": 0}
@@ -327,10 +372,6 @@ def build_init_datasets(
         }
         if mode == "replace_dates":
             report["updated_folder_count"] = len(directories)
-        if supplement_groups is not None:
-            report["supplement"] = _copy_supplement_groups(
-                temporary_roots["__all__"], supplement_groups
-            )
         if mode == "full":
             report["count"] = summarize_dataset(temporary_roots["__all__"])
         update_init_report_counts(
@@ -564,29 +605,12 @@ def _is_manual_approved(path: Path) -> bool:
     return isinstance(payload, dict) and payload.get("status") == "manual_approved"
 
 
-def _copy_supplement_groups(
-    staged_root: Path,
-    groups: tuple[tuple[Path, Path], ...],
-) -> dict[str, object]:
-    """将已规划的补充组写进全量构建的临时目录。"""
-    file_count = 0
-    targets: list[str] = []
-    for source, relative in groups:
-        target = (staged_root / relative).resolve()
-        if not target.is_relative_to(staged_root) or target.exists():
-            raise ValueError(f"补充组输出冲突：{relative}")
-        count = build_spectrum_folder(source, target)
-        if not count:
-            raise ValueError(f"补充组没有有效光谱：{source}")
-        file_count += count
-        targets.append(relative.as_posix())
-    return {"status": "ready", "folder_count": len(targets), "file_count": file_count, "targets": targets}
-
-
 __all__ = [
     "InitBuildConflictError",
     "build_full_init",
     "collect_init_dates",
     "build_spectrum_folder",
     "build_init_datasets",
+    "resolve_default_test_sources",
+    "run_full_init",
 ]

@@ -15,8 +15,7 @@ import numpy as np
 from ramanv2.common.paths import resolve_path
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.plots.train import render_train_plots
-from ramanv2.spectra.axis import build_wn_ref
-from ramanv2.spectra.preprocess import preprocess_single_spectrum
+from ramanv2.data.preprocessing import preprocess_source_spectrum, resolve_day_depth
 
 from ramanv2.core.config import DataBuildConfig, InputConfig, resolve_build_config
 from ramanv2.core.input_spec import build_preprocess_kwargs
@@ -44,12 +43,14 @@ def _physical_clean_group(folder: Path, filenames: list[str], options: dict):
     """在读取光谱的进程内完成清洗，避免跨进程传输整夹原始数组。"""
     cleaned = []
     prefix = f"{folder.name}_"
+    day_depth = resolve_day_depth(folder, options)
     for filename in filenames:
-        wavenumbers, intensities = read_arc_data(folder / filename)
+        path = folder / filename
+        wavenumbers, intensities = read_arc_data(path)
         if not wavenumbers.size or not intensities.size:
             continue
         try:
-            axis, spectrum = preprocess_single_spectrum(wavenumbers, intensities, **options)
+            axis, spectrum = preprocess_source_spectrum(path, wavenumbers, intensities, options, day_depth)
         except ValueError as error:
             raise ValueError(f"预处理文件失败：{filename}：{error}") from error
         if axis is not None:
@@ -87,12 +88,9 @@ def _iter_clean_groups(input_path, input_config, config, reference_wavenumbers, 
     _report_build_progress(progress_callback, "预处理光谱", 0, total)
     if not folders:
         return
-    axis = (
-        build_wn_ref(input_config.cut_min, input_config.cut_max, input_config.target_points)
-        if reference_wavenumbers is None
-        else _validate_reference_wavenumbers(reference_wavenumbers, input_config)
-    )
-    options = build_preprocess_kwargs(input_config, config, axis)
+    if reference_wavenumbers is not None:
+        reference_wavenumbers = _validate_reference_wavenumbers(reference_wavenumbers, input_config)
+    options = build_preprocess_kwargs(input_config, config, reference_wavenumbers)
     groups = _iter_physical_clean_groups(folders, options, worker_count)
     done = 0
     for (folder, names), samples in zip(folders, groups, strict=True):

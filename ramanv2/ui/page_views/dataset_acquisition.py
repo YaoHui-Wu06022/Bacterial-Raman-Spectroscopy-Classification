@@ -9,6 +9,7 @@ import streamlit as st
 
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
 from ramanv2.core.config import InputConfig
+from ramanv2.spectra.axis import resolve_baseline_fit_range
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.plots.prefix import PrefixPlotConfig, build_prefix_plots
@@ -22,13 +23,7 @@ from ramanv2.pipeline.dataset_sync import (
     run_init_to_test,
     run_test_to_init,
 )
-from ramanv2.pipeline.supplement import (
-    SupplementPlan,
-    list_supplement_candidate_dirs,
-    resolve_default_test_sources,
-    run_full_init,
-    prepare_supplement_plan,
-)
+from ramanv2.pipeline.init_builder import resolve_default_test_sources, run_full_init
 from ramanv2.pipeline.state import PipelineState
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.page_context import PageContext
@@ -44,7 +39,7 @@ from ramanv2.ui.page_state import (
     INVALIDATE_TRAINING,
     UI_ACTION_ERRORS,
     invalidate_ui_cache,
-    load_page_state,
+    load_checked_page_state,
     pipeline_lineage_revision,
     render_action_error,
     render_flash,
@@ -55,8 +50,6 @@ from ramanv2.ui.page_state import (
 
 # 候选源文件夹：流水线保留目录与校准球都不作为普通来源。
 SOURCE_RESERVED_NAMES = SPECIAL_FOLDER_NAMES
-SUPPLEMENT_DIRS_KEY = "full_init_supplement_dirs"
-SUPPLEMENT_DIRS_SCOPE_KEY = "full_init_supplement_dirs_scope"
 
 
 def _render_taxon_counts(init_root: Path, hierarchy, version: tuple[int, str, str]) -> None:
@@ -187,32 +180,6 @@ def _render_prefix_plot_section(
         selected = figure_root / group_name / f"{prefix_name}.png"
         if selected.is_file():
             render_cached_image(selected, caption)
-
-
-def _render_supplement_plan(plan: SupplementPlan | None, selected_dirs: tuple[Path, ...]) -> None:
-    """展示已选补充目录的文件夹清单与异常信息。"""
-    if plan is None or not selected_dirs:
-        return
-    names = "、".join(path.name for path in selected_dirs)
-    st.caption(f"已选补充目录：{names}；重建时一并写入 init")
-    if plan.groups:
-        st.dataframe(
-            [
-                {
-                    "目录": group.source_dir.parent.name,
-                    "文件夹": group.folder_name,
-                    "分组": group.genus,
-                    "光谱数": group.file_count,
-                }
-                for group in plan.groups
-            ],
-            hide_index=True,
-            width="stretch",
-        )
-    elif not plan.errors:
-        st.info("所选目录中没有可写入的补充文件夹")
-    for error in plan.errors:
-        st.error(error)
 
 
 def _report_cache_key(state) -> str:
@@ -513,7 +480,7 @@ def _list_test_sources(context: PageContext, date_names: list[str] | set[str]) -
 
 
 # 默认选择逻辑版本号，修改逻辑时递增以强制重新初始化
-_TEST_SELECTION_LOGIC_VERSION = 15
+_TEST_SELECTION_LOGIC_VERSION = 16
 
 
 def _sync_test_selection(
@@ -552,10 +519,9 @@ def _render_test_selection(
     candidates: list[str],
     selection_key: str,
     label: str,
-    supplement_plan: SupplementPlan | None = None,
 ) -> list[str]:
     """同步默认来源，提供多选和恢复入口。"""
-    defaults = resolve_default_test_sources(context.dataset_spec.default_test_folders, candidates, supplement_plan)
+    defaults = resolve_default_test_sources(context.dataset_spec.default_test_folders, candidates)
     _sync_test_selection(context, candidates, defaults, selection_key)
     if st.button(
         "恢复默认选择",
@@ -574,58 +540,18 @@ def _render_test_selection(
     )
 
 
-def _render_supplement_selector(
-    context: PageContext,
-    catalog: DatasetMapping | None,
-    existing_supplement: object,
-) -> tuple[tuple[Path, ...], SupplementPlan | None]:
-    """按数据集根目录动态列出可选补充目录；未选择时不加入补充数据。"""
-    candidates = list_supplement_candidate_dirs(context.dataset_spec.dataset_dir)
-    if not candidates:
-        return (), None
-    candidate_map = {path.name: path for path in candidates}
-    candidate_names = list(candidate_map)
-    scope = str(context.init_root.resolve())
-    if st.session_state.get(SUPPLEMENT_DIRS_SCOPE_KEY) != scope:
-        st.session_state[SUPPLEMENT_DIRS_KEY] = []
-        st.session_state[SUPPLEMENT_DIRS_SCOPE_KEY] = scope
-    else:
-        st.session_state[SUPPLEMENT_DIRS_KEY] = [
-            name for name in st.session_state.get(SUPPLEMENT_DIRS_KEY, []) if name in candidate_map
-        ]
-    selected_names = st.multiselect(
-        "可选：重建时并入补充目录",
-        candidate_names,
-        key=SUPPLEMENT_DIRS_KEY,
-        disabled=catalog is None,
-    )
-    selected_dirs = tuple(candidate_map[name] for name in selected_names)
-    if not selected_dirs:
-        if isinstance(existing_supplement, dict) and existing_supplement.get("folder_count", 0) > 0:
-            st.caption(
-                f"当前未选择补充目录；重建后仅保留 shift_data，并移除 init 中原有的 "
-                f"{existing_supplement['folder_count']} 个补充文件夹（{existing_supplement['file_count']} 条光谱）。"
-            )
-        return (), None
-    try:
-        plan = prepare_supplement_plan(selected_dirs, context.init_root, catalog, context.hierarchy)
-    except UI_ACTION_ERRORS as error:
-        render_action_error("读取补充目录", error)
-        return selected_dirs, SupplementPlan(groups=(), errors=(str(error),), unbacked_init_folders=())
-    _render_supplement_plan(plan, selected_dirs)
-    return selected_dirs, plan
-
-
 def _render_processed_dataset_build(context: PageContext, train_source_count: int, test_source_count: int) -> None:
     """使用现有构建器将已分流的光谱预处理到训练和独测读取的目录。"""
     profile = context.profile()
     base_dir = context.profile_dir(profile)
     input_config = InputConfig(bad_bands=context.bad_bands)
+    fit_min, fit_max = resolve_baseline_fit_range(input_config.cut_min, input_config.cut_max)
     st.subheader("生成训练集与独立测试集")
     st.caption(
         f"{profile.root_init} → {profile.root_train_clean}（同步更新 {profile.root_train_fig}），"
         f"{profile.root_init_test} → {profile.root_test}。"
-        f"预处理区间 {input_config.cut_min:g}–{input_config.cut_max:g} cm⁻¹，"
+        f"基线拟合窗 {fit_min:g}–{fit_max:g} cm⁻¹，"
+        f"裁切区间 {input_config.cut_min:g}–{input_config.cut_max:g} cm⁻¹，"
         f"插值网格 {input_config.target_points} 点。"
     )
     render_flash("processed_build")
@@ -669,7 +595,7 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
 
 
 def render_dataset_acquisition_page(context: PageContext) -> None:
-    state = load_page_state(context)
+    state, _ = load_checked_page_state(context)
     st.title("数据集获取")
     render_flash("dataset")
 
@@ -721,22 +647,9 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     metrics[3].metric("init_test 来源组", f"{test_summary['folder_count']} 个")
     metrics[4].metric("init 光谱", f"{full_summary['file_count']} 条")
     metrics[5].metric("init_test 光谱", f"{test_summary['file_count']} 条")
-    supplement = full_report.get("supplement") if has_report else None
-    if isinstance(supplement, dict) and supplement.get("targets"):
-        published = sum(
-            cached_dataset_summary(str(context.init_root / target), version)["file_count"]
-            for target in supplement["targets"]
-        )
-        if published != supplement["file_count"]:
-            st.warning(
-                f"已发布的补充光谱有 {published} 条，构建记录为 {supplement['file_count']} 条。"
-                "如需同步请重建全量 init。"
-            )
     if has_report and not full_init_ready:
         if pending_dates:
             st.caption("待同步日期：" + "、".join(sorted(pending_dates)) + "。在下方「按日期更新 init / init_test」处理。")
-        if full_report.get("supplement_pending") or (full_report.get("status") == "pending" and not full_report.get("pending_dates")):
-            st.caption("补充数据待同步，请重建全量 init。")
         if stale:
             st.caption("分类配置已变化，请重建全量 init。")
     if hierarchy_levels:
@@ -745,13 +658,6 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             + "；".join(f"{level['name']} {level['count']} 个" for level in hierarchy_levels)
         )
     _render_taxon_counts(context.init_root, context.hierarchy, version)
-    selected_supplement_dirs, supplement_plan = _render_supplement_selector(
-        context, catalog, supplement,
-    )
-    rebuild_ready = (
-        catalog is not None
-        and (supplement_plan is None or not supplement_plan.errors)
-    )
     test_candidates = _list_test_sources(context, state.affine_completed_dates)
     test_selection_key = "full_init_test_selection"
     returned_source = st.session_state.pop("test_return_removed_source", None)
@@ -762,11 +668,11 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         st.session_state[test_selection_key] = sorted(set(st.session_state.get(test_selection_key, [])) | {exported_source}, key=build_natural_key)
     selected_test = _render_test_selection(
         context, test_candidates, test_selection_key,
-        "选择进入 init_test 的来源文件夹", supplement_plan,
+        "选择进入 init_test 的来源文件夹",
     )
     if st.button(
         "从 shift_data 重建全量 init",
-        disabled=not rebuild_ready,
+        disabled=catalog is None,
         width="stretch",
         key="rebuild_full_init",
     ):
@@ -787,22 +693,15 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
                     context.state_file,
                     catalog,
                     selected_test_folders=selected_test,
-                    supplement_roots=selected_supplement_dirs or None,
                     progress_callback=report_copy_progress,
                 )
                 progress.progress(1.0, text="全量 init 写入完成")
                 status.update(label="全量 init 重建完成", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_DATASET)
-            supplement = report["supplement"]
-            supplement_note = (
-                f"。已写入 {supplement['folder_count']} 个补充文件夹（{supplement['file_count']} 条光谱）"
-                if supplement["folder_count"]
-                else ""
-            )
             set_flash(
                 "dataset",
                 f"init 生成完成，共 {report['count']['file_count']} 条光谱，"
-                f"{report['test_folder_count']} 个测试组{supplement_note}",
+                f"{report['test_folder_count']} 个测试组",
             )
             st.rerun()
         except UI_ACTION_ERRORS as error:

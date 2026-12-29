@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -18,19 +17,19 @@ import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
-from ramanv2.data.arc_data import iter_arc_data_paths, iter_arc_dirs, read_arc_data
-from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_supplement_source_dir, parse_folder_prefix, parse_training_source
+from ramanv2.data.arc_data import iter_arc_data_paths, read_arc_data
+from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix, parse_training_source
+from ramanv2.data.preprocessing import collect_2019_day_files, compute_day_depth, preprocess_source_spectrum
 from ramanv2.common.paths import build_natural_key
-from ramanv2.core.config import DataBuildConfig, InputConfig
+from ramanv2.core.config import InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.core.input_spec import build_input_spec, build_preprocess_kwargs
-from ramanv2.spectra.axis import build_wn_ref, expected_wavenumbers
+from ramanv2.spectra.axis import expected_wavenumbers
 from ramanv2.spectra.normalize import normalize_spectrum
-from ramanv2.spectra.preprocess import preprocess_single_spectrum, smooth_valid_bands
+from ramanv2.spectra.preprocess import smooth_valid_bands
 
 
 INPUT_CONFIG = InputConfig()
-BUILD_CONFIG = DataBuildConfig()
 MIN_REVIEW_SAMPLES = 10
 MIN_FOLDER_SAMPLES = 5
 MIN_CLUSTER_SIZE = 3
@@ -42,9 +41,6 @@ AUTO_MIN_SEPARATION = 0.05
 TOP_BANDS = 5
 BAND_MERGE_GAP = 2
 
-EXTRA_SOURCE_PREFIX = "extra"
-COSMIC_SOURCE = "cosmic"
-EXTRA_SOURCE = "extra"
 VERDICT_MINORITY = "少数样本子簇"
 LOCAL_PEAK = "局部异峰"
 PAIR_DEVIATION = "成对偏离"
@@ -60,7 +56,6 @@ class AnalysisFolder:
     folder_key: str
     date_name: str
     folder_name: str
-    source_kind: str
     source_dir: Path
     label: str
     genus: str
@@ -79,7 +74,6 @@ class SampleReport:
     folder_key: str
     date_name: str
     folder_name: str
-    source_kind: str
     label: str
     genus: str
     file_name: str
@@ -93,6 +87,7 @@ class SampleReport:
     peak_delta: float | None = None
     peer_name: str = ""
     source_version: tuple[Path, int, int, int] | None = None
+    day_files: tuple = ()
 
 
 @dataclass
@@ -102,7 +97,6 @@ class FolderReport:
     folder_key: str
     date_name: str
     folder_name: str
-    source_kind: str
     label: str
     genus: str
     n_samples: int
@@ -153,7 +147,6 @@ class HeterogeneityReport:
                 "folder_key": folder.folder_key,
                 "label": folder.label,
                 "genus": folder.genus,
-                "source_kind": folder.source_kind,
                 "n_samples": folder.n_samples,
                 "minority_count": folder.minority_count,
                 "minority_fraction": folder.minority_fraction,
@@ -172,7 +165,6 @@ class HeterogeneityReport:
                 "folder_key": sample.folder_key,
                 "date_name": sample.date_name,
                 "folder_name": sample.folder_name,
-                "source_kind": sample.source_kind,
                 "label": sample.label,
                 "genus": sample.genus,
                 "file_name": sample.file_name,
@@ -190,82 +182,58 @@ class HeterogeneityReport:
         ]
 
 
-def _parse_date(folder_name: str) -> str:
-    match = re.search(r"(\d{8})", str(folder_name))
-    return match.group(1) if match else ""
-
-
 def scan_analysis_folders(
     shift_root: Path | str,
-    supplement_root: Path | str | None,
     mapping: DatasetMapping,
     date_names: tuple[str, ...] | list[str] | set[str] | None = None,
     cosmic_folder_keys: set[str] | None = None,
 ) -> list[AnalysisFolder]:
-    """扫描 shift_data 及可选补充目录，生成待分析文件夹清单。
-
-    ``cosmic_folder_keys`` 用于排除 shift_data 中残留的、cosmic 已不存在的文件夹。
-    """
+    """按日期扫描 shift_data，可按活动 cosmic 来源排除残留目录。"""
     shift = Path(shift_root).resolve()
-    supplement = None if supplement_root is None else Path(supplement_root).resolve()
     prefix_to_genus = mapping.prefix_to_group()
     selected_dates = None if date_names is None else {str(name) for name in date_names}
     folders: list[AnalysisFolder] = []
 
-    def append_folder(folder: Path, date_name: str, source_kind: str) -> None:
-        files = tuple(sorted((path.name for path in iter_arc_data_paths(folder)), key=build_natural_key))
-        if not files:
-            return
-        label = parse_folder_prefix(folder.name, uppercase_enable=True)
-        genus = prefix_to_genus.get(label)
-        is_cosmic = source_kind == COSMIC_SOURCE
-        if genus is None:
-            source = "shift " if is_cosmic else "补充"
-            raise ValueError(f"{source}前缀没有属映射：{label}（{folder}）")
-        key = f"{date_name if is_cosmic else EXTRA_SOURCE_PREFIX}/{folder.name}"
-        # 活动来源白名单只作用于按日期校正的谱，不能过滤补充目录。
-        if is_cosmic and cosmic_folder_keys is not None and key not in cosmic_folder_keys:
-            return
-        folders.append(AnalysisFolder(key, date_name, folder.name, source_kind, folder, label, genus, files))
+    if not shift.is_dir():
+        return folders
 
-    if shift.is_dir():
-        dates = (
-            path for path in shift.iterdir()
-            if path.name.isdigit() and len(path.name) == 8 and path.is_dir()
-            and (selected_dates is None or path.name in selected_dates)
+    dates = (
+        path for path in shift.iterdir()
+        if path.name.isdigit() and len(path.name) == 8 and path.is_dir()
+        and (selected_dates is None or path.name in selected_dates)
+    )
+    for date_dir in sorted(dates, key=lambda path: build_natural_key(path.name)):
+        sources = (
+            path for path in date_dir.iterdir()
+            if path.name not in SPECIAL_FOLDER_NAMES and not path.name.startswith(".") and path.is_dir()
         )
-        for date_dir in sorted(dates, key=lambda path: build_natural_key(path.name)):
-            sources = (
-                path for path in date_dir.iterdir()
-                if path.name not in SPECIAL_FOLDER_NAMES and not path.name.startswith(".") and path.is_dir()
-            )
-            for folder in sorted(sources, key=lambda path: build_natural_key(path.name)):
-                append_folder(folder, date_dir.name, COSMIC_SOURCE)
-
-    if supplement is not None and supplement.is_dir():
-        sources = (path for path in supplement.iterdir() if is_supplement_source_dir(path))
         for folder in sorted(sources, key=lambda path: build_natural_key(path.name)):
-            if any(directory != folder for directory, _ in iter_arc_dirs(folder)):
-                raise ValueError(f"补充文件夹只支持单层光谱：{folder}")
-            append_folder(folder, _parse_date(folder.name) or EXTRA_SOURCE_PREFIX, EXTRA_SOURCE)
+            key = f"{date_dir.name}/{folder.name}"
+            if cosmic_folder_keys is not None and key not in cosmic_folder_keys:
+                continue
+            files = tuple(sorted((path.name for path in iter_arc_data_paths(folder)), key=build_natural_key))
+            if not files:
+                continue
+            label = parse_folder_prefix(folder.name, uppercase_enable=True)
+            genus = prefix_to_genus.get(label)
+            if genus is None:
+                raise ValueError(f"shift 前缀没有属映射：{label}（{folder}）")
+            folders.append(AnalysisFolder(key, date_dir.name, folder.name, folder, label, genus, files))
     return folders
 
 
 @lru_cache(maxsize=8)
 def _sample_input(input_config: InputConfig):
-    axis = build_wn_ref(input_config.cut_min, input_config.cut_max, input_config.target_points)
-    return build_input_spec(input_config), build_preprocess_kwargs(input_config, BUILD_CONFIG, axis)
+    return build_input_spec(input_config), build_preprocess_kwargs(input_config)
 
 
-def preprocess_sample(path: Path, input_config: InputConfig = INPUT_CONFIG) -> np.ndarray | None:
+def preprocess_sample(
+    path: Path, input_config: InputConfig = INPUT_CONFIG, *, day_depth: float | None = None,
+) -> np.ndarray | None:
     """按训练同一链路得到 SNV 特征；无效光谱返回 None。"""
     wavenumbers, intensities = read_arc_data(path)
     spec, options = _sample_input(input_config)
-    axis, corrected = preprocess_single_spectrum(
-        wavenumbers,
-        intensities,
-        **options,
-    )
+    axis, corrected = preprocess_source_spectrum(path, wavenumbers, intensities, options, day_depth)
     if axis is None or corrected is None:
         return None
     smooth = np.concatenate([
@@ -282,9 +250,9 @@ def spectrum_version(path: Path) -> tuple[Path, int, int, int]:
 
 
 @lru_cache(maxsize=16384)
-def _cached_features(version: tuple[Path, int, int, int], input_config: InputConfig) -> np.ndarray:
-    """只缓存成功的只读特征，文件替换、修改或输入规格变化时重算。"""
-    features = preprocess_sample(version[0], input_config)
+def _cached_features(version: tuple[Path, int, int, int], input_config: InputConfig, day_depth: float) -> np.ndarray:
+    """文件、输入规格或同日谷深变化时重新计算特征。"""
+    features = preprocess_sample(version[0], input_config, day_depth=day_depth)
     if features is None or not np.isfinite(features).all() or not features.any():
         raise ValueError("预处理后没有有效数据")
     features.setflags(write=False)
@@ -303,13 +271,18 @@ def _build_samples(
     ]
     samples: list[SampleReport] = []
     errors: list[str] = []
+    day_inputs = {}
     for index, (folder, file_name) in enumerate(jobs):
         if progress_callback is not None and index % 100 == 0:
             progress_callback("预处理光谱", index, len(jobs))
         path = folder.source_dir / file_name
         try:
             version = spectrum_version(path)
-            features = _cached_features(version, input_config)
+            if folder.date_name not in day_inputs:
+                files = collect_2019_day_files(path.parent)
+                day_inputs[folder.date_name] = files, compute_day_depth(files, _sample_input(input_config)[1])
+            day_files, day_depth = day_inputs[folder.date_name]
+            features = _cached_features(version, input_config, day_depth)
         except (OSError, ValueError, RuntimeError, TypeError) as error:
             errors.append(f"{path}: {error}")
             continue
@@ -319,12 +292,12 @@ def _build_samples(
                 folder_key=folder.folder_key,
                 date_name=folder.date_name,
                 folder_name=folder.folder_name,
-                source_kind=folder.source_kind,
                 label=folder.label,
                 genus=folder.genus,
                 file_name=file_name,
                 features=features,
                 source_version=version,
+                day_files=day_files,
             )
         )
     if progress_callback is not None:
@@ -536,7 +509,6 @@ def _analyze_folder_structure(
         folder_key=folder.folder_key,
         date_name=folder.date_name,
         folder_name=folder.folder_name,
-        source_kind=folder.source_kind,
         label=folder.label,
         genus=folder.genus,
         n_samples=count,
@@ -557,7 +529,6 @@ def _analyze_folder_structure(
 
 def analyze_library(
     shift_root: Path | str,
-    supplement_root: Path | str | None,
     mapping: DatasetMapping,
     *,
     date_names: tuple[str, ...] | list[str] | set[str] | None = None,
@@ -568,13 +539,7 @@ def analyze_library(
     """扫描并分析全库，区分实际扫描量与入选文件夹。"""
     if progress_callback is not None:
         progress_callback("扫描来源文件夹", 0, 1)
-    folders = scan_analysis_folders(
-        shift_root,
-        supplement_root,
-        mapping,
-        date_names,
-        cosmic_folder_keys,
-    )
+    folders = scan_analysis_folders(shift_root, mapping, date_names, cosmic_folder_keys)
     if progress_callback is not None:
         progress_callback("扫描来源文件夹", 1, 1)
     feature_axis = expected_wavenumbers(input_config)
@@ -610,8 +575,6 @@ def analyze_library(
 
 __all__ = [
     "AnalysisFolder",
-    "EXTRA_SOURCE",
-    "EXTRA_SOURCE_PREFIX",
     "FolderReport",
     "HeterogeneityReport",
     "MIN_FOLDER_SAMPLES",

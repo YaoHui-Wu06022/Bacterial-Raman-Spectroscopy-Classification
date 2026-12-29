@@ -29,23 +29,8 @@ from ramanv2.data.hierarchy_spec import HierarchySpec, build_projected_hierarchy
 
 DATASET_CONFIG_FILE_NAME = "dataset.json"
 DATASET_RAW_DIR_NAME = "raw_data"
-# 数据集根目录下由流水线、训练与推理管理的保留子目录，不作为可选补充目录列出。
-DATASET_RESERVED_SUBDIR_NAMES = frozenset(
-    {
-        DATASET_RAW_DIR_NAME,
-        "cosmic_data",
-        "shift_data",
-        "init",
-        "init_test",
-        "train",
-        "test",
-        "fig_init",
-        "fig_train",
-        "inference_data",
-        "analysis_delete",
-        PIPELINE_DIR_NAME,
-    }
-)
+
+
 @dataclass(frozen=True)
 class DatasetSpec:
     """一个可独立维护的数据集及其目录布局。"""
@@ -57,7 +42,6 @@ class DatasetSpec:
     bad_bands: tuple[tuple[float, float], ...]
     hierarchy: HierarchySpec
     is_default: bool = False
-    supplement_dir: str | None = None
     taxonomy_path: Path | None = None
     taxonomy_mapping: DatasetMapping | None = None
     cosmic_removal: FolderCosmicOptions = field(default_factory=FolderCosmicOptions)
@@ -102,18 +86,6 @@ class DatasetSpec:
     @property
     def config_path(self) -> Path:
         return self.dataset_dir / DATASET_CONFIG_FILE_NAME
-
-    @property
-    def supplement_path(self) -> Path | None:
-        return self.resolve_subdir(self.supplement_dir)
-
-    def resolve_subdir(self, relative: str | None) -> Path | None:
-        if relative is None or not str(relative).strip():
-            return None
-        target = (self.dataset_dir / relative).resolve()
-        if target != self.dataset_dir and self.dataset_dir not in target.parents:
-            raise ValueError(f"数据集路径不能越界：{relative}")
-        return target
 
     def hierarchy_signature(self) -> str:
         return self.hierarchy.signature()
@@ -329,12 +301,6 @@ def _build_spec(
         or any(not isinstance(source, str) or not source.strip() for source in default_test_folders)
     ):
         raise ValueError(f"dataset.json.default_test_folders 必须是来源文件夹字符串列表：{directory}")
-    configured_supplement = config.get("supplement_dir")
-    supplement_dir = (
-        str(configured_supplement).strip() or None
-        if isinstance(configured_supplement, str)
-        else None
-    )
     return DatasetSpec(
         dataset_id=dataset_id,
         display_name=str(config.get("display_name", "")).strip() or dataset_id,
@@ -343,7 +309,6 @@ def _build_spec(
         bad_bands=bad_bands,
         hierarchy=hierarchy,
         is_default=bool(config.get("default", False)),
-        supplement_dir=supplement_dir,
         taxonomy_path=taxonomy_path,
         taxonomy_mapping=mapping,
         cosmic_removal=cosmic_removal,

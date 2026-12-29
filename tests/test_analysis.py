@@ -197,7 +197,10 @@ def test_preload_train_archive_respects_flag_and_validates_split(tmp_path, monke
 
     hierarchy = HierarchySpec.flat()
     dataset_index = DatasetIndex(train_root, hierarchy=hierarchy, load_intensity_enable=False)
-    write_shared_config(exp_dir / SHARED_CONFIG_NAME, build_config({"label_schema": hierarchy.label_schema, "target_points": 3}))
+    write_shared_config(exp_dir / SHARED_CONFIG_NAME, build_config({
+        "label_schema": hierarchy.label_schema, "target_points": len(wn),
+        "cut_min": float(wn[0]), "cut_max": float(wn[-1]),
+    }))
     write_hierarchy_meta(
         exp_dir / HIERARCHY_META_FILE_NAME,
         build_hierarchy_meta(hierarchy, dataset_index.get_class_names("level_1")),

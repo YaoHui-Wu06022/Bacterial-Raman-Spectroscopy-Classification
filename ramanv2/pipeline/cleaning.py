@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ramanv2.data.arc_data import is_arc_data_name, iter_arc_data_paths
+from ramanv2.data.arc_data import has_arc_data, is_arc_data_name, iter_arc_data_paths
 from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report, load_calibration_report
 from ramanv2.data.naming import BEAD_FOLDER_NAME, DATE_PATTERN, MANUAL_DELETE_RELATIVE, PIPELINE_RESERVED_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
@@ -26,10 +26,13 @@ from ramanv2.pipeline.lineage import (
     mark_folders_reviewed,
     record_cosmic_regeneration,
     record_manual_move,
-    remove_source_folder,
+    retire_unbuilt_dates,
+    stage_folder_removal,
     write_folder_lineage,
 )
-from ramanv2.pipeline.state import COMMIT_LOG_NAME, CleaningState, PipelineState, invalidate_downstream, write_pipeline_state
+from ramanv2.pipeline.state import (
+    COMMIT_LOG_NAME, CleaningState, PipelineState, invalidate_downstream, set_full_init_pending_dates, write_pipeline_state,
+)
 
 
 # 清洗扫描只跳过流水线目录，保留小球供日期级审核。
@@ -144,12 +147,21 @@ def sync_legacy_approved_bead(
 
 
 def scan_review_folder_names(date_dir: Path) -> set[str]:
-    """浅扫一个日期的审核目录，保留小球和空目录。"""
+    """只纳入有光谱的审核目录，找到首条即停止，不读取谱内容。"""
     try:
         with os.scandir(date_dir) as entries:
-            return {entry.name for entry in entries if entry.name not in SPECIAL_FOLDER_NAMES and entry.is_dir()}
+            return {
+                entry.name for entry in entries
+                if not entry.name.startswith(".") and entry.name not in SPECIAL_FOLDER_NAMES
+                and entry.is_dir() and has_arc_data(entry.path)
+            }
     except (FileNotFoundError, NotADirectoryError):
         return set()
+
+
+def scan_review_catalog(root: Path) -> dict[str, set[str]]:
+    """按日期收集实际存在的审核目录，供页面缓存与流水线自检共用。"""
+    return {date: scan_review_folder_names(root / date) for date in scan_date_names(root)}
 
 
 def scan_review_folders(
@@ -195,10 +207,19 @@ def refresh_completed_dates(state: CleaningState) -> None:
     state.completed_date_names = {
         date_name
         for date_name, folder_names in state.folder_catalog.items()
-        if folder_names and all(
-            f"{date_name}/{folder_name}" in state.completed_folder_keys
-            for folder_name in folder_names
-        )
+        if folder_names - {BEAD_FOLDER_NAME} and state.is_catalog_complete(date_name)
+    }
+
+
+def _clear_folder_reviews(state: CleaningState, keys: set[str]) -> None:
+    """只清除指定文件夹的审核进度与草稿，保留目录清单和已提交的移除记录。"""
+    state.completed_folder_keys.difference_update(keys)
+    for key in keys:
+        state.folder_page_indices.pop(key, None)
+    prefixes = tuple(f"{key}/" for key in keys)
+    state.marked_paths = {path for path in state.marked_paths if not path.startswith(prefixes)}
+    state.mark_reasons = {
+        path: reasons for path, reasons in state.mark_reasons.items() if not path.startswith(prefixes)
     }
 
 
@@ -209,18 +230,11 @@ def discard_removed_folder(state: CleaningState, folder: ReviewFolder) -> None:
         folder_names.discard(folder.folder_name)
         if not folder_names:
             state.folder_catalog.pop(folder.date_name, None)
-    key = folder.key
-    state.completed_folder_keys.discard(key)
-    state.folder_page_indices.pop(key, None)
+    if state.current_folder_key == folder.key:
+        state.current_folder_key = None
+    _clear_folder_reviews(state, {folder.key})
     if folder.folder_name == BEAD_FOLDER_NAME:
         state.bead_review_fingerprints.pop(folder.date_name, None)
-    prefix = f"{key}/"
-    state.marked_paths = {path for path in state.marked_paths if not path.startswith(prefix)}
-    state.mark_reasons = {
-        path: reasons
-        for path, reasons in state.mark_reasons.items()
-        if not path.startswith(prefix)
-    }
     refresh_completed_dates(state)
 
 
@@ -229,14 +243,25 @@ def reopen_date_review(
     date_name: str,
     folders: list[ReviewFolder],
     *,
+    selected_names: set[str] | None = None,
     bead_fingerprint: str | None = None,
 ) -> list[ReviewFolder]:
-    """重置当日普通样本的审核状态；小球已审核且数据未变化时保留完成状态。"""
+    """folders 为当日完整清单。省略选择时复审整日，显式空选不改变任何状态。"""
+    if any(folder.date_name != date_name for folder in folders):
+        raise ValueError("复审文件夹必须属于所选日期")
+    folder_names = {folder.folder_name for folder in folders}
+    normal_names = folder_names - {BEAD_FOLDER_NAME}
+    if selected_names is None:
+        selected_names = normal_names
+    elif not selected_names:
+        return []
+    elif not selected_names <= normal_names:
+        raise ValueError("只能选择当日存在的普通样本文件夹")
+
     bead_key = f"{date_name}/{BEAD_FOLDER_NAME}"
-    has_bead = any(folder.folder_name == BEAD_FOLDER_NAME for folder in folders)
     saved_fingerprint = state.bead_review_fingerprints.get(date_name)
     keep_bead_completed = (
-        has_bead
+        BEAD_FOLDER_NAME in folder_names
         and bead_key in state.completed_folder_keys
         and (
             saved_fingerprint is None
@@ -244,23 +269,26 @@ def reopen_date_review(
             or saved_fingerprint == bead_fingerprint
         )
     )
-    preserved_fingerprint = (
-        bead_fingerprint if bead_fingerprint is not None else saved_fingerprint
-    )
-
-    discard_removed_date(state, date_name)
-    folder_names = {folder.folder_name for folder in folders}
-    if folder_names:
-        state.folder_catalog[date_name] = folder_names
+    # 小球单独按指纹判断，不能随普通样本的全选一起重置。
+    reopened = [
+        folder for folder in folders
+        if folder.folder_name in selected_names
+        or (folder.folder_name == BEAD_FOLDER_NAME and not keep_bead_completed)
+    ]
+    if selected_names == normal_names:
+        discard_removed_date(state, date_name)
+    else:
+        _clear_folder_reviews(state, {folder.key for folder in reopened})
     if keep_bead_completed:
         state.completed_folder_keys.add(bead_key)
-        if preserved_fingerprint is not None:
-            state.bead_review_fingerprints[date_name] = preserved_fingerprint
+        fingerprint = bead_fingerprint if bead_fingerprint is not None else saved_fingerprint
+        if fingerprint is not None:
+            state.bead_review_fingerprints[date_name] = fingerprint
+    else:
+        state.bead_review_fingerprints.pop(date_name, None)
+    if folder_names:
+        state.folder_catalog[date_name] = folder_names
     refresh_completed_dates(state)
-
-    reopened = [
-        folder for folder in folders if folder.key not in state.completed_folder_keys
-    ]
     state.current_date_name = date_name if reopened else None
     state.current_folder_key = None
     return reopened
@@ -268,21 +296,21 @@ def reopen_date_review(
 
 def run_reopen_review(
     root: Path, shift_root: Path, state: PipelineState, date: str,
-    expected_names: set[str],
+    expected_names: set[str], selected_names: set[str],
 ) -> list[ReviewFolder]:
     """确认时重扫目录，名单过期则不写入。复审状态与普通样本来源记录一起提交。"""
     names = scan_review_folder_names(root / date)
-    if names != expected_names:
+    if names != expected_names or not selected_names or not selected_names <= names - {BEAD_FOLDER_NAME}:
         return []
     working = state.copy()
     if BEAD_FOLDER_NAME in names:
         sync_legacy_approved_bead(root, shift_root, working.cleaning, date)
     folders = [ReviewFolder(f"{date}/{name}", date, name, ()) for name in sorted(names, key=build_natural_key)]
     reopened = reopen_date_review(
-        working.cleaning, date, folders,
+        working.cleaning, date, folders, selected_names=selected_names,
         bead_fingerprint=compute_bead_fingerprint(root, date) if BEAD_FOLDER_NAME in names else None,
     )
-    keys = [f"{date}/{name}" for name in names - {BEAD_FOLDER_NAME}]
+    keys = [f"{date}/{name}" for name in selected_names]
     mark_folders_reviewed(root, keys, reviewed=False, state=working)
     state.__dict__.update(working.__dict__)
     return reopened
@@ -290,6 +318,9 @@ def run_reopen_review(
 
 def discard_removed_date(state: CleaningState, date_name: str) -> None:
     """移除已物理删除日期的全部清洗记录。"""
+    if state.current_date_name == date_name:
+        state.current_date_name = None
+        state.current_folder_key = None
     state.folder_catalog.pop(date_name, None)
     state.bead_review_fingerprints.pop(date_name, None)
     prefix = f"{date_name}/"
@@ -348,33 +379,98 @@ def reconcile_bead_reviews(root: Path, shift_root: Path, pipeline: PipelineState
     return changed
 
 
+def _prune_empty_shift_dirs(shift: Path, catalog: dict[str, set[str]]) -> None:
+    """仅移除空的校准目录或失去来源的空目录，不跟随链接，不递归删除。"""
+    if not shift.is_dir() or shift.is_symlink() or shift.is_junction():
+        return
+    for date in scan_date_names(shift):
+        directory = shift / date
+        if directory.is_symlink() or directory.is_junction():
+            continue
+        sources = catalog.get(date, set())
+        try:
+            with os.scandir(directory) as entries:
+                children = [
+                    Path(e.path) for e in entries
+                    if e.name not in sources and not e.name.startswith(".") and e.is_dir(follow_symlinks=False)
+                ]
+            for child in children:
+                if not child.is_junction() and not any(child.iterdir()):
+                    child.rmdir()
+            if not any(directory.iterdir()):
+                directory.rmdir()
+        except OSError:
+            # 并发发布、占用或权限不足时留待下次扫描。
+            continue
+
+
+def _reconcile_unbuilt_dates(root: Path, pipeline: PipelineState, active: set[str]) -> bool:
+    """已有建集记录或仍有校准文件的日期留待显式同步，避免掩盖下游残留。"""
+    report = pipeline.dataset_builds.get("full_init")
+    if not report:
+        return False
+    pending = set(report.get("pending_dates", ()))
+    candidates = pending - active - pipeline.init_generated_dates - set(report.get("source_dates", ()))
+    if not candidates:
+        return False
+    candidates.difference_update(item["source"].partition("/")[0] for item in report.get("test_exports", ()))
+    candidates = {
+        date for date in candidates
+        if _parse_date_name(date) and not (root.parent / "shift_data" / date).exists()
+    }
+    if not candidates:
+        return False
+    retired = retire_unbuilt_dates(root, candidates)
+    if not retired:
+        return False
+    set_full_init_pending_dates(report, pending - retired)
+    return True
+
+
 def reconcile_cleaning_records(
     root_dir: Path | str, pipeline: PipelineState, *, physical_catalog: dict[str, set[str]] | None = None,
 ) -> bool:
-    """按当前磁盘清理已删除日期和文件夹的历史审核记录，并校验小球数据变化。"""
+    """核对活动审核状态、小球指纹和无来源待办，清理空校准目录。"""
     root = Path(root_dir).resolve()
-    changed = reconcile_bead_reviews(root, root.parent / "shift_data", pipeline)
+    if not root.is_dir():
+        return False
+    if physical_catalog is None:
+        physical_catalog = scan_review_catalog(root)
+    shift = root.parent / "shift_data"
+    _prune_empty_shift_dirs(shift, physical_catalog)
+    changed = reconcile_bead_reviews(root, shift, pipeline)
     state = pipeline.cleaning
-    for date_name in list(state.folder_catalog):
-        if physical_catalog is None:
-            date_dir = root / date_name
-            physical_names = scan_review_folder_names(date_dir) if date_dir.is_dir() else None
-        else:
-            physical_names = physical_catalog.get(date_name)
-        if physical_names is None:
+    known = state.folder_catalog.keys() | state.bead_review_fingerprints.keys()
+    known.update(key.partition("/")[0] for key in state.completed_folder_keys)
+    for date_name in known:
+        physical_names = physical_catalog.get(date_name)
+        if not physical_names:
             discard_removed_date(state, date_name)
             changed = True
             continue
-        for folder_name in list(state.folder_catalog.get(date_name, set())):
-            if folder_name not in physical_names:
-                discard_removed_folder(
-                    state,
-                    ReviewFolder(f"{date_name}/{folder_name}", date_name, folder_name, ()),
-                )
-                changed = True
+        names = state.folder_catalog.setdefault(date_name, set())
+        if physical_names - names:
+            if BEAD_FOLDER_NAME in physical_names - names:
+                sync_legacy_approved_bead(root, shift, state, date_name)
+            names.update(physical_names)
+            changed = True
+        for folder_name in names - physical_names:
+            discard_removed_folder(
+                state,
+                ReviewFolder(f"{date_name}/{folder_name}", date_name, folder_name, ()),
+            )
+            changed = True
     before_dates = set(state.completed_date_names)
     refresh_completed_dates(state)
-    return changed or before_dates != state.completed_date_names
+    active = {date for date, names in physical_catalog.items() if names - {BEAD_FOLDER_NAME}}
+    if pipeline.affine_completed_dates - active:
+        pipeline.affine_completed_dates.intersection_update(active)
+        changed = True
+    if state.current_date_name and state.current_date_name not in active:
+        state.current_date_name = state.current_folder_key = None
+        changed = True
+    retired = _reconcile_unbuilt_dates(root, pipeline, active)
+    return changed or retired or before_dates != state.completed_date_names
 
 
 def mark_paths(state: CleaningState, paths: set[str] | list[str] | tuple[str, ...], reason: str) -> None:
@@ -541,20 +637,12 @@ def commit_folder_items(
     folder: ReviewFolder,
 ) -> CommitResult:
     """整夹归档到 cosmic/delete/folder_delete，只标记 init 待重建。"""
-    root = Path(root_dir).resolve()
+    if folder.key != f"{folder.date_name}/{folder.folder_name}":
+        raise ValueError("审核文件夹与归档路径不一致")
     working = state.copy()
-    source = root / folder.date_name / folder.folder_name
-    manual = root / MANUAL_DELETE_RELATIVE / folder.date_name / folder.folder_name
-    archive = root / "delete" / "folder_delete" / folder.date_name / folder.folder_name
-    if any(not path.resolve().is_relative_to(root) for path in (source, manual, archive)):
-        raise ValueError("删除路径超出 cosmic 目录")
-    with preserve_paths([source, manual, archive, lineage_path(root), Path(state_path)]):
-        result = remove_source_folder(root, folder.key)
+    with stage_folder_removal(root_dir, folder.key, state_path=state_path) as result:
         paths = tuple(result["moved_paths"])
-        working.cleaning.marked_paths.difference_update(paths)
         working.cleaning.committed_paths.update(paths)
-        for path in paths:
-            working.cleaning.mark_reasons.pop(path, None)
         discard_removed_folder(working.cleaning, folder)
         invalidate_downstream(working, [folder.date_name])
         write_pipeline_state(state_path, working)
@@ -584,6 +672,7 @@ __all__ = [
     "reopen_date_review",
     "run_reopen_review",
     "scan_date_names",
+    "scan_review_catalog",
     "scan_review_folder_names",
     "scan_review_folders",
     "sync_folder_catalog",

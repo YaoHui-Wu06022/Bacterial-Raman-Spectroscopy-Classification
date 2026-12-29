@@ -7,6 +7,16 @@ import numpy as np
 from .bad_bands import build_valid_mask
 
 
+def resolve_baseline_fit_range(
+    cut_min: float, cut_max: float, baseline_fit_min: float | None = None, baseline_fit_max: float | None = None,
+) -> tuple[float, float]:
+    """基线窗默认比裁切范围两端各宽 200 cm⁻¹，拟合时只取实测点。"""
+    return (
+        float(cut_min) - 200.0 if baseline_fit_min is None else float(baseline_fit_min),
+        float(cut_max) + 200.0 if baseline_fit_max is None else float(baseline_fit_max),
+    )
+
+
 def build_wn_ref(cut_min, cut_max, target_points):
     """生成裁剪和插值共同使用的均匀波数轴。"""
     return np.linspace(cut_min, cut_max, target_points)

@@ -11,8 +11,8 @@ import numpy as np
 from ramanv2.data.arc_data import read_arc_data
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.plotting import add_bad_band_spans
-from ramanv2.core.config import InputConfig
-from ramanv2.core.config import DataBuildConfig, resolve_build_config
+from ramanv2.core.config import DataBuildConfig, InputConfig, resolve_build_config
+from ramanv2.core.input_spec import build_baseline_kwargs
 from ramanv2.spectra.preprocess import fit_baseline_spectrum
 
 
@@ -54,17 +54,10 @@ def prepare_single_spectrum(
     if not wavenumbers.size or not raw_intensity.size:
         raise ValueError(f"无法读取光谱：{path}")
 
-    build_config_value = resolve_build_config(build_values)
     baseline_wavenumbers, corrected_all, baseline = fit_baseline_spectrum(
         wavenumbers,
         raw_intensity,
-        baseline_fit_min=build_config_value.baseline_fit_min,
-        baseline_fit_max=build_config_value.baseline_fit_max,
-        bad_bands=input_config.bad_bands,
-        baseline_lam=build_config_value.baseline_lam,
-        baseline_asls_p=build_config_value.baseline_asls_p,
-        baseline_max_iter=build_config_value.baseline_max_iter,
-        baseline_method=build_config_value.baseline_method,
+        **build_baseline_kwargs(input_config, resolve_build_config(build_values)),
     )
     if baseline_wavenumbers.size < 10:
         raise ValueError(f"基线拟合范围内的有效波数点不足：{path}")

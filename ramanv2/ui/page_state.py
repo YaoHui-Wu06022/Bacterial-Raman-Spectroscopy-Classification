@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from time import monotonic
 
 import streamlit as st
 
+from ramanv2.pipeline.cleaning import reconcile_cleaning_records, refresh_completed_dates, scan_review_catalog
 from ramanv2.pipeline.db import load_lineage_revision
 from ramanv2.pipeline.lineage import collect_lineage_date_progress, lineage_path
 from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
@@ -29,6 +31,8 @@ INVALIDATE_SPECTRA = UI_CACHE_NAMES
 INVALIDATE_ALL = UI_CACHE_NAMES
 
 _FLASH_KEY = "ui_flash"
+_SELF_CHECK_KEY = "pipeline_self_check"
+_SELF_CHECK_TTL = 60
 
 
 @st.cache_resource(show_spinner=False)
@@ -126,13 +130,32 @@ def load_page_state(context: PageContext) -> PipelineState:
     state = load_page_review_state(context)
     root = context.data_root
     if root.is_dir() and lineage_path(root).is_file():
-        cleaning_dates, affine_dates, init_dates = _cached_lineage_progress(
+        progress = _cached_lineage_progress(
             str(root), pipeline_lineage_revision(context), ui_cache_version("cleaning"),
         )
-        state.cleaning.completed_date_names = cleaning_dates - state.cleaning.pending_catalog_dates()
-        state.affine_completed_dates = affine_dates
-        state.init_generated_dates = init_dates
+        state.apply_lineage_progress(*progress)
     return state
+
+
+def load_checked_page_state(context: PageContext) -> tuple[PipelineState, dict[str, set[str]]]:
+    """三个流水线页面共享目录自检结果，审核状态仍按数据库版本读取。"""
+    state = load_page_state(context)
+    root = context.data_root
+    if not root.is_dir():
+        st.session_state.pop(_SELF_CHECK_KEY, None)
+        return state, {}
+
+    key = (root, ui_cache_version("cleaning"))
+    cached = st.session_state.get(_SELF_CHECK_KEY)
+    if cached and cached[0] == key and monotonic() < cached[1]:
+        refresh_completed_dates(state.cleaning)
+        return state, cached[2]
+
+    catalog = scan_review_catalog(root)
+    if reconcile_cleaning_records(root, state, physical_catalog=catalog):
+        write_page_state(context, state)
+    st.session_state[_SELF_CHECK_KEY] = (key, monotonic() + _SELF_CHECK_TTL, catalog)
+    return state, catalog
 
 
 def write_page_state(context: PageContext, state: PipelineState) -> None:

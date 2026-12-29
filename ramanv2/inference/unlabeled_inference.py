@@ -208,18 +208,15 @@ def _predict_folder(
     """推理一个样本文件夹的 shift_data 全部光谱，并聚合 top-1 多数票。"""
     from ramanv2.inference.predictor import predict_spectrum
     from ramanv2.inference.spectrum_input import list_spectrum_paths
-    from ramanv2.spectra.preprocess import preprocess_single_spectrum
+    from ramanv2.data.preprocessing import preprocess_source_spectrum, resolve_day_depth
 
     rows: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
+    day_depth = resolve_day_depth(shift_dir, options)
     for path in list_spectrum_paths(shift_dir):
         try:
             wavenumbers, intensity = read_arc_data(path)
-            output_axis, spectrum = preprocess_single_spectrum(
-                wavenumbers,
-                intensity,
-                **options,
-            )
+            output_axis, spectrum = preprocess_source_spectrum(path, wavenumbers, intensity, options, day_depth)
             if output_axis is None or spectrum is None:
                 raise ValueError("预处理未产生有效光谱")
             inputs = preprocessor.preprocess_intensity(spectrum)

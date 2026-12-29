@@ -10,13 +10,12 @@ import numpy as np
 import torch
 
 from ramanv2.data.arc_data import list_arc_data_paths, read_arc_data
+from ramanv2.data.preprocessing import preprocess_source_spectrum
 from ramanv2.common.paths import build_natural_key
-from ramanv2.core.config import DEFAULT_BUILD_CONFIG, InputConfig
+from ramanv2.core.config import InputConfig
 from ramanv2.core.input_spec import build_preprocess_kwargs
 from ramanv2.data.runtime.input import InputPreprocessor
-from ramanv2.spectra.axis import build_wn_ref
 from ramanv2.spectra.bad_bands import build_valid_mask
-from ramanv2.spectra.preprocess import preprocess_single_spectrum
 
 
 INFERENCE_SAMPLES_PER_FOLDER = 10
@@ -25,8 +24,7 @@ _CELL_NAME_PATTERN = re.compile(r"(?:^|_)cell(\d+)", re.IGNORECASE)
 
 def build_inference_options(config: InputConfig) -> dict[str, object]:
     """独立测试和无标签推理共用实验波数轴与离线处理参数。"""
-    axis = build_wn_ref(config.cut_min, config.cut_max, config.target_points)
-    return build_preprocess_kwargs(config, DEFAULT_BUILD_CONFIG, axis)
+    return build_preprocess_kwargs(config)
 
 
 def _cell_key(file_name: str) -> str:
@@ -127,11 +125,7 @@ def _resolve_input_intensity(
         if axis.shape == reference.shape and np.allclose(axis, reference, rtol=0, atol=1e-3):
             return np.asarray(values, dtype=np.float32)
     if preprocess_options is not None:
-        output_axis, spectrum = preprocess_single_spectrum(
-            wavenumbers,
-            intensities,
-            **preprocess_options,
-        )
+        output_axis, spectrum = preprocess_source_spectrum(source_path, wavenumbers, intensities, preprocess_options)
         if output_axis is not None and spectrum is not None and int(spectrum.size) == int(point_count):
             return np.asarray(spectrum, dtype=np.float32)
     raise ValueError(

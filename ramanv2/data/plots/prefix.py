@@ -12,7 +12,7 @@ from typing import Callable
 
 import numpy as np
 
-from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix
+from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_2019_spectrum, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.arc_data import is_arc_data_name, list_arc_data_paths, read_raw_arc_data
 from ramanv2.common.plotting import (
@@ -213,12 +213,12 @@ def build_folder_median_curves(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """逐条按训练清洗链路处理光谱，再汇总 raw、归一化与 minmax 中位谱。
 
-    预处理直接复用 :func:`preprocess_single_spectrum`，与 build_train 写入的
+    预处理直接复用 :func:`preprocess_source_spectrum`，与 build_train 写入的
     train 谱完全一致；坏段点位在绘图轴上留 NaN。
     同时给出 cache_dir 和文件摘要时优先命中缓存，只在文件夹内容变化后重算。
     """
     from ramanv2.spectra.normalize import normalize_spectrum
-    from ramanv2.spectra.preprocess import preprocess_single_spectrum
+    from ramanv2.data.preprocessing import preprocess_source_spectrum, resolve_day_depth
 
     cache_path = (
         cache_dir / f"{folder_dir.name}__{signature}.npz"
@@ -230,9 +230,9 @@ def build_folder_median_curves(
         if cached is not None:
             return cached
     input_config = config.input
-    reference_axis = build_wn_ref(input_config.cut_min, input_config.cut_max, int(input_config.target_points))
-    valid_mask = build_valid_mask(reference_axis, input_config.bad_bands)
-    options = build_preprocess_kwargs(input_config, config.cleaning, reference_axis)
+    options = build_preprocess_kwargs(input_config, config.cleaning)
+    day_depth = resolve_day_depth(folder_dir, options)
+    valid_mask = build_valid_mask(options["reference_wavenumbers"], input_config.bad_bands)
     raw_curves = []
     norm_curves = []
     minmax_curves = []
@@ -242,11 +242,7 @@ def build_folder_median_curves(
             continue
         if np.any(np.diff(wavenumbers) <= 0):
             continue
-        target_axis, corrected = preprocess_single_spectrum(
-            wavenumbers,
-            intensities,
-            **options,
-        )
+        target_axis, corrected = preprocess_source_spectrum(path, wavenumbers, intensities, options, day_depth)
         if target_axis is None:
             continue
         raw_curve = np.full(axis.shape, np.nan, dtype=np.float32)
@@ -367,6 +363,11 @@ def _scan_folder_spectra(folder: Path) -> tuple[int, str]:
     ]
     entries.sort(key=lambda item: item[0].lower())
     digest = hashlib.sha256()
+    if entries and is_2019_spectrum(folder / entries[0][0]):
+        from ramanv2.data.preprocessing import collect_2019_day_files
+
+        digest.update(b"local_background_2019_v2")
+        digest.update(repr(collect_2019_day_files(folder)).encode("utf-8"))
     for name, stat in entries:
         digest.update(name.encode("utf-8"))
         digest.update(str(stat.st_size).encode("ascii"))

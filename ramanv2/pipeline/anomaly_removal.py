@@ -11,7 +11,6 @@ from typing import Callable
 import numpy as np
 
 from ramanv2.data.heterogeneity import (
-    EXTRA_SOURCE,
     FolderReport,
     HeterogeneityReport,
     SampleReport,
@@ -19,6 +18,7 @@ from ramanv2.data.heterogeneity import (
     spectrum_version,
 )
 from ramanv2.data.arc_data import iter_arc_data_paths
+from ramanv2.data.preprocessing import collect_2019_day_files
 from ramanv2.data.naming import ANALYSIS_DELETE_RELATIVE, BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.plotting import load_pyplot
@@ -28,8 +28,6 @@ from ramanv2.common.file_ops import (
     preserve_paths,
     remove_empty_parent_directories,
 )
-from ramanv2.data.dataset_mapping import DatasetMapping
-from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.pipeline.cleaning import scan_date_names, scan_review_folders
 from ramanv2.pipeline.lineage import (
     lineage_path,
@@ -42,7 +40,6 @@ from ramanv2.pipeline.state import (
     invalidate_downstream,
     write_pipeline_state,
 )
-from ramanv2.pipeline.supplement import scan_supplement_plan
 
 
 ANALYSIS_REMOVAL_LOG_NAME = "analysis_removal_log.jsonl"
@@ -66,9 +63,8 @@ class RemovalTarget:
     sample: SampleReport
     folder: FolderReport
     archive_path: Path
-    cosmic_source: Path | None
-    shift_source: Path | None
-    extra_source: Path | None
+    cosmic_source: Path
+    shift_source: Path
 
 
 def _arc_data_names(folder: Path) -> set[str]:
@@ -79,12 +75,8 @@ def _arc_data_names(folder: Path) -> set[str]:
 def check_analysis_gate(
     data_root: Path | str,
     shift_root: Path | str,
-    supplement_root: Path | str | None,
-    init_root: Path | str,
-    mapping: DatasetMapping,
     folder_catalog: dict[str, set[str]],
     completed_folder_keys: set[str],
-    hierarchy: HierarchySpec | None = None,
 ) -> AnalysisGate:
     """检查清洗进度与 shift 可用性，不读取光谱内容。"""
     root = Path(data_root).resolve()
@@ -139,17 +131,7 @@ def check_analysis_gate(
                     f"（cosmic {len(cosmic_names)} / shift {len(shift_names)}）"
                 )
 
-    plan = None
-    if supplement_root is not None:
-        try:
-            plan = scan_supplement_plan(supplement_root, init_root, mapping, hierarchy=hierarchy)
-        except (OSError, ValueError, TypeError) as error:
-            issues.append(f"补充数据扫描失败：{error}")
-            plan = None
-        if plan is not None:
-            issues.extend(plan.errors)
-
-    if not dates_with_folders and not (plan is not None and plan.groups):
+    if not dates_with_folders:
         issues.append("没有可分析的光谱来源")
     return AnalysisGate(
         not issues,
@@ -162,70 +144,37 @@ def check_analysis_gate(
 def build_removal_targets(
     data_root: Path | str,
     shift_root: Path | str,
-    supplement_root: Path | str | None,
     report: HeterogeneityReport,
     sample_ids: list[str] | tuple[str, ...] | set[str],
 ) -> list[RemovalTarget]:
     """校验选中样本并生成归档路径；任何冲突都在移动前报错。"""
     root = Path(data_root).resolve()
     shift = Path(shift_root).resolve()
-    supplement = None if supplement_root is None else Path(supplement_root).resolve()
     dataset_root = root.parent
     archive_root = dataset_root / ANALYSIS_DELETE_RELATIVE
     samples = report.samples_by_id
     folders = report.folders_by_key
     targets: list[RemovalTarget] = []
-    seen: set[str] = set()
     for sample_id in sorted(set(sample_ids), key=build_natural_key):
-        if sample_id in seen:
-            continue
-        seen.add(sample_id)
         sample = samples.get(sample_id)
         if sample is None:
             raise ValueError(f"未知样本：{sample_id}")
         folder = folders[sample.folder_key]
-        archive_path = (
-            archive_root
-            / sample.date_name
-            / sample.folder_name
-            / sample.file_name
-        )
-        if sample.source_kind == EXTRA_SOURCE:
-            if supplement is None:
-                raise ValueError(f"缺少补充目录，无法定位样本：{sample_id}")
-            source = supplement / sample.folder_name / sample.file_name
-            targets.append(
-                RemovalTarget(
-                    sample=sample,
-                    folder=folder,
-                    archive_path=archive_path,
-                    cosmic_source=None,
-                    shift_source=None,
-                    extra_source=source,
-                )
-            )
-        else:
-            targets.append(
-                RemovalTarget(
-                    sample=sample,
-                    folder=folder,
-                    archive_path=archive_path,
-                    cosmic_source=root / sample.date_name / sample.folder_name / sample.file_name,
-                    shift_source=shift / sample.date_name / sample.folder_name / sample.file_name,
-                    extra_source=None,
-                )
-            )
+        relative = Path(sample.date_name) / sample.folder_name / sample.file_name
+        targets.append(RemovalTarget(sample, folder, archive_root / relative, root / relative, shift / relative))
     if not targets:
         raise ValueError("没有选中任何样本")
     checked_folders = set()
     for target in targets:
-        for source in (target.cosmic_source, target.shift_source, target.extra_source):
-            if source is not None and not source.is_file():
+        for source in (target.cosmic_source, target.shift_source):
+            if not source.is_file():
                 raise FileNotFoundError(f"源文件不存在：{source}")
         if target.folder.folder_key not in checked_folders:
-            source_dir = (target.shift_source or target.extra_source).parent
+            source_dir = target.shift_source.parent
             if _arc_data_names(source_dir) != set(target.folder.source_names):
                 raise ValueError(f"{target.folder.folder_key} 光谱清单已变化，请重新分析")
+            if target.sample.day_files != collect_2019_day_files(source_dir):
+                raise ValueError(f"{target.sample.date_name} 当日校正数据已变化，请重新分析")
             for sample in target.folder.samples:
                 if sample.source_version != spectrum_version(source_dir / sample.file_name):
                     raise ValueError(f"{target.folder.folder_key} 数据已变化，请重新分析")
@@ -329,7 +278,6 @@ def plot_analysis_evidence(
 def execute_analysis_removal(
     data_root: Path | str,
     shift_root: Path | str,
-    supplement_root: Path | str | None,
     state: PipelineState,
     state_path: Path | str,
     report: HeterogeneityReport,
@@ -340,26 +288,12 @@ def execute_analysis_removal(
     """归档选中样本并更新派生记录；失败时恢复已移动文件。"""
     root = Path(data_root).resolve()
     shift = Path(shift_root).resolve()
-    supplement = None if supplement_root is None else Path(supplement_root).resolve()
     state_file = Path(state_path)
     metadata_dir = state_file.parent
-    targets = build_removal_targets(root, shift, supplement, report, sample_ids)
+    targets = build_removal_targets(root, shift, report, sample_ids)
     archive_folders = {target.archive_path.parent for target in targets}
-    cosmic_folders = {
-        target.cosmic_source.parent
-        for target in targets
-        if target.cosmic_source is not None
-    }
-    shift_folders = {
-        target.shift_source.parent
-        for target in targets
-        if target.shift_source is not None
-    }
-    extra_folders = {
-        target.extra_source.parent
-        for target in targets
-        if target.extra_source is not None
-    }
+    cosmic_folders = {target.cosmic_source.parent for target in targets}
+    shift_folders = {target.shift_source.parent for target in targets}
     snapshots = [
         lineage_path(root),
         state_file,
@@ -368,7 +302,6 @@ def execute_analysis_removal(
         *sorted(archive_folders),
         *sorted(cosmic_folders),
         *sorted(shift_folders),
-        *sorted(extra_folders),
     ]
     working = state.copy()
     total = len(targets)
@@ -376,12 +309,7 @@ def execute_analysis_removal(
     if progress_callback is not None:
         progress_callback("校验源文件", total, total)
     with preserve_paths(snapshots):
-        move_files(
-            {
-                target.cosmic_source or target.extra_source: target.archive_path
-                for target in targets
-            }
-        )
+        move_files({target.cosmic_source: target.archive_path for target in targets})
         if progress_callback is not None:
             progress_callback("写入证据图", 0, total)
         for index, target in enumerate(targets, start=1):
@@ -390,63 +318,34 @@ def execute_analysis_removal(
             if progress_callback is not None:
                 progress_callback("写入证据图", index, total)
 
-        removed_shifts = 0
         for target in targets:
-            if target.shift_source is not None:
-                target.shift_source.unlink()
-                removed_shifts += 1
+            target.shift_source.unlink()
         if progress_callback is not None:
-            progress_callback("清理 shift 派生谱", removed_shifts, removed_shifts)
+            progress_callback("清理 shift 派生谱", total, total)
 
         cosmic_removed = {
-            f"{target.sample.date_name}/{target.sample.folder_name}/{target.sample.file_name}": (
-                target.archive_path.relative_to(root.parent).as_posix()
-            )
+            target.sample.sample_id: target.archive_path.relative_to(root.parent).as_posix()
             for target in targets
-            if target.cosmic_source is not None
         }
-        reasons = {
-            target.sample.sample_id: target.sample.reason or "人工选择"
-            for target in targets if target.cosmic_source is not None
-        }
-        if cosmic_removed:
-            record_analysis_removal(root, cosmic_removed, reasons)
-        dates = sorted(
-            {
-                target.sample.date_name
-                for target in targets
-                if target.cosmic_source is not None
-            },
-            key=build_natural_key,
-        )
-        invalidate_downstream(working, dates, supplement_enable=any(target.extra_source is not None for target in targets))
+        reasons = {target.sample.sample_id: target.sample.reason or "人工选择" for target in targets}
+        record_analysis_removal(root, cosmic_removed, reasons)
+        dates = sorted({target.sample.date_name for target in targets}, key=build_natural_key)
+        invalidate_downstream(working, dates)
         write_pipeline_state(state_file, working)
 
         for folder in sorted(cosmic_folders, key=str):
             remove_empty_parent_directories(folder, root)
         for folder in sorted(shift_folders, key=str):
             remove_empty_parent_directories(folder, shift)
-        if supplement is not None:
-            for folder in sorted(extra_folders, key=str):
-                remove_empty_parent_directories(folder, supplement)
 
         timestamp = datetime.now().astimezone().isoformat()
         commit_paths = sorted(cosmic_removed)
-        extra_paths = sorted(
-            f"{target.sample.folder_name}/{target.sample.file_name}"
-            for target in targets
-            if target.extra_source is not None
-        )
         commit_payload = {
             "committed_at": timestamp,
             "operation": "analysis_anomaly_removal",
             "paths": commit_paths,
-            "extra_paths": extra_paths,
             "reasons": {path: [reasons[path]] for path in commit_paths},
-            "derived_removed": {
-                "shift_data": removed_shifts,
-                "extra_data": len(extra_paths),
-            },
+            "derived_removed": {"shift_data": total},
         }
         append_json_line(metadata_dir / COMMIT_LOG_NAME, commit_payload)
 
@@ -456,12 +355,10 @@ def execute_analysis_removal(
             "reason": "analysis_anomaly_removal",
             "sample_count": total,
             "cosmic_count": len(commit_paths),
-            "extra_count": len(extra_paths),
-            "shift_removed_count": removed_shifts,
+            "shift_removed_count": total,
             "samples": [
                 {
                     "sample_id": target.sample.sample_id,
-                    "source_kind": target.sample.source_kind,
                     "archive_path": target.archive_path.relative_to(root.parent).as_posix(),
                     "verdict": target.sample.reason or "人工选择",
                     "auto_candidate": target.sample.auto_candidate,
@@ -481,8 +378,7 @@ def execute_analysis_removal(
     return {
         "sample_count": total,
         "cosmic_count": len(commit_paths),
-        "extra_count": len(extra_paths),
-        "shift_removed_count": removed_shifts,
+        "shift_removed_count": total,
         "dates": dates,
         "archive_paths": [
             target.archive_path.relative_to(root.parent).as_posix()

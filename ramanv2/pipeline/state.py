@@ -39,14 +39,11 @@ class CleaningState:
 
     def pending_catalog_dates(self) -> set[str]:
         """返回目录清单中仍有未审核文件夹（含小球）的日期。"""
-        return {
-            date_name
-            for date_name, folder_names in self.folder_catalog.items()
-            if any(
-                f"{date_name}/{folder_name}" not in self.completed_folder_keys
-                for folder_name in folder_names
-            )
-        }
+        return {date for date in self.folder_catalog if not self.is_catalog_complete(date)}
+
+    def is_catalog_complete(self, date_name: str) -> bool:
+        """这里只核对清单内的审核进度，日期是否有普通样本由调用方判断。"""
+        return all(f"{date_name}/{name}" in self.completed_folder_keys for name in self.folder_catalog[date_name])
 
     def is_reviewed_date(self, date_name: str, physical_names: set[str]) -> bool:
         """日期完成后可能新增文件夹，发布时还要核对当前在库目录。"""
@@ -147,6 +144,12 @@ class PipelineState:
     dataset_builds: dict[str, dict[str, object]] = field(default_factory=dict)
     updated_at: str | None = None
 
+    def apply_lineage_progress(self, cleaning_dates: set[str], affine_dates: set[str], init_dates: set[str]) -> None:
+        """合并来源进度时，清单里仍待审的小球或普通样本优先。"""
+        self.cleaning.completed_date_names = cleaning_dates - self.cleaning.pending_catalog_dates()
+        self.affine_completed_dates = affine_dates
+        self.init_generated_dates = init_dates
+
     def copy(self) -> "PipelineState":
         """为发布事务隔离工作状态，包括嵌套的构建报告与清洗记录。"""
         return self.from_payload(deepcopy(self.to_payload()))
@@ -219,27 +222,21 @@ def _read_dict(value: object, name: str) -> dict[str, dict[str, object]]:
 
 
 def set_full_init_pending_dates(report: dict, dates: set[str]) -> None:
-    """只结清已发布日期，保留补充数据的全量重建状态。"""
-    if report.get("status") == "pending" and not report.get("pending_dates"):
-        report["supplement_pending"] = True
+    """按尚未同步的日期更新全量构建状态。"""
     report["pending_dates"] = sorted(dates)
-    report["status"] = "pending" if dates or report.get("supplement_pending") else "ready"
+    report["status"] = "pending" if dates else "ready"
 
 
 def invalidate_downstream(
     state: PipelineState,
     date_names: list[str] | tuple[str, ...] | set[str],
-    *,
-    supplement_enable: bool = False,
 ) -> dict[str, object]:
     """源谱变化只标记 init 待重建；保留审核结论及已有 Profile 产物、记录。"""
     dates = {str(name) for name in date_names}
-    if dates or supplement_enable:
+    if dates:
         state.init_generated_dates.difference_update(dates)
         report = state.dataset_builds.get("full_init")
         if isinstance(report, dict):
-            if supplement_enable:
-                report["supplement_pending"] = True
             set_full_init_pending_dates(report, set(report.get("pending_dates", [])) | dates)
         state.dataset_builds.pop("latest", None)
     return {"invalidated_dates": sorted(dates)}
