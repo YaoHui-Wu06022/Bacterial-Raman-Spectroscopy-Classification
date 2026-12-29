@@ -177,10 +177,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def save_lineage_payload(path: Path | str, payload: dict[str, object]) -> None:
+def save_lineage_payload(
+    path: Path | str, payload: dict[str, object], *, state_payload: dict[str, object] | None = None,
+) -> None:
     """保存完整 lineage 载荷，只重建内容有变化的文件夹及其文件/产物索引。"""
     text = json.dumps(payload, ensure_ascii=False) + "\n"
     with connect(path) as connection:
+        # 审核结论和来源记录须一同提交，索引更新失败时两者一同回滚。
+        if state_payload is not None:
+            _write_state_payload(connection, state_payload)
         row = connection.execute("SELECT payload_json FROM lineage WHERE id = 1").fetchone()
         previous_text = str(row["payload_json"]) if row is not None else None
         if previous_text == text:
@@ -270,13 +275,16 @@ def load_lineage_revision(path: Path | str) -> str:
 
 
 def save_state_payload(path: Path | str, payload: dict[str, object]) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     with connect(path) as connection:
-        connection.execute(
-            "INSERT INTO pipeline_state(id, payload_json, updated_at) VALUES (1, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at",
-            (text, _now()),
-        )
+        _write_state_payload(connection, payload)
+
+
+def _write_state_payload(connection: sqlite3.Connection, payload: dict[str, object]) -> None:
+    connection.execute(
+        "INSERT INTO pipeline_state(id, payload_json, updated_at) VALUES (1, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+        (json.dumps(payload, ensure_ascii=False, indent=2) + "\n", _now()),
+    )
 
 
 def load_state_payload(path: Path | str) -> dict[str, object] | None:

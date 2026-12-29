@@ -48,6 +48,12 @@ class CleaningState:
             )
         }
 
+    def is_reviewed_date(self, date_name: str, physical_names: set[str]) -> bool:
+        """日期完成后可能新增文件夹，发布时还要核对当前在库目录。"""
+        return date_name in self.completed_date_names and bool(physical_names) and all(
+            f"{date_name}/{name}" in self.completed_folder_keys for name in physical_names
+        )
+
     def to_payload(self) -> dict[str, object]:
         return {
             "current_date_name": self.current_date_name,

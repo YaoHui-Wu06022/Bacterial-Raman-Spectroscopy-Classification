@@ -16,15 +16,15 @@ from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.pipeline.cleaning import (
     ReviewFolder,
     SpectrumItem,
+    advance_review,
     commit_folder_items,
+    commit_folder_review,
     commit_paths,
-    complete_folder,
-    compute_bead_fingerprint,
     discard_removed_folder,
     mark_paths,
     refresh_completed_dates,
     reconcile_cleaning_records,
-    reopen_date_review,
+    run_reopen_review,
     scan_date_names,
     scan_review_folder_names,
     scan_review_folders,
@@ -41,7 +41,6 @@ from ramanv2.pipeline.deleted_data import (
     scan_deleted_spectra,
 )
 from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
-from ramanv2.pipeline.lineage import mark_folders_reviewed
 from ramanv2.ui.components.spectrum_grid import (
     PAGE_SIZE,
     build_spectrum_card,
@@ -137,64 +136,6 @@ def _build_cards(root: Path, items: list[SpectrumItem]) -> list[dict[str, object
     ]
 
 
-def _next_pending_date(dates: list[str], state: PipelineState) -> str | None:
-    return next((date_name for date_name in dates if date_name not in state.cleaning.completed_date_names), None)
-
-
-def _set_next_folder_or_date(
-    state: PipelineState,
-    dates: list[str],
-    catalog: dict[str, ReviewFolder],
-) -> None:
-    remaining = _current_folders(catalog, state)
-    if remaining:
-        state.cleaning.current_folder_key = remaining[0].key
-        return
-    refresh_completed_dates(state.cleaning)
-    next_date = _next_pending_date(dates, state)
-    state.cleaning.current_date_name = next_date
-    state.cleaning.current_folder_key = None
-    _clear_date_cache()
-
-
-def _commit_current_folder(
-    context: PageContext,
-    state: PipelineState,
-    dates: list[str],
-    catalog: dict[str, ReviewFolder],
-    folder: ReviewFolder,
-) -> bool:
-    paths = set(folder.relative_paths)
-    marked = state.cleaning.marked_paths.intersection(paths)
-    result = commit_paths(
-        context.data_root,
-        state,
-        context.state_file,
-        marked,
-        shift_root=context.shift_root,
-    )
-    if result.missing_paths:
-        set_flash("cleaning", f"有 {len(result.missing_paths)} 条文件不存在，当前夹暂未完成", kind="warning")
-        return False
-    bead_fingerprint = (
-        compute_bead_fingerprint(context.data_root, folder.date_name)
-        if folder.folder_name == BEAD_FOLDER_NAME
-        else None
-    )
-    complete_folder(state.cleaning, folder, bead_fingerprint=bead_fingerprint)
-    if folder.folder_name != BEAD_FOLDER_NAME:
-        mark_folders_reviewed(context.data_root, [folder.key], reviewed=True)
-    if not (context.data_root / folder.date_name / folder.folder_name).exists():
-        catalog.pop(folder.key, None)
-        discard_removed_folder(state.cleaning, folder)
-    else:
-        catalog[folder.key] = ReviewFolder(folder.key, folder.date_name, folder.folder_name, ())
-    _set_next_folder_or_date(state, dates, catalog)
-    write_page_state(context, state)
-    invalidate_ui_cache(*INVALIDATE_CLEANING)
-    return True
-
-
 def _restore_card_data(root: Path, record: DeletedSpectrum) -> dict[str, object]:
     """将删除目录中的光谱转换为选择网格卡片。"""
     return build_spectrum_card(
@@ -224,39 +165,20 @@ def _render_reopen_section(
         st.caption("重置所选日期普通样本的审核状态；小球数据未变化时保留已审核状态")
         selected = st.selectbox("选择日期", completed, key="cleaning_reopen_date")
         if st.button("重新审核该日期", key="cleaning_reopen_confirm", width="stretch"):
-            folder_names = sorted(
-                scan_review_folder_names(context.data_root / selected),
-                key=build_natural_key,
-            )
-            folders = [
-                ReviewFolder(f"{selected}/{name}", selected, name, ())
-                for name in folder_names
-            ]
-            has_bead = BEAD_FOLDER_NAME in folder_names
-            if has_bead:
-                sync_legacy_approved_bead(
-                    context.data_root, context.shift_root, state.cleaning, selected,
+            try:
+                reopened = run_reopen_review(
+                    context.data_root, context.shift_root, state, selected, physical_catalog[selected],
                 )
-            bead_fingerprint = (
-                compute_bead_fingerprint(context.data_root, selected) if has_bead else None
-            )
-            reopened = reopen_date_review(
-                state.cleaning,
-                selected,
-                folders,
-                bead_fingerprint=bead_fingerprint,
-            )
-            normal_keys = [
-                folder.key for folder in reopened if folder.folder_name != BEAD_FOLDER_NAME
-            ]
-            if normal_keys:
-                mark_folders_reviewed(context.data_root, normal_keys, reviewed=False)
+            except UI_ACTION_ERRORS as error:
+                render_action_error("重新审核", error)
+                return
+            if not reopened:
+                invalidate_ui_cache(*INVALIDATE_CLEANING)
+                set_flash("cleaning", "文件夹列表已变化，请重新选择。", kind="warning")
+                st.rerun()
             _clear_date_cache()
             invalidate_ui_cache(*INVALIDATE_CLEANING)
-            write_page_state(context, state)
-            if not reopened:
-                set_flash("cleaning", f"{selected} 没有待复审的普通样本文件夹", kind="info")
-            elif has_bead and f"{selected}/{BEAD_FOLDER_NAME}" in state.cleaning.completed_folder_keys:
+            if BEAD_FOLDER_NAME in physical_catalog[selected] and f"{selected}/{BEAD_FOLDER_NAME}" in state.cleaning.completed_folder_keys:
                 set_flash("cleaning", f"{selected} 的普通样本已重新进入审核队列（保留小球审核状态）")
             else:
                 set_flash("cleaning", f"{selected} 已重新进入审核队列")
@@ -887,12 +809,10 @@ def render_cleaning_page(context: PageContext) -> None:
         _render_auxiliary_sections(context, state, physical_catalog)
         return
 
-    pending_dates = [date_name for date_name in dates if date_name not in state.cleaning.completed_date_names]
     current_date = state.cleaning.current_date_name
-    if current_date not in pending_dates:
-        current_date = pending_dates[0] if pending_dates else None
-        state.cleaning.current_date_name = current_date
-        state.cleaning.current_folder_key = None
+    if current_date not in dates or current_date in state.cleaning.completed_date_names:
+        advance_review(state.cleaning, dates)
+        current_date = state.cleaning.current_date_name
         if current_date is not None:
             write_page_state(context, state)
 
@@ -909,8 +829,7 @@ def render_cleaning_page(context: PageContext) -> None:
     folders = _current_folders(catalog, state)
     if not folders:
         refresh_completed_dates(state.cleaning)
-        state.cleaning.current_date_name = _next_pending_date(dates, state)
-        state.cleaning.current_folder_key = None
+        advance_review(state.cleaning, dates)
         _clear_date_cache()
         write_page_state(context, state)
         st.rerun()
@@ -1003,7 +922,12 @@ def _render_current_folder(
             width="stretch",
         ):
             state = load_page_state(context)
-            _commit_current_folder(context, state, dates, catalog, current_folder)
+            try:
+                commit_folder_review(context.data_root, state, current_folder, dates, catalog)
+            except UI_ACTION_ERRORS as error:
+                render_action_error("完成当前夹", error)
+                return
+            invalidate_ui_cache(*INVALIDATE_CLEANING)
             st.rerun()
         def remove_current_folder() -> None:
             state = load_page_state(context)
@@ -1013,7 +937,7 @@ def _render_current_folder(
             else:
                 catalog.pop(current_folder.key, None)
                 discard_removed_folder(state.cleaning, current_folder)
-                _set_next_folder_or_date(state, dates, catalog)
+                advance_review(state.cleaning, dates, catalog)
                 _clear_date_cache()
                 invalidate_ui_cache(*INVALIDATE_CLEANING_DATASET)
                 set_flash(

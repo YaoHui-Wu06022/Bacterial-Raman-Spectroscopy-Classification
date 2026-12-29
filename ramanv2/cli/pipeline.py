@@ -163,19 +163,17 @@ def run_command(args: argparse.Namespace) -> int:
         output_root = args.output_root or spec.shift_dir
         from ramanv2.data.arc_data import has_arc_data
 
-        if not dates and spec.cosmic_dir.is_dir():
-            from ramanv2.pipeline.cleaning import scan_date_names
-
-            dates = scan_date_names(spec.cosmic_dir)
-        bead_dates = [
-            date_name for date_name in dates
-            if has_arc_data(Path(source_root) / date_name / BEAD_FOLDER_NAME, recursive=True)
-        ]
-        flat_dates = [date_name for date_name in dates if date_name not in set(bead_dates)]
+        bead_dates, flat_dates = [], []
+        for date in dates:
+            has_bead = has_arc_data(Path(source_root) / date / BEAD_FOLDER_NAME, recursive=True)
+            (bead_dates if has_bead else flat_dates).append(date)
         reports = run_affine_calibration(source_root, bead_dates, output_root)
-        reports += run_identity_affine(source_root, flat_dates, output_root)
-        record_affine_reports(state, state_path, reports, pop_latest=True)
-        print(json.dumps(reports, ensure_ascii=False, indent=2))
+        identity = run_identity_affine(source_root, flat_dates, output_root)
+        # 未通过审核的 identity 请求不能清掉已有的仿射记录。
+        to_record = reports + [item for item in identity if item["status"] == "manual_approved"]
+        if to_record:
+            record_affine_reports(state, state_path, to_record, pop_latest=True)
+        print(json.dumps(reports + identity, ensure_ascii=False, indent=2))
         return 0
     if args.command == "init":
         from ramanv2.pipeline.supplement import run_full_init

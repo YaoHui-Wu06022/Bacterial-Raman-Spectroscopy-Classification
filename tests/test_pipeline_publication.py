@@ -166,6 +166,57 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
     assert (raw / "cell1.arc_data").read_bytes() == original
 
 
+def test_identity_requires_current_folder_reviews(init_paths, monkeypatch):
+    spec, state, path, _, _ = init_paths
+    root, shift, date = spec.cosmic_dir, spec.shift_dir, "20240101"
+    report = shift / date / "shift/affine.json"
+    original = report.read_bytes()
+    folders = cleaning.scan_review_folders(root, [date])
+    for folder in folders:
+        result, = calibration.run_identity_affine(root, [date], shift)
+        assert result["status"] == "error" and "审核" in result["error"]
+        assert report.read_bytes() == original
+        cleaning.complete_folder(state.cleaning, folder)
+        lineage.mark_folders_reviewed(root, [folder.key])
+        write_pipeline_state(path, state)
+
+    result, = calibration.run_identity_affine(root, [date], shift)
+    assert result["status"] == "manual_approved" and result["spectrum_count"] == 2
+    original = report.read_bytes()
+    database = path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(calibration, "write_pipeline_state", _fail_after_state_write)
+        with pytest.raises(RuntimeError, match="forced failure"):
+            calibration.run_date_rebuild(root, shift, state, path, date)
+    assert path.read_bytes() == database and report.read_bytes() == original
+    added = root / date / "A2/new.arc_data"
+    write_arc_data(added, AXIS, AXIS)
+    assert calibration.run_identity_affine(root, [date], shift)[0]["status"] == "error"
+    assert not (shift / date / "A2").exists()
+    added.unlink()
+    cleaning.reopen_date_review(state.cleaning, date, folders)
+    write_pipeline_state(path, state)
+    assert calibration.rebuild_shift_data(root, shift, [date])[0]["status"] == "error"
+    assert report.read_bytes() == original
+
+
+def test_review_and_lineage_commit_together(init_paths, monkeypatch):
+    spec, state, path, _, _ = init_paths
+    root, date = spec.cosmic_dir, "20240101"
+    folders = {f.key: f for f in cleaning.scan_review_folders(root, [date])}
+    cleaning.sync_folder_catalog(state.cleaning, list(folders.values()))
+    for folder in folders.values():
+        cleaning.commit_folder_review(root, state, folder, [date], folders)
+    before = state.to_payload()
+    assert date in state.cleaning.completed_date_names
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_write_folder_index", Mock(side_effect=RuntimeError("index failed")))
+        with pytest.raises(RuntimeError, match="index failed"):
+            cleaning.run_reopen_review(root, spec.shift_dir, state, date, {"A1", "B1"})
+    assert state.to_payload() == load_pipeline_state(path).to_payload() == before
+    assert lineage.load_folder_lineage(root)["folders"][f"{date}/A1"]["reviewed"]
+
+
 def test_bead_review_isolation_and_regeneration(init_paths):
     spec, state, state_path, _, _ = init_paths
     date = "20250101"
@@ -318,6 +369,15 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
         return [target]
 
     monkeypatch.setattr(dataset_sync, "build_prefix_plots_for_groups", save_plot)
+    original = path.read_bytes()
+    test_group = spec.init_test_dir / report["test_exports"][0]["target"]
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset_sync, "write_pipeline_state", _fail_after_state_write)
+        with pytest.raises(RuntimeError, match="forced failure"):
+            dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
+    assert path.read_bytes() == original and (test_group / "cell2.arc_data").is_file()
+    assert not (spec.init_dir / "G" / test_group.name).exists()
+    assert not (spec.fig_dir / "G/B.png").exists()
     dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
     report = state.dataset_builds["full_init"]
     assert report["test_files"] == report["date_stats"][date]["test_files"] == 0

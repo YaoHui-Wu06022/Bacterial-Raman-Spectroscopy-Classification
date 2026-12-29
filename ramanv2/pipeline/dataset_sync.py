@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,7 @@ from ramanv2.data.arc_data import (
 from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, is_date_name, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import preserve_paths, publish_file, rename_directory, remove_path
-from ramanv2.pipeline.init_builder import build_init_datasets, spectrum_file_entries
+from ramanv2.pipeline.init_builder import build_init_datasets, collect_init_dates, spectrum_file_entries
 from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.calibration.affine import load_calibration_report
@@ -89,6 +90,26 @@ def run_init_to_test(
     return _run_dataset_transfer(data_root, init_root, mapping, state, state_file, source_id, True, hierarchy)
 
 
+@contextmanager
+def _stage_dataset_transfer(source: Path, target: Path):
+    """迁移后只读光谱，绘图或登记失败时原目录改名移回，无需复制全部光谱。"""
+    if target.exists():
+        raise FileExistsError(f"目标文件夹已存在：{target}")
+    created_parent = not target.parent.exists()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    moved = False
+    try:
+        rename_directory(source, target)
+        moved = True
+        yield
+    except Exception:
+        if moved:
+            rename_directory(target, source)
+        if created_parent and not any(target.parent.iterdir()):
+            target.parent.rmdir()
+        raise
+
+
 def _run_dataset_transfer(
     data_root: Path,
     init_root: Path,
@@ -155,26 +176,18 @@ def _run_dataset_transfer(
         raise ValueError(f"种前缀 {prefix} 未映射到属，请先补充分类名单")
     if record.get("init_pending") or filenames != {p.name for p in iter_arc_data_paths(data_root / source_id)}:
         raise ValueError("所选数据尚未同步源谱变更，请先按日期更新后再迁移")
-    init_parent = (init_root / hierarchy.init_relative_dir(folder_name)).resolve()
+    group_dir = hierarchy.init_relative_dir(folder_name)
+    init_parent = (init_root / group_dir).resolve()
     if init_parent != init_root.resolve() and init_root.resolve() not in init_parent.parents:
         raise ValueError("init 分组目录超出 init")
-    group_key = hierarchy.init_relative_dir(folder_name).as_posix()
-    if to_test_enable:
-        if source.parent != init_parent:
-            raise ValueError("init 的分组目录与种前缀映射不一致")
-        # 统一编号后文件夹名已唯一，移入 init_test 保持原名、扁平存放。
-        target = test_root / source.name
-    else:
-        # 移回 init 保持原名，放入对应分组目录。
-        target = init_parent / source.name
-    if target.exists():
-        raise FileExistsError(f"目标文件夹已存在：{target}")
+    group_key = group_dir.as_posix()
+    if to_test_enable and source.parent != init_parent:
+        raise ValueError("init 的分组目录与种前缀映射不一致")
+    target = (test_root if to_test_enable else init_parent) / source.name
     figure_root = init_root.parent / "fig_init"
     plot_path = figure_root / group_key / f"{prefix}.png"
-    snapshots = [source, target if target.parent.exists() else target.parent, plot_path, lineage_path(data_root), state_file]
-    with preserve_paths(snapshots):
-        target.parent.mkdir(parents=True, exist_ok=True)
-        rename_directory(source, target)
+    snapshots = [plot_path, lineage_path(data_root), state_file]
+    with preserve_paths(snapshots), _stage_dataset_transfer(source, target):
         with TemporaryDirectory(prefix=".test_return_plot_", dir=figure_root.parent) as temporary:
             plots = build_prefix_plots_for_groups(init_root, Path(temporary), {(group_key, prefix)})
             if plots:
@@ -210,20 +223,6 @@ def _run_dataset_transfer(
     return {"source_id": source_id, "target_dir": str(target), "spectrum_count": len(filenames)}
 
 
-def _test_exports_by_source(report: dict) -> dict[str, dict]:
-    return {entry["source"]: entry for entry in report.get("test_exports", [])}
-
-
-def _init_dates(init_root: Path) -> set[str]:
-    """只匹配目录名，避免逐条光谱调用 is_dir。"""
-    return {
-        match.group(2)
-        for _, directories, _ in os.walk(init_root)
-        for name in directories
-        if (match := CANONICAL_FOLDER_PATTERN.fullmatch(name))
-    }
-
-
 def _active_cosmic_folders(data_root: Path, date_name: str) -> dict[str, set[str]]:
     """列出日期下活动源文件夹与活动光谱名；cosmic 活动区是重建准据。"""
     date_dir = Path(data_root) / date_name
@@ -253,13 +252,13 @@ def collect_date_update_candidates(
     init_root = Path(init_root).resolve()
     report_dates = {str(value) for value in report.get("source_dates", [])}
     report_pending = {str(value) for value in report.get("pending_dates", [])}
-    test_exports = _test_exports_by_source(report)
+    test_exports = {entry["source"]: entry for entry in report.get("test_exports", [])}
     test_root = Path(report.get("test_root") or init_root.parent / TEST_ROOT_NAME)
     records = load_folder_lineage(data_root)["folders"]
     records_by_date: dict[str, dict] = {}
     for source_id, record in records.items():
         records_by_date.setdefault(record["date"], {})[source_id] = record
-    init_dates = _init_dates(init_root)
+    init_dates = collect_init_dates(init_root)
     date_names = init_dates | report_dates | report_pending
     if shift_root.is_dir():
         date_names |= {
@@ -401,7 +400,7 @@ def run_date_dataset_update(
         _validate_date_shift_coverage(active, shift_root, date_name)
         active_by_date[date_name] = active
 
-    established = set(report.get("source_dates", [])) | _init_dates(init_root)
+    established = set(report.get("source_dates", [])) | collect_init_dates(init_root)
     previous_exports = [entry for entry in report.get("test_exports", []) if entry["date"] in dates]
     established.update(entry["date"] for entry in previous_exports)
     new_dates = [date for date in dates if date not in established and active_by_date[date]]

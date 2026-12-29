@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ from ramanv2.pipeline.lineage import (
     initialize_folder_lineage,
     lineage_path,
     load_folder_lineage,
+    mark_folders_reviewed,
     record_cosmic_regeneration,
     record_manual_move,
     remove_source_folder,
@@ -264,6 +266,28 @@ def reopen_date_review(
     return reopened
 
 
+def run_reopen_review(
+    root: Path, shift_root: Path, state: PipelineState, date: str,
+    expected_names: set[str],
+) -> list[ReviewFolder]:
+    """确认时重扫目录，名单过期则不写入。复审状态与普通样本来源记录一起提交。"""
+    names = scan_review_folder_names(root / date)
+    if names != expected_names:
+        return []
+    working = state.copy()
+    if BEAD_FOLDER_NAME in names:
+        sync_legacy_approved_bead(root, shift_root, working.cleaning, date)
+    folders = [ReviewFolder(f"{date}/{name}", date, name, ()) for name in sorted(names, key=build_natural_key)]
+    reopened = reopen_date_review(
+        working.cleaning, date, folders,
+        bead_fingerprint=compute_bead_fingerprint(root, date) if BEAD_FOLDER_NAME in names else None,
+    )
+    keys = [f"{date}/{name}" for name in names - {BEAD_FOLDER_NAME}]
+    mark_folders_reviewed(root, keys, reviewed=False, state=working)
+    state.__dict__.update(working.__dict__)
+    return reopened
+
+
 def discard_removed_date(state: CleaningState, date_name: str) -> None:
     """移除已物理删除日期的全部清洗记录。"""
     state.folder_catalog.pop(date_name, None)
@@ -397,6 +421,31 @@ def complete_folder(
     refresh_completed_dates(state)
 
 
+def advance_review(state: CleaningState, dates: list[str], folder_keys: Iterable[str] = ()) -> None:
+    """沿当前目录的自然排序前进，当天没有待审文件夹时切换日期。"""
+    state.current_folder_key = next((key for key in folder_keys if key not in state.completed_folder_keys), None)
+    if state.current_folder_key is None:
+        state.current_date_name = next((date for date in dates if date not in state.completed_date_names), None)
+
+
+def commit_folder_review(
+    root: Path, state: PipelineState, folder: ReviewFolder, dates: list[str], catalog: dict[str, ReviewFolder],
+) -> None:
+    """只提交审核结论。待移除光谱必须先显式处理，避免空提交也备份整个数据库。"""
+    working = state.copy()
+    is_bead = folder.folder_name == BEAD_FOLDER_NAME
+    fingerprint = compute_bead_fingerprint(root, folder.date_name) if is_bead else None
+    complete_folder(working.cleaning, folder, bead_fingerprint=fingerprint)
+    if not (root / folder.key).exists():
+        discard_removed_folder(working.cleaning, folder)
+    advance_review(working.cleaning, dates, (key for key in catalog if key != folder.key))
+    if is_bead:
+        write_pipeline_state(lineage_path(root), working)
+    else:
+        mark_folders_reviewed(root, [folder.key], state=working)
+    state.__dict__.update(working.__dict__)
+
+
 def commit_paths(
     root_dir: Path | str,
     state: PipelineState,
@@ -518,7 +567,9 @@ __all__ = [
     "ReviewFolder",
     "SPECIAL_FOLDER_NAMES",
     "SpectrumItem",
+    "advance_review",
     "commit_folder_items",
+    "commit_folder_review",
     "commit_paths",
     "complete_folder",
     "compute_bead_fingerprint",
@@ -531,6 +582,7 @@ __all__ = [
     "reconcile_bead_reviews",
     "reconcile_cleaning_records",
     "reopen_date_review",
+    "run_reopen_review",
     "scan_date_names",
     "scan_review_folder_names",
     "scan_review_folders",

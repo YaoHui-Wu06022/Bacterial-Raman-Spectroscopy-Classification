@@ -18,7 +18,7 @@ from ramanv2.data.arc_data import (
 )
 from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, DATE_PATTERN, SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
-from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, publish_directory, read_json
+from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, read_json, stage_directory
 from ramanv2.data.count import summarize_dataset
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.profiles import TEST_ROOT_NAME
@@ -64,6 +64,16 @@ class InitBuildConflictError(FileExistsError):
         super().__init__("增量构建目标已存在：" + "; ".join(conflicts))
 
 
+def collect_init_dates(init_root: Path) -> set[str]:
+    """全量门禁和增量更新共用已发布日期，只匹配目录名，不逐谱查询文件属性。"""
+    return {
+        match.group(2)
+        for _, directories, _ in os.walk(init_root)
+        for name in directories
+        if (match := CANONICAL_FOLDER_PATTERN.fullmatch(name))
+    }
+
+
 def build_full_init(
     shift_root: Path | str,
     init_root: Path | str,
@@ -86,11 +96,7 @@ def build_full_init(
     """
     cosmic_root = Path(shift_root).resolve().parent / "cosmic_data"
     # 既有 init 日期若仍有活动源谱，必须继续通过门禁，不能重建时静默丢失。
-    required_dates = {
-        match.group(2)
-        for folder in Path(init_root).rglob("*")
-        if folder.is_dir() and (match := CANONICAL_FOLDER_PATTERN.fullmatch(folder.name))
-    }
+    required_dates = collect_init_dates(Path(init_root))
     allowed_dates = set(completed_dates)
     blocked = [
         date for date in required_dates
@@ -104,7 +110,7 @@ def build_full_init(
         if test_root is not None
         else Path(init_root).resolve().parent / TEST_ROOT_NAME
     )
-    report = build_init_datasets(
+    return build_init_datasets(
         shift_root,
         init_root,
         completed_dates,
@@ -117,7 +123,6 @@ def build_full_init(
         record_report=record_report,
         state_path=state_path,
     )
-    return report
 
 
 def build_spectrum_folder(source_folder: Path, target_folder: Path) -> int:
@@ -129,15 +134,9 @@ def build_spectrum_folder(source_folder: Path, target_folder: Path) -> int:
     files = list_arc_data_paths(source, key=lambda path: build_natural_key(path.name))
     if not files:
         raise ValueError(f"来源没有光谱：{source}")
-    temporary = create_temporary_path(target)
-    temporary.mkdir()
-    try:
+    with stage_directory(target) as temporary:
         for path in files:
             _copy_source_file(path, temporary / path.name)
-        publish_directory(temporary, target)
-    finally:
-        if temporary.exists():
-            shutil.rmtree(temporary)
     return len(files)
 
 
@@ -234,23 +233,26 @@ def build_init_datasets(
                         and match.group(2) in eligible_dates)
                 )
             )
-    _validate_test_group_targets(groups)
     if supplement_groups:
         # 测试组写在另一棵目录中，必须在复制前单独核对组名。
         test_names = {group.target_name.casefold() for group in groups if group.is_test}
         overlaps = sorted({relative.name for _, relative in supplement_groups if relative.name.casefold() in test_names})
         if overlaps:
             raise ValueError("补充组与 init_test 来源组同名：" + "、".join(overlaps))
-    temporary_roots = _create_temporary_roots(destination_roots)
+    temporary_roots: dict[str, Path] = {}
     date_stats: dict[str, dict[str, int]] = {
         date_name: {"source_files": 0, "output_files": 0, "folder_count": 0, "test_files": 0}
         for date_name in eligible_dates
     }
     processed_source_files = 0
     try:
+        for name, root in destination_roots.items():
+            temporary = create_temporary_path(root)
+            temporary.mkdir()
+            temporary_roots[name] = temporary
         directories = {target: None for target in sorted(replaced)}
         copies = {}
-        targets: set[Path] = set()
+        targets: dict[Path, _SourceGroup] = {}
         for group in groups:
             kind = "__test__" if group.is_test else "__all__"
             if kind not in destination_roots:
@@ -258,8 +260,11 @@ def build_init_datasets(
             relative = _target_relative(group, hierarchy)
             target = destination_roots[kind] / relative
             if target in targets:
+                previous = targets[target]
+                if group.is_test and previous.date_name != group.date_name:
+                    raise InitBuildConflictError([f"__test__:{relative.as_posix()} ({previous.date_name}, {group.date_name})"])
                 raise InitBuildConflictError([str(target)])
-            targets.add(target)
+            targets[target] = group
             staged = temporary_roots[kind] / relative
             if mode == "replace_dates":
                 if target.exists() and target not in replaced:
@@ -334,7 +339,7 @@ def build_init_datasets(
             source_files=sum(stats["source_files"] for stats in date_stats.values()),
         )
 
-        metadata_paths = [lineage_path(cosmic_root)] if cosmic_root.is_dir() else []
+        metadata_paths = [lineage_path(cosmic_root)] if has_cosmic else []
         if state_path is not None:
             metadata_paths.append(state_path)
         if mode != "replace_dates":
@@ -351,11 +356,9 @@ def build_init_datasets(
                         record["outputs"]["init"] = None
                         record["outputs"]["test"] = None
                         record["init_pending"] = False
-                for group in groups:
-                    relative = _target_relative(group, hierarchy)
-                    kind = "__test__" if group.is_test else "__all__"
+                # 发布和登记复用同一张目标表，避免二次解析层级或重新分流。
+                for target, group in targets.items():
                     role, other = ("test", "init") if group.is_test else ("init", "test")
-                    target = destination_roots[kind] / relative
                     current = records.get(group.source_id, {})
                     outputs = current.get("outputs", {})
                     if (
@@ -514,37 +517,6 @@ def _target_relative(group: _SourceGroup, hierarchy: HierarchySpec) -> Path:
     return hierarchy.init_relative_dir(group.source_name) / group.target_name
 
 
-def _validate_test_group_targets(groups: list[_SourceGroup]) -> None:
-    """防止不同日期的同名测试目录在一次全量发布中互相覆盖。"""
-    targets: dict[Path, _SourceGroup] = {}
-    for group in groups:
-        if not group.is_test:
-            continue
-        target = Path(group.target_name)
-        previous = targets.get(target)
-        if previous is not None and previous.date_name != group.date_name:
-            raise InitBuildConflictError(
-                [
-                    f"__test__:{target.as_posix()} ({previous.date_name}, {group.date_name})"
-                ]
-            )
-        targets[target] = group
-
-
-def _create_temporary_roots(destination_roots: dict[str, Path]) -> dict[str, Path]:
-    temporary_roots: dict[str, Path] = {}
-    try:
-        for name, root in destination_roots.items():
-            temporary = create_temporary_path(root)
-            temporary.mkdir(parents=True, exist_ok=False)
-            temporary_roots[name] = temporary
-    except Exception:
-        for temporary in temporary_roots.values():
-            shutil.rmtree(temporary, ignore_errors=True)
-        raise
-    return temporary_roots
-
-
 def _file_entries(paths) -> tuple[tuple[str, int, int], ...]:
     entries = []
     for path in paths:
@@ -614,6 +586,7 @@ def _copy_supplement_groups(
 __all__ = [
     "InitBuildConflictError",
     "build_full_init",
+    "collect_init_dates",
     "build_spectrum_folder",
     "build_init_datasets",
 ]

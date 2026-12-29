@@ -19,7 +19,7 @@ from ramanv2.pipeline.db import (
     load_lineage_payload,
     save_lineage_payload,
 )
-from ramanv2.pipeline.state import PipelineState, load_pipeline_state
+from ramanv2.pipeline.state import PipelineState, load_pipeline_state, write_pipeline_state
 
 LINEAGE_VERSION = 1
 
@@ -482,8 +482,9 @@ def mark_folders_reviewed(
     source_ids: list[str] | tuple[str, ...] | set[str],
     *,
     reviewed: bool = True,
+    state: PipelineState | None = None,
 ) -> int:
-    """批量设置文件夹审核状态；整夹归档记录保持已审核。"""
+    """更新审核结论。传入页面状态时，与来源记录在同一数据库事务内保存。"""
     payload = load_folder_lineage(data_root)
     folders = payload.get("folders", {})
     if not isinstance(folders, dict):
@@ -506,7 +507,11 @@ def mark_folders_reviewed(
         )
         changed += 1
     if changed:
-        write_folder_lineage(data_root, payload)
+        if state is not None:
+            state.updated_at = now
+        save_lineage_payload(lineage_path(data_root), payload, state_payload=state.to_payload() if state else None)
+    elif state is not None:
+        write_pipeline_state(lineage_path(data_root), state)
     return changed
 
 

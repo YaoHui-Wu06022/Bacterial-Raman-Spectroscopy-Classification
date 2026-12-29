@@ -16,7 +16,7 @@ from ramanv2.pipeline.calibration import (
     run_date_rebuild,
     run_identity_affine,
 )
-from ramanv2.pipeline.cleaning import reconcile_cleaning_records, scan_date_names
+from ramanv2.pipeline.cleaning import reconcile_cleaning_records, scan_review_folder_names
 from ramanv2.pipeline.lineage import has_active_source_folders, lineage_path, load_folder_lineage
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.read_cache import cached_calibration_reports, render_cached_image
@@ -189,12 +189,12 @@ def _publish_identity(context: PageContext, state, dates: list[str]) -> tuple[in
     with st.spinner("正在复制 cosmic 光谱并发布 identity 校准……"):
         results = run_identity_affine(context.data_root, dates, context.shift_root)
     approved = [item for item in results if item.get("status") == "manual_approved"]
-    changed = record_affine_reports(state, context.state_file, approved)
+    changed = record_affine_reports(state, context.state_file, approved) if approved else []
     invalidate_ui_cache(*INVALIDATE_CLEANING_AFFINE_DATASET)
     return len(changed), [item for item in results if item.get("status") == "error"]
 
 
-def _render_date_rebuild_section(context: PageContext, state) -> None:
+def _render_date_rebuild_section(context: PageContext, state, reviewed_dates: set[str]) -> None:
     """按日期复用已有参数，只更新对应 shift 数据。"""
     panel = st.expander("按日期更新 shift_data", key="affine_date_rebuild_panel", on_change="rerun")
     if not panel.open:
@@ -213,10 +213,11 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
         dates = [
             date_name for date_name in shift_date_names
             if (date_reports.get(date_name) or {}).get("status") == "manual_approved"
+            and (date_name in reviewed_dates or has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME))
         ]
         approved_dates = set(dates)
         compute_candidates = [
-            date_name for date_name in sorted(state.cleaning.completed_date_names)
+            date_name for date_name in sorted(reviewed_dates)
             if date_name not in approved_dates
             and has_active_source_folders(context.data_root, date_name)
             and has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME)
@@ -285,7 +286,7 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
         else:
             st.caption("暂无源谱变更记录")
         # 保留变更时间顺序，每个待更新日期只探测一次普通源文件夹。
-        update_targets, identity_targets, uncalibrated_targets, skipped_targets = [], [], [], []
+        update_targets, identity_targets, uncalibrated_targets, skipped_targets, unreviewed = [], [], [], [], []
         for date_name in pending:
             if date_name in approved_dates:
                 update_targets.append(date_name)
@@ -293,8 +294,12 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
                 skipped_targets.append(date_name)
             elif has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME):
                 uncalibrated_targets.append(date_name)
+            elif date_name not in reviewed_dates:
+                unreviewed.append(date_name)
             else:
                 identity_targets.append(date_name)
+        if unreviewed:
+            st.caption("需先完成清洗审核：" + "、".join(unreviewed))
         if uncalibrated_targets:
             st.caption("需先完成仿射校准后才能更新 shift：" + "、".join(uncalibrated_targets))
         if skipped_targets:
@@ -382,18 +387,10 @@ def _render_date_rebuild_section(context: PageContext, state) -> None:
             render_action_error("日期更新", error)
 
 
-def _render_identity_affine_page(context: PageContext, state) -> None:
+def _render_identity_affine_page(context: PageContext, state, reviewed_dates: set[str]) -> None:
     """无小球数据集的 identity 校准页：直接按字节复制并发布 scale=1/offset=0。"""
     st.title("仿射校准")
-    if reconcile_cleaning_records(context.data_root, state):
-        write_page_state(context, state)
-    cleaned_dates = sorted(state.cleaning.completed_date_names)
-    if not cleaned_dates and context.data_root.is_dir():
-        cleaned_dates = scan_date_names(context.data_root)
-    eligible_dates = [
-        date_name for date_name in cleaned_dates
-        if has_active_source_folders(context.data_root, date_name)
-    ]
+    eligible_dates = sorted(reviewed_dates)
     reports = cached_calibration_reports(
         str(context.shift_root.resolve()),
         _report_fingerprint(context.shift_root, eligible_dates),
@@ -403,12 +400,10 @@ def _render_identity_affine_page(context: PageContext, state) -> None:
         for date_name, report in reports.items()
         if report is not None and report.get("status") == "manual_approved"
     }
-    pending = [date_name for date_name in eligible_dates if date_name not in approved]
-
     metrics = st.columns(3)
     metrics[0].metric("可选日期", f"{len(eligible_dates)} 个")
     metrics[1].metric("已发布", f"{len(approved)} 个")
-    metrics[2].metric("待发布", f"{len(pending)} 个")
+    metrics[2].metric("待发布", f"{len(eligible_dates) - len(approved)} 个")
 
     render_flash("affine_identity")
     if st.button(
@@ -428,7 +423,7 @@ def _render_identity_affine_page(context: PageContext, state) -> None:
         st.rerun()
 
     if not eligible_dates:
-        st.info("没有可校准的日期")
+        st.info("暂无可发布的日期，请先在「数据清洗」完成审核。")
         return
     rows = [
         {
@@ -445,17 +440,22 @@ def _render_identity_affine_page(context: PageContext, state) -> None:
 
 def render_affine_calibration_page(context: PageContext) -> None:
     state = load_page_state(context)
+    if reconcile_cleaning_records(context.data_root, state):
+        write_page_state(context, state)
+    reviewed_dates = {
+        date for date in state.cleaning.completed_date_names
+        if has_active_source_folders(context.data_root, date)
+        and state.cleaning.is_reviewed_date(date, scan_review_folder_names(context.data_root / date))
+    }
     has_bead = any(
         has_arc_data(date_dir / BEAD_FOLDER_NAME, recursive=True)
         for date_dir in context.data_root.iterdir()
         if date_dir.is_dir()
     ) if context.data_root.is_dir() else False
     if not has_bead:
-        _render_identity_affine_page(context, state)
+        _render_identity_affine_page(context, state, reviewed_dates)
         return
-    if reconcile_cleaning_records(context.data_root, state):
-        write_page_state(context, state)
-    cleaned_dates = sorted(state.cleaning.completed_date_names)
+    cleaned_dates = sorted(reviewed_dates)
     all_reports = cached_calibration_reports(
         str(context.shift_root.resolve()),
         _report_fingerprint(context.shift_root, cleaned_dates),
@@ -515,7 +515,7 @@ def render_affine_calibration_page(context: PageContext) -> None:
         st.session_state["affine_analyze_reports"] = reports
         st.rerun()
     _render_analyze_reports(st.session_state.pop("affine_analyze_reports", None))
-    _render_date_rebuild_section(context, state)
+    _render_date_rebuild_section(context, state, reviewed_dates)
 
     if not eligible_dates:
         st.info("没有满足清洗和小球门禁的日期")

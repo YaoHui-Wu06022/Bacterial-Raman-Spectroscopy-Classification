@@ -6,12 +6,13 @@ import math
 import shutil
 from datetime import datetime, timezone
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from ramanv2.common import file_ops
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
 from ramanv2.data.count import summarize_dataset
-from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directory, write_json
+from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, write_json
 from ramanv2.data.naming import BEAD_FOLDER_NAME, CANONICAL_FOLDER_PATTERN, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import (
@@ -24,12 +25,15 @@ from ramanv2.data.calibration.affine import (
     load_calibration_report,
 )
 from ramanv2.pipeline.lineage import apply_output_path, lineage_path, load_folder_lineage, write_folder_lineage, record_affine_approval, record_output_path
+from ramanv2.pipeline.cleaning import scan_review_folder_names
 from ramanv2.pipeline.init_builder import build_spectrum_folder
 from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.data.dataset_mapping import DatasetMapping
 from ramanv2.data.plots.prefix import build_prefix_plots_for_groups
 from ramanv2.data.profiles import TEST_ROOT_NAME
-from ramanv2.pipeline.state import PipelineState, invalidate_downstream, set_full_init_pending_dates, write_pipeline_state
+from ramanv2.pipeline.state import (
+    PipelineState, invalidate_downstream, load_pipeline_state, set_full_init_pending_dates, write_pipeline_state,
+)
 
 
 def run_affine_calibration(
@@ -83,18 +87,13 @@ def run_date_rebuild(
     date_name: str,
 ) -> dict[str, object]:
     """仅复用参数重建所选日期的 shift；下游沿用已有待同步标记。"""
-    if load_date_affine_parameters(shift_root, date_name) is None:
+    parameters = load_date_affine_parameters(shift_root, date_name)
+    if parameters is None:
         raise ValueError("缺少已确认的仿射参数，请先完成该日期校准")
-    target = (shift_root / date_name).resolve()
-    if shift_root.resolve() not in target.parents:
-        raise ValueError("日期目录超出 shift 数据根目录")
     working = state.copy()
-    snapshots = [target, lineage_path(data_root), state_file]
-    with file_ops.preserve_paths(snapshots):
-        rebuilt = rebuild_shift_data(data_root, shift_root, [date_name])[0]
-        if rebuilt["status"] != "rebuilt":
-            raise RuntimeError(str(rebuilt.get("error", "shift 重建失败")))
-        records = load_folder_lineage(data_root)["folders"]
+    with _publish_shift_date(
+        data_root.resolve(), shift_root.resolve(), date_name, parameters, state_file=state_file,
+    ) as (rebuilt, records):
         if any(record.get("date") == date_name and record.get("init_pending") for record in records.values()):
             invalidate_downstream(working, [date_name])
         working.affine_completed_dates.add(date_name)
@@ -230,72 +229,54 @@ def run_identity_affine(
     output_root: Path | str,
 ) -> list[dict[str, object]]:
     """无小球数据集：发布 scale=1/offset=0 的已确认报告，并按字节复制 shift。"""
-    source = Path(source_root).resolve()
-    output = Path(output_root).resolve()
-    reports = []
-    for date_name in sorted(set(str(name) for name in date_names), key=build_natural_key):
-        temporary = None
-        try:
-            if len(date_name) != 8 or not date_name.isascii() or not date_name.isdigit():
-                raise ValueError("日期必须是八位数字")
-            source_date = (source / date_name).resolve()
-            target = (output / date_name).resolve()
-            if source_date.parent != source or target.parent != output:
-                raise ValueError("日期目录超出数据根目录")
-            if not source_date.is_dir() or not has_arc_data(source_date, recursive=True):
-                raise FileNotFoundError(f"cosmic 日期不存在或没有光谱：{date_name}")
-            temporary = create_temporary_path(target)
-            temporary.mkdir()
-            count = _copy_identity_date(source_date, temporary)
-            shift_dir = temporary / "shift"
-            shift_dir.mkdir()
+    return _run_shift_batch(source_root, output_root, date_names, identity_enable=True)
+
+
+@contextmanager
+def _publish_shift_date(
+    root: Path, output: Path, date: str, parameters: tuple[float, float], *,
+    identity_enable: bool = False, state_file: Path | None = None,
+):
+    """验证实际来源后生成临时目录，走向与状态登记成功后才释放旧目录。"""
+    source, target = (root / date).resolve(), (output / date).resolve()
+    if source.parent != root or target.parent != output:
+        raise ValueError("日期目录超出数据根目录")
+    if not source.is_dir():
+        raise FileNotFoundError(f"cosmic 日期不存在：{date}")
+    # 旧报告只证明参数有效。无小球日期复用参数时也必须重新核对审核记录。
+    has_bead = has_arc_data(source / BEAD_FOLDER_NAME, recursive=True)
+    if identity_enable and has_bead:
+        raise ValueError(f"{date} 含小球，需按小球校准")
+    if not has_bead:
+        cleaning = load_pipeline_state(lineage_path(root)).cleaning
+        if not cleaning.is_reviewed_date(date, scan_review_folder_names(source)):
+            raise ValueError(f"{date} 尚未完成所有来源文件夹的清洗审核")
+
+    temporary = create_temporary_path(target)
+    temporary.mkdir()
+    try:
+        if identity_enable:
+            count = _copy_identity_date(source, temporary)
             approved_at = datetime.now(timezone.utc).isoformat()
-            write_json(
-                shift_dir / "affine.json",
-                {
-                    "status": "manual_approved",
-                    "mode": "identity",
-                    "manual_approval_enable": True,
-                    "date": date_name,
-                    "formula": "corrected_wavenumber = raw_wavenumber",
-                    "scale": 1.0,
-                    "offset": 0.0,
-                    "spectrum_count": count,
-                    "note": "该数据集没有小球，使用 identity 校准",
-                    "approved_at": approved_at,
-                    "errors": [],
-                },
-            )
-            folders = sorted(
-                path.name for path in temporary.iterdir() if path.is_dir() and path.name != "shift"
-            )
-            with file_ops.preserve_paths([target, lineage_path(source)]):
-                publish_directory(temporary, target)
-                record_affine_approval(
-                    source,
-                    date_name,
-                    approved_at,
-                    1.0,
-                    0.0,
-                    shift_dir=target,
-                )
-            reports.append(
-                {
-                    "date": date_name,
-                    "status": "manual_approved",
-                    "mode": "identity",
-                    "scale": 1.0,
-                    "offset": 0.0,
-                    "spectrum_count": count,
-                    "folders": folders,
-                }
-            )
-        except (OSError, RuntimeError, ValueError, TypeError) as error:
-            reports.append({"date": date_name, "status": "error", "error": str(error)})
-        finally:
-            if temporary is not None and temporary.exists():
-                shutil.rmtree(temporary)
-    return reports
+            result = dict(date=date, status="manual_approved", mode="identity", scale=1.0, offset=0.0, spectrum_count=count)
+            write_json(temporary / "shift/affine.json", {
+                **result, "manual_approval_enable": True, "formula": "corrected_wavenumber = raw_wavenumber",
+                "note": "该数据集没有小球，使用 identity 校准", "approved_at": approved_at, "errors": [],
+            })
+        else:
+            count = build_corrected_date(source, temporary, *parameters, target / "shift")
+            approved_at = load_calibration_report(output, date).get("approved_at")
+            result = dict(date=date, status="rebuilt", spectrum_count=count)
+        result["folders"] = sorted(p.name for p in temporary.iterdir() if p.is_dir() and p.name != "shift")
+        metadata = [lineage_path(root)]
+        if state_file is not None:
+            metadata.append(state_file)
+        with preserve_paths(metadata), publish_directories({target: temporary}):
+            payload = record_affine_approval(root, date, approved_at, *parameters, shift_dir=target)
+            yield result, payload["folders"]
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
 
 
 def _copy_identity_date(source_date: Path, temporary_date: Path) -> int:
@@ -324,37 +305,28 @@ def rebuild_shift_data(
     date_names: list[str] | tuple[str, ...] | set[str],
 ) -> list[dict[str, object]]:
     """先完整生成日期临时目录再发布，成功后可直接构建 init。"""
-    cosmic = Path(data_root).resolve()
-    output = Path(shift_root).resolve()
+    return _run_shift_batch(data_root, shift_root, date_names, identity_enable=False)
+
+
+def _run_shift_batch(data_root, shift_root, date_names, *, identity_enable: bool) -> list[dict[str, object]]:
+    """逐日独立发布，单日失败保留其原产物，继续处理其它日期。"""
+    root, output = Path(data_root).resolve(), Path(shift_root).resolve()
     reports = []
-    for date_name in sorted(set(date_names), key=build_natural_key):
-        temporary = None
+    for date in sorted(set(map(str, date_names)), key=build_natural_key):
         try:
-            parameters = load_date_affine_parameters(output, date_name)
+            if len(date) != 8 or not date.isascii() or not date.isdigit():
+                raise ValueError("日期必须是八位数字")
+            parameters = (1.0, 0.0) if identity_enable else load_date_affine_parameters(output, date)
             if parameters is None:
-                reports.append({"date": date_name, "status": "needs_calibration", "spectrum_count": 0, "folders": []})
+                reports.append({"date": date, "status": "needs_calibration", "spectrum_count": 0, "folders": []})
                 continue
-            source = (cosmic / date_name).resolve()
-            target = (output / date_name).resolve()
-            if source.parent != cosmic or target.parent != output:
-                raise ValueError("日期目录超出数据根目录")
-            if not source.is_dir():
-                raise FileNotFoundError(f"cosmic 日期不存在：{date_name}")
-            temporary = create_temporary_path(target)
-            temporary.mkdir()
-            count = build_corrected_date(source, temporary, *parameters, target / "shift")
-            folders = sorted(path.name for path in temporary.iterdir() if path.is_dir() and path.name != "shift")
-            snapshots = [target, lineage_path(cosmic)]
-            with file_ops.preserve_paths(snapshots):
-                publish_directory(temporary, target)
-                report = load_calibration_report(output, date_name)
-                record_affine_approval(cosmic, date_name, report.get("approved_at"), *parameters, shift_dir=target)
-            reports.append({"date": date_name, "status": "rebuilt", "spectrum_count": count, "folders": folders})
+            with _publish_shift_date(root, output, date, parameters, identity_enable=identity_enable) as (report, _):
+                pass
         except (OSError, RuntimeError, ValueError, TypeError) as error:
-            reports.append({"date": date_name, "status": "error", "error": str(error), "spectrum_count": 0, "folders": []})
-        finally:
-            if temporary is not None and temporary.exists():
-                shutil.rmtree(temporary)
+            report = {"date": date, "status": "error", "error": str(error)}
+            if not identity_enable:
+                report.update(spectrum_count=0, folders=[])
+        reports.append(report)
     return reports
 
 
@@ -379,8 +351,7 @@ def rebuild_shift_folder(data_root: Path, shift_root: Path, date_name: str, fold
         count = build_corrected_folder(source, temporary, *parameters)
         if count == 0:
             raise ValueError("所选文件夹没有活动光谱")
-        with file_ops.preserve_paths([target, lineage_path(cosmic)]):
-            publish_directory(temporary, target)
+        with preserve_paths([lineage_path(cosmic)]), publish_directories({target: temporary}):
             record_output_path(cosmic, date_name, folder_name, shift_path=str(target))
         return count
     finally:
