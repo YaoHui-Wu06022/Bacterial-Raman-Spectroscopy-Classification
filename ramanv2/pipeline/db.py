@@ -313,28 +313,31 @@ def fingerprint_paths(paths: Iterable[Path], root: Path) -> str:
 
 def refresh_fingerprints(
     metadata_dir: Path | str, cosmic_root: Path | str, *, date_names: set[str] | None = None,
+    source_id: str | None = None,
 ) -> dict[str, int]:
-    """重算来源和产物指纹；定向入库时只触及谱系已刷新的日期。"""
+    """重算来源和产物指纹；入库按日期限定，整夹迁移只刷新该来源。"""
     directory = Path(metadata_dir).resolve()
     db_path = database_path(directory)
     cosmic = Path(cosmic_root).resolve()
     folders_updated = 0
     outputs_updated = 0
     with connect(db_path) as connection:
-        where_date = "" if date_names is None else " WHERE date IN (" + ", ".join("?" for _ in date_names) + ")"
-        dates = tuple(sorted(date_names)) if date_names is not None else ()
-        for row in connection.execute("SELECT source_id, date, folder FROM folders" + where_date, dates).fetchall():
-            source_id = str(row["source_id"])
+        where = "" if date_names is None else " WHERE date IN (" + ", ".join("?" for _ in date_names) + ")"
+        params = sorted(date_names) if date_names is not None else []
+        if source_id is not None:
+            where += (" AND " if where else " WHERE ") + "source_id = ?"
+            params.append(source_id)
+        for row in connection.execute("SELECT source_id, date, folder FROM folders" + where, params).fetchall():
             source = cosmic / str(row["date"]) / str(row["folder"])
             paths = list_arc_data_paths(source)
             fingerprint = fingerprint_paths(paths, source) if paths else None
             connection.execute(
                 "UPDATE folders SET input_fingerprint = ? WHERE source_id = ?",
-                (fingerprint, source_id),
+                (fingerprint, str(row["source_id"])),
             )
             folders_updated += 1
         output_query = "SELECT outputs.source_id, outputs.kind, outputs.path FROM outputs JOIN folders USING (source_id)"
-        for row in connection.execute(output_query + where_date, dates).fetchall():
+        for row in connection.execute(output_query + where, params).fetchall():
             path = row["path"]
             if not path:
                 continue

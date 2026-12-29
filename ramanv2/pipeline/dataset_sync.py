@@ -16,12 +16,14 @@ from ramanv2.data.arc_data import (
 )
 from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, is_date_name, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
-from ramanv2.common.file_ops import preserve_paths, publish_file, rename_directory, remove_path
+from ramanv2.common.file_ops import preserve_paths, publish_file, rename_directory, remove_path, write_json
 from ramanv2.pipeline.init_builder import build_init_datasets, collect_init_dates, spectrum_file_entries
 from ramanv2.pipeline.init_report import update_init_report_counts
+from ramanv2.pipeline.db import refresh_fingerprints
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.calibration.affine import load_calibration_report
 from ramanv2.data.dataset_mapping import DatasetMapping
+from ramanv2.data.datasets import DATASET_CONFIG_FILE_NAME, load_dataset_config
 from ramanv2.data.count import summarize_dataset
 from ramanv2.data.plots.prefix import build_prefix_plots_for_groups
 from ramanv2.data.profiles import TEST_ROOT_NAME
@@ -186,7 +188,8 @@ def _run_dataset_transfer(
     target = (test_root if to_test_enable else init_parent) / source.name
     figure_root = init_root.parent / "fig_init"
     plot_path = figure_root / group_key / f"{prefix}.png"
-    snapshots = [plot_path, lineage_path(data_root), state_file]
+    config_path = data_root.parent / DATASET_CONFIG_FILE_NAME
+    snapshots = [plot_path, lineage_path(data_root), state_file, config_path]
     with preserve_paths(snapshots), _stage_dataset_transfer(source, target):
         with TemporaryDirectory(prefix=".test_return_plot_", dir=figure_root.parent) as temporary:
             plots = build_prefix_plots_for_groups(init_root, Path(temporary), {(group_key, prefix)})
@@ -217,6 +220,15 @@ def _run_dataset_transfer(
                 entry["file_count"] for entry in report["test_exports"] if entry["date"] == date_name
             )
         write_folder_lineage(data_root, payload)
+        refresh_fingerprints(lineage_path(data_root).parent, data_root, source_id=source_id)
+        # 显式名单只增删本次来源；首次手动迁移时用实际分流替代自动选择。
+        config = load_dataset_config(config_path.parent)
+        defaults = config.setdefault("default_test_folders", report["selected_test_folders"])
+        if to_test_enable and source_id not in defaults:
+            defaults.append(source_id)
+        elif not to_test_enable:
+            config["default_test_folders"] = [key for key in defaults if key != source_id]
+        write_json(config_path, config)
         working.dataset_builds.pop("latest", None)
         write_pipeline_state(state_file, working)
     state.__dict__.update(working.__dict__)

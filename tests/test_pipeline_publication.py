@@ -510,6 +510,12 @@ def test_folder_removal_snapshots_once_and_rolls_back(init_paths, monkeypatch):
     assert load_pipeline_state(state_path).dataset_builds["full_init"]["pending_dates"] == [folder.date_name]
 
 
+def _save_transfer_plot(_init_root, output_root, _groups):
+    target = output_root / "B.png"
+    target.write_bytes(b"fixture")
+    return [target]
+
+
 def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypatch):
     spec, state, path, selection = init_paths
     source, = selection
@@ -529,12 +535,11 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
     assert report["test_files"] == report["test_source_files"] == report["test_output_files"] == 2
     assert report["date_stats"][date]["output_files"] == 3
 
-    def save_plot(_init_root, output_root, _groups):
-        target = output_root / "B.png"
-        target.write_bytes(b"fixture")
-        return [target]
-
-    monkeypatch.setattr(dataset_sync, "build_prefix_plots_for_groups", save_plot)
+    monkeypatch.setattr(dataset_sync, "build_prefix_plots_for_groups", _save_transfer_plot)
+    other = "20240102/C1"
+    config = {"dataset_id": "SAMPLE", "default_test_folders": [other, source]}
+    write_json(spec.config_path, config)
+    original_config = spec.config_path.read_bytes()
     original = path.read_bytes()
     test_group = spec.init_test_dir / report["test_exports"][0]["target"]
     with monkeypatch.context() as patch:
@@ -542,18 +547,51 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
         with pytest.raises(RuntimeError, match="forced failure"):
             dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
     assert path.read_bytes() == original and (test_group / "cell2.arc_data").is_file()
+    assert spec.config_path.read_bytes() == original_config
     assert not (spec.init_dir / "G" / test_group.name).exists()
     assert not (spec.fig_dir / "G/B.png").exists()
     dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
     report = state.dataset_builds["full_init"]
     assert report["test_files"] == report["date_stats"][date]["test_files"] == 0
     assert report["selected_test_folders"] == []
+    assert file_ops.read_json(spec.config_path) == {**config, "default_test_folders": [other]}
+    with db.connect(path) as connection:
+        counts = connection.execute(
+            "SELECT kind, file_count FROM outputs WHERE source_id = ? AND output_fingerprint IS NOT NULL", (source,),
+        ).fetchall()
+    assert dict(counts) == {"shift": 2, "init": 2}
     assert report["init_output_files"] == report["count"]["file_count"] == 3
     dataset_sync.run_init_to_test(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
     report = load_pipeline_state(path).dataset_builds["full_init"]
     assert report["selected_test_folders"] == selection
+    assert file_ops.read_json(spec.config_path) == config
+    stale = db.check_database(path.parent, spec.cosmic_dir)["stale_outputs"]
+    assert f"{source}:test" not in stale and f"{source}:shift" not in stale
     assert report["test_files"] == report["date_stats"][date]["test_files"] == 2
     assert report["init_output_files"] == 1
+
+
+def test_transfer_persists_empty_defaults_and_rolls_back_config_failure(init_paths, monkeypatch):
+    spec, state, path, selection = init_paths
+    init_builder.run_full_init(spec, state, path, None, selected_test_folders=selection)
+    args = spec.cosmic_dir, spec.init_dir, _build_mapping("B"), state, path, selection[0], spec.hierarchy
+    monkeypatch.setattr(dataset_sync, "build_prefix_plots_for_groups", _save_transfer_plot)
+    original = path.read_bytes()
+    target = state.dataset_builds["full_init"]["test_exports"][0]["target"]
+
+    def fail_write(config_path, payload):
+        write_json(config_path, payload)
+        raise OSError("config write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset_sync, "write_json", fail_write)
+        with pytest.raises(OSError, match="config write failed"):
+            dataset_sync.run_test_to_init(*args)
+    assert not spec.config_path.exists() and path.read_bytes() == original
+    assert (spec.init_test_dir / target).is_dir() and not (spec.fig_dir / "G/B.png").exists()
+    # 首次迁移固定实际分流，最后一夹移回后保留空列表，避免重新触发自动选择。
+    dataset_sync.run_test_to_init(*args)
+    assert file_ops.read_json(spec.config_path)["default_test_folders"] == []
 
 
 def test_full_init_failure_keeps_previous_directories_and_database(init_paths, monkeypatch):
