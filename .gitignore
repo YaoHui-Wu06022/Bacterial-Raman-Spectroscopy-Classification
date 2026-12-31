@@ -1,8 +1,6 @@
 /dataset/
 /output/*
 !/output/AGENTS.md
-!/output/日志.md
-!/output/实验结论索引.md
 __pycache__/
 *.pyc
 *.pyo
