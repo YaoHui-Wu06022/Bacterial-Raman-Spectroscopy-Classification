@@ -149,24 +149,23 @@ def run_command(args: argparse.Namespace) -> int:
         print(json.dumps(state.to_payload(), ensure_ascii=False, indent=2))
         return 0
     if args.command == "affine":
+        from ramanv2.data.arc_data import has_arc_data
         from ramanv2.pipeline.calibration import record_affine_reports, run_affine_calibration, run_identity_affine
 
         dates = args.date_names or sorted(state.cleaning.completed_date_names)
-        source_root = args.source_root or spec.cosmic_dir
+        source_root = Path(args.source_root or spec.cosmic_dir)
         output_root = args.output_root or spec.shift_dir
-        from ramanv2.data.arc_data import has_arc_data
-
-        bead_dates, flat_dates = [], []
+        bead_dates, no_bead_dates = [], []
         for date in dates:
-            has_bead = has_arc_data(Path(source_root) / date / BEAD_FOLDER_NAME, recursive=True)
-            (bead_dates if has_bead else flat_dates).append(date)
+            has_bead = has_arc_data(source_root / date / BEAD_FOLDER_NAME, recursive=True)
+            (bead_dates if has_bead else no_bead_dates).append(date)
         reports = run_affine_calibration(source_root, bead_dates, output_root)
-        identity = run_identity_affine(source_root, flat_dates, output_root)
-        # 未通过审核的 identity 请求不能清掉已有的仿射记录。
-        to_record = reports + [item for item in identity if item["status"] == "manual_approved"]
+        no_bead = run_identity_affine(source_root, no_bead_dates, output_root)
+        # 无小球日期审核失败时保留原记录。
+        to_record = reports + [item for item in no_bead if item["status"] == "manual_approved"]
         if to_record:
             record_affine_reports(state, state_path, to_record, pop_latest=True)
-        print(json.dumps(reports + identity, ensure_ascii=False, indent=2))
+        print(json.dumps(reports + no_bead, ensure_ascii=False, indent=2))
         return 0
     if args.command == "init":
         from ramanv2.pipeline.init_builder import run_full_init

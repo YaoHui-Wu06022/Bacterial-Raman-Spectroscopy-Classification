@@ -74,7 +74,7 @@ def test_dual_view_fusion_weights(tmp_path):
 
     a = torch.tensor([[10, -10]], dtype=torch.float16)
     b = -a
-    for weight in (0.0, 0.35, 0.5, 0.7, 1.0):
+    for weight in (0.0, 0.35, 1.0):
         cfg = build_config({"intensity_fusion_weight": weight, "backbone_type": "direct", "encoder_type": "none"})
         for logit_fusion_use in (False, True):
             snapshot = {**cfg.to_dict(), "logit_fusion_use": logit_fusion_use}

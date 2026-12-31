@@ -52,6 +52,8 @@ internal static class Launcher
         ProcessStartInfo info = new ProcessStartInfo(Path.Combine(root, executable), arguments);
         info.WorkingDirectory = root;
         info.UseShellExecute = false;
+        info.EnvironmentVariables.Remove("PYTHONHOME");
+        info.EnvironmentVariables.Remove("PYTHONPATH");
         info.EnvironmentVariables["UV_PYTHON_INSTALL_DIR"] = Path.Combine(root, RuntimeDir, "python");
         info.EnvironmentVariables["UV_PYTHON_INSTALL_REGISTRY"] = "0";
         using (Process process = Process.Start(info))

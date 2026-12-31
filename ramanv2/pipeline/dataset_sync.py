@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
 
-from ramanv2.data.arc_data import (
-    has_arc_data,
-    is_arc_data_name,
-    iter_arc_data_paths,
-)
-from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, SPECIAL_FOLDER_NAMES, is_date_name, parse_folder_prefix
+from ramanv2.data.arc_data import has_arc_data, iter_arc_data_paths
+from ramanv2.data.naming import CANONICAL_FOLDER_PATTERN, is_date_name, parse_folder_prefix
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.file_ops import preserve_paths, publish_file, rename_directory, remove_path, write_json
-from ramanv2.pipeline.init_builder import build_init_datasets, collect_init_dates, spectrum_file_entries
+from ramanv2.pipeline.init_builder import (
+    build_init_datasets, collect_active_cosmic_folders, collect_init_dates, is_shift_ready, spectrum_file_entries,
+)
 from ramanv2.pipeline.init_report import update_init_report_counts
 from ramanv2.pipeline.db import refresh_fingerprints
 from ramanv2.data.hierarchy_spec import HierarchySpec
@@ -235,23 +232,6 @@ def _run_dataset_transfer(
     return {"source_id": source_id, "target_dir": str(target), "spectrum_count": len(filenames)}
 
 
-def _active_cosmic_folders(data_root: Path, date_name: str) -> dict[str, set[str]]:
-    """列出日期下活动源文件夹与活动光谱名；cosmic 活动区是重建准据。"""
-    date_dir = Path(data_root) / date_name
-    active: dict[str, set[str]] = {}
-    if not date_dir.is_dir():
-        return active
-    with os.scandir(date_dir) as folders:
-        for folder in folders:
-            if not folder.is_dir() or folder.name in SPECIAL_FOLDER_NAMES or folder.name.startswith("."):
-                continue
-            with os.scandir(folder.path) as entries:
-                names = {entry.name for entry in entries if is_arc_data_name(entry.name) and entry.is_file()}
-            if names:
-                active[folder.name] = names
-    return active
-
-
 def collect_date_update_candidates(
     data_root: Path,
     shift_root: Path,
@@ -283,7 +263,7 @@ def collect_date_update_candidates(
             continue
         if (load_calibration_report(shift_root, date_name) or {}).get("status") != "manual_approved":
             continue
-        active = _active_cosmic_folders(data_root, date_name)
+        active = collect_active_cosmic_folders(data_root, date_name)
         date_records = records_by_date.get(date_name, {})
         outputs = {}
         for source_id, record in date_records.items():
@@ -305,11 +285,10 @@ def collect_date_update_candidates(
             source_id = f"{date_name}/{folder_name}"
             shift_entries = spectrum_file_entries(shift_root / date_name / folder_name)
             shift_names = {entry[0] for entry in shift_entries}
-            missing = names - shift_names
-            if missing:
+            record = date_records.get(source_id, {})
+            if not is_shift_ready(record, names, shift_names):
                 shift_missing.append(source_id)
                 continue
-            record = date_records.get(source_id, {})
             if record.get("init_pending"):
                 pending.append(source_id)
             if is_new:
@@ -346,21 +325,6 @@ def collect_date_update_candidates(
             "shift_missing_folders": tuple(shift_missing),
         })
     return candidates
-
-
-def _validate_date_shift_coverage(active: dict[str, set[str]], shift_root: Path, date_name: str) -> None:
-    """cosmic 活动谱必须已在 shift 中存在；缺失说明该日期 shift 尚未重建。"""
-    missing: list[str] = []
-    for folder_name in sorted(active, key=build_natural_key):
-        shift_names = {entry[0] for entry in spectrum_file_entries(shift_root / date_name / folder_name)}
-        missing.extend(
-            f"{date_name}/{folder_name}/{name}"
-            for name in sorted(active[folder_name] - shift_names, key=build_natural_key)
-        )
-    if missing:
-        preview = "、".join(missing[:3])
-        suffix = f" 等 {len(missing)} 条" if len(missing) > 3 else ""
-        raise ValueError(f"shift_data 缺少活动光谱，请先在仿射页按日期更新 shift：{preview}{suffix}")
 
 
 def _merge_date_init_report(previous: dict, update: dict, dates: set[str]) -> dict:
@@ -408,9 +372,7 @@ def run_date_dataset_update(
             raise ValueError("日期必须是八位数字")
         if load_date_affine_parameters(shift_root, date_name) is None:
             raise ValueError(f"日期 {date_name} 尚未完成仿射校正")
-        active = _active_cosmic_folders(data_root, date_name)
-        _validate_date_shift_coverage(active, shift_root, date_name)
-        active_by_date[date_name] = active
+        active_by_date[date_name] = collect_active_cosmic_folders(data_root, date_name)
 
     established = set(report.get("source_dates", [])) | collect_init_dates(init_root)
     previous_exports = [entry for entry in report.get("test_exports", []) if entry["date"] in dates]

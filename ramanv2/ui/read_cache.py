@@ -8,11 +8,12 @@ from pathlib import Path
 import streamlit as st
 
 from ramanv2.common.file_ops import read_json
-from ramanv2.data.count import collect_taxon_counts, summarize_dataset, summarize_dataset_hierarchy
+from ramanv2.data.builders.freshness import validate_processed_dir
+from ramanv2.data.count import collect_dataset_counts, summarize_dataset
 from ramanv2.data.dataset_mapping import resolve_taxonomy_path
 from ramanv2.data.datasets import DATASET_CONFIG_FILE_NAME, DatasetRegistry, load_dataset_registry
 from ramanv2.data.hierarchy_spec import HierarchySpec
-from ramanv2.data.runtime.index import DatasetIndex
+from ramanv2.data.runtime.index import summarize_training_dir
 from ramanv2.experiments.run_manifest import collect_experiment_dirs
 
 
@@ -24,48 +25,31 @@ def cached_dataset_summary(root_dir: str, version: tuple[int, str, str]) -> dict
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
-def cached_dataset_hierarchy_summary(
-    root_dir: str,
-    hierarchy_payload: str,
-    version: tuple[int, str, str],
-) -> dict[str, object]:
-    """按分类配置缓存类别数量。"""
+def cached_dataset_counts(
+    root_dir: str, hierarchy_payload: str, version: tuple[int, str, str],
+) -> tuple[dict, dict]:
+    """概览和明细使用相同的目录版本，展开统计时无需重新扫描。"""
     del version
-    return summarize_dataset_hierarchy(
-        Path(root_dir),
-        HierarchySpec.from_payload(json.loads(hierarchy_payload)),
-    )
+    return collect_dataset_counts(root_dir, HierarchySpec.from_payload(json.loads(hierarchy_payload)))
 
 
-@st.cache_data(show_spinner=False, max_entries=16)
-def cached_dataset_taxon_counts(
-    root_dir: str,
-    hierarchy_payload: str,
-    version: tuple[int, str, str],
-) -> dict[str, object]:
-    """缓存类别明细，分类配置或数据变化时失效。"""
+@st.cache_data(show_spinner=False, max_entries=16, ttl=60)
+def cached_build_issue(directory: Path, version: int) -> str:
+    """仅缓存页面提示，实际读取 train/test 时重新校验。"""
     del version
-    return collect_taxon_counts(
-        Path(root_dir),
-        HierarchySpec.from_payload(json.loads(hierarchy_payload)),
-    )
-
-
-@st.cache_resource(show_spinner=False)
-def cached_dataset_index(train_dir: str, version: int, hierarchy_json: str) -> DatasetIndex | None:
-    """缓存统一种标签的只读目录索引，不加载全部强度数组。"""
-    del version
-    path = Path(train_dir)
-    if not path.is_dir():
-        return None
     try:
-        return DatasetIndex(
-            path,
-            hierarchy=HierarchySpec.from_payload(json.loads(hierarchy_json)),
-            load_intensity_enable=False,
-        )
-    except (OSError, RuntimeError, ValueError):
-        return None
+        validate_processed_dir(directory)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return str(error)
+    return ""
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=60)
+def cached_training_summary(train_dir: str, version: int, depth: int) -> tuple[int, tuple[int, ...]] | None:
+    """数据变化时按目录重新统计，层级错误或空目录仍禁止训练。"""
+    del version
+    summary = summarize_training_dir(Path(train_dir), depth)
+    return summary if summary[0] else None
 
 
 @st.cache_data(show_spinner=False, max_entries=128)
@@ -80,7 +64,8 @@ def cached_json_file(path_string: str, modified_ns: int, size: int) -> dict[str,
     return payload if isinstance(payload, dict) else None
 
 
-def _path_stamp(path: Path) -> tuple[int, int]:
+def path_stamp(path: Path) -> tuple[int, int]:
+    """返回修改时间与文件大小，缺失文件也能作为缓存键。"""
     try:
         stat = path.stat()
     except FileNotFoundError:
@@ -90,7 +75,7 @@ def _path_stamp(path: Path) -> tuple[int, int]:
 
 def render_cached_image(path: Path, caption: str | None = None) -> None:
     """复用 Streamlit 的图片消息与媒体数据，避免重跑时重复缩放和编码。"""
-    _render_image(str(path.absolute()), _path_stamp(path), caption)
+    _render_image(str(path.absolute()), path_stamp(path), caption)
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
@@ -113,15 +98,15 @@ def load_page_dataset_registry(root: Path) -> DatasetRegistry:
             if not directory.is_dir():
                 continue
             config_path = directory / DATASET_CONFIG_FILE_NAME
-            stamp = _path_stamp(config_path)
+            stamp = path_stamp(config_path)
             if stamp == (0, 0):
-                fingerprints.append((str(directory), *_path_stamp(directory)))
+                fingerprints.append((str(directory), *path_stamp(directory)))
                 continue
             fingerprints.append((str(config_path), *stamp))
             config = cached_json_file(str(config_path), *stamp) or {}
             taxonomy = resolve_taxonomy_path(config.get("taxonomy"), directory)
             if taxonomy is not None:
-                fingerprints.append((str(taxonomy), *_path_stamp(taxonomy)))
+                fingerprints.append((str(taxonomy), *path_stamp(taxonomy)))
     return _cached_dataset_registry(str(root), tuple(fingerprints))
 
 
@@ -135,7 +120,7 @@ def _cached_experiment_dirs(
 
 def list_page_experiment_dirs(root: Path, training_version: int, *, for_results: bool = False) -> tuple[Path, ...]:
     """结果和推理页共享扫描；同一日期下的外部新实验会在短缓存过期后发现。"""
-    scans = _cached_experiment_dirs(str(root), _path_stamp(root), training_version)
+    scans = _cached_experiment_dirs(str(root), path_stamp(root), training_version)
     return tuple(path for path, inference_enable in scans if for_results or inference_enable)
 
 
@@ -146,7 +131,7 @@ def cached_file_bytes(path_string: str, modified_ns: int, size: int) -> bytes:
     return Path(path_string).read_bytes()
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32)
 def cached_text_file(path_string: str, modified_ns: int, size: int) -> str:
     """缓存日志/摘要等只读文本；修改时间或大小变化会自动失效。"""
     del modified_ns, size
@@ -156,7 +141,7 @@ def cached_text_file(path_string: str, modified_ns: int, size: int) -> str:
         return ""
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def cached_calibration_reports(
     shift_root: str,
     report_fingerprint: tuple[tuple[str, int, int], ...],

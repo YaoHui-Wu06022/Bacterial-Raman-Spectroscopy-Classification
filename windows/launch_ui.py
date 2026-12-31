@@ -59,7 +59,7 @@ def load_display_adapters() -> list[dict]:
         return []
 
 
-def _resolve_nvidia_backend() -> tuple[str, tuple[str, ...]]:
+def _resolve_nvidia_backend(has_adapter: bool) -> tuple[str, tuple[str, ...]] | None:
     nvidia_smi = Path(os.environ["SystemRoot"]) / "System32/nvidia-smi.exe"
     try:
         result = subprocess.run(
@@ -68,6 +68,8 @@ def _resolve_nvidia_backend() -> tuple[str, tuple[str, ...]]:
         )
         capability = tuple(map(int, result.stdout.splitlines()[0].split(".")))
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        if not has_adapter:
+            return None
         capability = None
     # Maxwell、Pascal、Volta 使用仍包含对应内核的 CUDA 12.6 wheel。
     if capability is not None and (5, 0) <= capability < (7, 5):
@@ -79,8 +81,11 @@ def _resolve_gpu_backends(adapters: list[dict], windows_build: int) -> list[tupl
     """返回可尝试的 NVIDIA 和 AMD 后端，CPU 由启动流程统一处理。"""
     backends = []
     enabled = [adapter for adapter in adapters if adapter["ConfigManagerErrorCode"] == 0]
-    if any("VEN_10DE" in (adapter["PNPDeviceID"] or "").upper() for adapter in enabled):
-        backends.append(_resolve_nvidia_backend())
+    has_nvidia = any("VEN_10DE" in (adapter["PNPDeviceID"] or "").upper() for adapter in enabled)
+    if has_nvidia or not adapters:
+        nvidia = _resolve_nvidia_backend(has_nvidia)
+        if nvidia:
+            backends.append(nvidia)
     architectures = set()
     for adapter in enabled:
         if "VEN_1002" not in (adapter["PNPDeviceID"] or "").upper():
@@ -112,6 +117,39 @@ def _install_requirements(python: Path, options: tuple[str, ...]) -> None:
     )
 
 
+def _ensure_backend(python: Path, options: tuple[str, ...], backend: str = "cpu", hardware: tuple | None = None) -> bool:
+    """仅复用同一驱动和依赖下已验证的环境。安装异常或 GPU 验证失败时不写缓存。"""
+    environment = python.parents[1]
+    packages = environment / "Lib/site-packages"
+    stamp = environment / ".raman-ready"
+    requirements = Path("requirements-ui.txt").read_text(encoding="utf-8")
+
+    def signature() -> bytes:
+        state = [requirements, options, hardware, python.stat().st_mtime_ns, packages.stat().st_mtime_ns]
+        return json.dumps(state, sort_keys=True).encode()
+
+    def has_cpu_wheel() -> bool:
+        return backend.startswith("cuda") and any(packages.glob("torch-*+cpu.dist-info"))
+
+    if (
+        stamp.is_file() and (backend == "cpu" or hardware)
+        and all((packages / name / "__init__.py").is_file() for name in ("torch", "streamlit"))
+        and stamp.read_bytes() == signature()
+    ):
+        return not has_cpu_wheel()
+
+    # auto 可能因驱动过旧安装 CPU wheel，只在环境变化后再尝试替换。
+    retry = ("--reinstall-package", "torch") if has_cpu_wheel() else ()
+    _install_requirements(python, options + retry)
+    is_supported = not has_cpu_wheel()
+    if is_supported and backend != "cpu":
+        subprocess.run([python, "-s", "-X", "utf8", "-c", GPU_PROBE, backend], check=True, timeout=60)
+    temporary = stamp.with_suffix(".tmp")
+    temporary.write_bytes(signature())
+    temporary.replace(stamp)
+    return is_supported
+
+
 def prepare_python(adapters: list[dict], windows_build: int) -> Path:
     """选择可通过卷积和反传验证的 GPU 环境，失败时保留 CPU 启动路径。"""
     for backend, options in _resolve_gpu_backends(adapters, windows_build):
@@ -121,18 +159,16 @@ def prepare_python(adapters: list[dict], windows_build: int) -> Path:
         try:
             if not python.is_file():
                 subprocess.run([*UV, "venv", "--python", "3.12", "--managed-python", environment], check=True)
-            # 驱动不支持时 uv 的 auto 可能曾安装 CPU wheel。驱动可用后允许替换该 wheel。
-            if backend.startswith("cuda") and any((environment / "Lib/site-packages").glob("torch-*+cpu.dist-info")):
-                options += ("--reinstall-package", "torch")
-            _install_requirements(python, options)
-            subprocess.run([python, "-s", "-X", "utf8", "-c", GPU_PROBE, backend], check=True, timeout=60)
-            return python
+            hardware = (adapters, windows_build) if adapters else None
+            if _ensure_backend(python, options, backend, hardware):
+                return python
+            print("未安装 CUDA 版 PyTorch，更新显卡驱动后会重试。")
         except (OSError, subprocess.SubprocessError) as error:
             detail = f"退出码 {error.returncode}，请查看上方日志。" if isinstance(error, subprocess.CalledProcessError) else str(error)
             print(f"{backend.upper()} 环境安装或 GPU 验证失败。{detail}")
     print("使用 CPU 版 PyTorch 启动。")
     python = RUNTIME_DIR / "venv/Scripts/python.exe"
-    _install_requirements(python, ("--torch-backend", "cpu", "--only-binary", ":all:"))
+    _ensure_backend(python, ("--torch-backend", "cpu", "--only-binary", ":all:"))
     return python
 
 
@@ -141,8 +177,8 @@ def main() -> int:
     print("正在启动 Raman UI。关闭此窗口可停止服务。")
     return subprocess.run([
         python, "-s", "-X", "utf8", "-m", "streamlit", "run", "app.py",
-        "--server.address=127.0.0.1", "--browser.gatherUsageStats=false",
-    ]).returncode
+        "--server.address=127.0.0.1", "--server.headless=false", "--browser.gatherUsageStats=false",
+    ], env={**os.environ, "STREAMLIT_SERVER_SHOW_EMAIL_PROMPT": "false"}).returncode
 
 
 if __name__ == "__main__":

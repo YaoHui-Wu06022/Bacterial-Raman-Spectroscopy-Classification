@@ -21,7 +21,7 @@ ANALYSIS_DELETE_RELATIVE = Path("analysis_delete")
 
 CANONICAL_FOLDER_PATTERN = re.compile(r"^([A-Za-z]+)(\d{8})_(\d+)$")
 DATE_PATTERN = re.compile(r"^\d{8}$")
-_TRAIN_SOURCE_PATTERN = re.compile(r"^(([a-z]+)\d{8}(?:_\d+)?)_(.+)$", re.IGNORECASE)
+_TRAIN_SOURCE_PATTERN = re.compile(r"^(([a-z]+)(?P<date>\d{8})(?:_\d+)?)_(.+)$", re.IGNORECASE)
 _MEASUREMENT_PATTERN = re.compile(r"^([a-z]+)(\d+)(?=[_-]|$)", re.IGNORECASE)
 
 
@@ -30,19 +30,19 @@ def is_date_name(name: str) -> bool:
     return bool(DATE_PATTERN.fullmatch(str(name)))
 
 
-def is_2019_spectrum(path: Path | str) -> bool:
-    """从 init 来源夹、日期/样本目录或导出谱的来源前缀判断采集年。"""
-    sample = Path(path)
+def parse_source_date(path: Path | str) -> str:
+    """从 init 来源夹、日期/样本目录或导出谱的来源前缀提取八位日期，未知时返回空串。"""
+    sample = path if isinstance(path, Path) else Path(path)
     folder = sample.parent
     if folder.name == "shift_data":
         folder = folder.parent
     match = CANONICAL_FOLDER_PATTERN.fullmatch(folder.name)
     if match:
-        return match[2].startswith("2019")
+        return match[2]
     if is_date_name(folder.parent.name):
-        return folder.parent.name.startswith("2019")
-    source, _ = parse_training_source(sample, fallback_to_parent_enable=False)
-    return bool(re.match(r"^[a-z]+2019", source))
+        return folder.parent.name
+    match = _TRAIN_SOURCE_PATTERN.fullmatch(sample.stem)
+    return match["date"] if match else ""
 
 
 def parse_folder_prefix(name: str, uppercase_enable: bool = False) -> str:
@@ -60,7 +60,7 @@ def parse_training_source(path: Path | str, *, fallback_to_parent_enable: bool =
     sample = Path(path)
     match = _TRAIN_SOURCE_PATTERN.fullmatch(sample.stem)
     fallback = str(sample.parent) if fallback_to_parent_enable else ""
-    source, class_code, name = match.groups() if match else (fallback, "", sample.stem)
+    source, class_code, _, name = match.groups() if match else (fallback, "", "", sample.stem)
     measurement = _MEASUREMENT_PATTERN.match(name)
     if measurement and measurement[1].casefold() in ("cell", class_code.casefold()):
         name = f"{measurement[1]}{int(measurement[2])}"

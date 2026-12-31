@@ -12,7 +12,7 @@ from typing import Callable
 
 import numpy as np
 
-from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, is_2019_spectrum, parse_folder_prefix
+from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix, parse_source_date
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.arc_data import is_arc_data_name, list_arc_data_paths, read_raw_arc_data
 from ramanv2.common.plotting import (
@@ -181,22 +181,10 @@ def iter_init_folders(init_dir: Path, depth: int = 1) -> list[Path]:
     return current
 
 
-def _scatter_valid_segment(
-    shape: tuple[int, ...],
-    valid_mask: np.ndarray | None,
-    values: np.ndarray,
-) -> np.ndarray:
-    """把紧凑有效段的数值放回完整绘图轴，坏段位置保持 NaN 供绘图断线。"""
-    curve = np.full(shape, np.nan, dtype=np.float32)
-    if valid_mask is None:
-        curve[:] = values
-    else:
-        curve[valid_mask] = values
-    return curve
-
-
 def _column_nanmedian(matrix: np.ndarray) -> np.ndarray:
     """逐列取中位数；整列无有效值时保留 NaN，避免 nanmedian 的全 NaN 警告。"""
+    if not np.isnan(matrix).any():
+        return np.median(matrix, axis=0)
     medians = np.full(matrix.shape[1], np.nan, dtype=np.float32)
     valid_columns = ~np.isnan(matrix).all(axis=0)
     if valid_columns.any():
@@ -218,7 +206,7 @@ def build_folder_median_curves(
     同时给出 cache_dir 和文件摘要时优先命中缓存，只在文件夹内容变化后重算。
     """
     from ramanv2.spectra.normalize import normalize_spectrum
-    from ramanv2.data.preprocessing import preprocess_source_spectrum, resolve_day_depth
+    from ramanv2.data.preprocessing import preprocess_source_spectrum
 
     cache_path = (
         cache_dir / f"{folder_dir.name}__{signature}.npz"
@@ -231,33 +219,37 @@ def build_folder_median_curves(
             return cached
     input_config = config.input
     options = build_preprocess_kwargs(input_config, config.cleaning)
-    day_depth = resolve_day_depth(folder_dir, options)
     valid_mask = build_valid_mask(options["reference_wavenumbers"], input_config.bad_bands)
     raw_curves = []
-    norm_curves = []
-    minmax_curves = []
+    corrected_curves = []
     for path in list_arc_data_paths(folder_dir):
         wavenumbers, intensities, malformed_lines = read_raw_arc_data(path)
         if malformed_lines or wavenumbers.size < 2:
             continue
         if np.any(np.diff(wavenumbers) <= 0):
             continue
-        target_axis, corrected = preprocess_source_spectrum(path, wavenumbers, intensities, options, day_depth)
+        target_axis, corrected = preprocess_source_spectrum(path, wavenumbers, intensities, options)
         if target_axis is None:
             continue
-        raw_curve = np.full(axis.shape, np.nan, dtype=np.float32)
         inside = (axis >= wavenumbers[0]) & (axis <= wavenumbers[-1])
-        if inside.any():
-            raw_curve[inside] = np.interp(axis[inside], wavenumbers, intensities)
-        raw_curves.append(raw_curve)
-        for curves, method in ((norm_curves, input_config.norm_method), (minmax_curves, "minmax")):
-            curves.append(_scatter_valid_segment(axis.shape, valid_mask, normalize_spectrum(corrected, method)))
+        raw = np.full(axis.shape, np.nan, dtype=np.float32)
+        raw[inside] = np.interp(axis[inside], wavenumbers, intensities)
+        raw_curves.append(raw)
+        corrected_curves.append(corrected)
     if not raw_curves:
         return None
-    curves = tuple(
-        _column_nanmedian(np.vstack(curves))
-        for curves in (raw_curves, norm_curves, minmax_curves)
-    )
+
+    # 归一化沿最后一维逐谱进行，只给最终中位谱补回坏段空位。
+    matrix = np.asarray(corrected_curves, dtype=np.float32)
+    curves = [_column_nanmedian(np.asarray(raw_curves, dtype=np.float32))]
+    for method in (input_config.norm_method, "minmax"):
+        median = _column_nanmedian(normalize_spectrum(matrix, method))
+        if valid_mask is not None:
+            curve = np.full(axis.shape, np.nan, dtype=np.float32)
+            curve[valid_mask] = median
+            median = curve
+        curves.append(median)
+    curves = tuple(curves)
     if cache_path is not None:
         _write_folder_median_cache(cache_path, curves)
     return curves
@@ -363,11 +355,8 @@ def _scan_folder_spectra(folder: Path) -> tuple[int, str]:
     ]
     entries.sort(key=lambda item: item[0].lower())
     digest = hashlib.sha256()
-    if entries and is_2019_spectrum(folder / entries[0][0]):
-        from ramanv2.data.preprocessing import collect_2019_day_files
-
-        digest.update(b"local_background_2019_v2")
-        digest.update(repr(collect_2019_day_files(folder)).encode("utf-8"))
+    if entries and parse_source_date(folder / entries[0][0]).startswith("2019"):
+        digest.update(b"fixed_background_2019_v2")
     for name, stat in entries:
         digest.update(name.encode("utf-8"))
         digest.update(str(stat.st_size).encode("ascii"))

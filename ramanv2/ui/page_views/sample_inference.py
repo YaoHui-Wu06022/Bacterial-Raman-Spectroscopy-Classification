@@ -12,8 +12,9 @@ from ramanv2.inference.unlabeled_inference import (
     resolve_inference_data_root,
     run_unlabeled_inference,
 )
-from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME
+from ramanv2.experiments.run_context import HIERARCHY_META_FILE_NAME, MODEL_FILE_NAME, SHARED_CONFIG_NAME
 from ramanv2.experiments.run_manifest import load_hierarchy_meta, resolve_global_level
+from ramanv2.ui.components.workbench import render_stats
 from ramanv2.ui.formatting import relative_label
 from ramanv2.ui.page_state import (
     INVALIDATE_INFERENCE,
@@ -26,19 +27,21 @@ from ramanv2.ui.read_cache import (
     cached_json_file,
     cached_text_file,
     list_page_experiment_dirs,
+    path_stamp,
 )
 
 
 def render_sample_inference_page(context) -> None:
     """选择实验和采集日期，使用全局模型执行实际推理。"""
-    st.title("样本推理")
+    st.title("样本推理", anchor=False)
     profile = context.profile()
     experiment_dirs = list_page_experiment_dirs(context.experiment_root(profile), ui_cache_version("training"))
     if not experiment_dirs:
-        st.info(f"没有找到 {context.dataset_spec.display_name} 的实验目录")
+        st.info(f"{context.dataset_spec.display_name} 暂无可推理的实验，请先完成训练。", icon=":material/science:")
         return
     experiment_labels = [relative_label(path, context.project_root) for path in experiment_dirs]
-    selected_label = st.selectbox("选择实验目录", experiment_labels, key="inference_experiment")
+    experiment, date = st.columns([1.2, 1])
+    selected_label = experiment.selectbox("选择实验目录", experiment_labels, key="inference_experiment")
     experiment_dir = experiment_dirs[experiment_labels.index(selected_label)]
     meta_path = experiment_dir / HIERARCHY_META_FILE_NAME
     try:
@@ -54,60 +57,71 @@ def render_sample_inference_page(context) -> None:
 
     inference_root = resolve_inference_data_root(context.dataset_spec.dataset_dir)
     date_dirs = list_inference_dates(context.dataset_spec.dataset_dir)
-    st.caption(f"实验目录：{experiment_dir}")
-    metrics = st.columns(3)
-    metrics[0].metric("数据集", context.dataset_id)
-    metrics[1].metric("预测类别", level_display.get(level_name, "类别"))
-    metrics[2].metric("模型类别数", len(meta["class_names"]))
+    experiment.caption(f"实验目录：{experiment_dir}")
+    render_stats(
+        ("数据集", "database", context.dataset_id, ""),
+        ("预测类别", "category", level_display.get(level_name, "类别"), ""),
+        ("模型类别数", "grid_view", len(meta["class_names"]), "个"),
+    )
     if not date_dirs:
         st.info(f"{inference_root} 下没有推理日期")
         return
     date_labels = [relative_label(path, context.project_root) for path in date_dirs]
-    date_label = st.selectbox("选择推理日期", date_labels, key="inference_date")
+    date_label = date.selectbox("选择推理日期", date_labels, key="inference_date")
     date_dir = date_dirs[date_labels.index(date_label)]
-    st.caption(f"输入目录：{date_dir}")
+    date.caption(f"输入目录：{date_dir}")
 
-    if st.button("开始样本推理", type="primary", key="inference_run"):
+    is_previous = False
+    if st.button("开始样本推理", icon=":material/play_arrow:", type="primary", key="inference_run"):
         try:
-            with st.status("正在执行实际推理…", expanded=True) as status:
-                status.write("正在加载模型。")
+            with st.spinner("正在加载模型…"):
                 predictor = _get_cached_predictor(experiment_dir)
-                status.write("正在拟合小球仿射、校准样本并推理全部光谱。")
+            with st.spinner("正在拟合小球仿射、校准样本并推理全部光谱…"):
                 report = run_unlabeled_inference(
                     experiment_dir,
                     date_dir,
                     predictor=predictor,
                     dataset_spec=context.dataset_spec,
                 )
-                status.update(label="实际推理完成", state="complete", expanded=False)
             invalidate_ui_cache(*INVALIDATE_INFERENCE)
-            st.success(
-                f"完成：{report['folder_count']} 个文件夹，"
-                f"成功 {report['succeeded_folder_count']}，"
-                f"失败 {report['failed_folder_count']}；"
-                f"结果保存到 {report['result_dir']}"
-            )
+            succeeded = report["succeeded_folder_count"]
+            failed = report["failed_folder_count"]
+            failed_spectra = sum(folder.get("failed_count", 0) for folder in report.get("folders", []))
+            if not succeeded:
+                is_previous = True
+                st.error(f"本次 {failed} 个文件夹全部推理失败，未更新已有结果。诊断保存到 {report['result_dir']}")
+            elif failed or failed_spectra:
+                st.warning(
+                    f"本次部分推理失败，{succeeded} 个文件夹有预测结果，{failed} 个文件夹无结果。"
+                    f"共 {failed_spectra} 条光谱失败。结果保存到 {report['result_dir']}"
+                )
+            else:
+                st.success(f"本次 {succeeded} 个文件夹全部推理成功。结果保存到 {report['result_dir']}")
         except UI_ACTION_ERRORS as error:
+            is_previous = True
             render_action_error("样本推理", error)
-    _render_unlabeled_result(date_dir, level_display)
+    _render_unlabeled_result(date_dir, level_display, experiment_dir, is_previous=is_previous)
 
 
-@st.cache_resource(show_spinner=False)
-def _load_cached_predictor(experiment_dir: str, meta_modified_ns: int):
+@st.cache_resource(show_spinner=False, max_entries=2)
+def _load_cached_predictor(experiment_dir: str, stamps: tuple[tuple[int, int], ...]):
     """复用通过标签版本校验的实验模型。"""
     from ramanv2.common.device import resolve_device
     from ramanv2.inference.predictor import load_predictor
 
-    del meta_modified_ns
+    del stamps
     return load_predictor(experiment_dir, resolve_device("cpu"))
 
 
 def _get_cached_predictor(experiment_dir: Path):
-    meta_path = experiment_dir / HIERARCHY_META_FILE_NAME
-    return _load_cached_predictor(str(experiment_dir.resolve()), meta_path.stat().st_mtime_ns)
+    names = (HIERARCHY_META_FILE_NAME, MODEL_FILE_NAME, SHARED_CONFIG_NAME)
+    stamps = tuple(path_stamp(experiment_dir / name) for name in names)
+    return _load_cached_predictor(str(experiment_dir.resolve()), stamps)
 
 
-def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> None:
+def _render_unlabeled_result(
+    date_dir: Path, level_display: dict[str, str], experiment_dir: Path, *, is_previous: bool,
+) -> None:
     """展示一个日期已有的无标签推理结果。"""
     result_dir = date_dir.parent / UNLABELED_RESULT_DIR_NAME / date_dir.name
     summary_path = result_dir / "summary.json"
@@ -121,17 +135,23 @@ def _render_unlabeled_result(date_dir: Path, level_display: dict[str, str]) -> N
     if not isinstance(payload, dict):
         st.warning("推理结果无法读取")
         return
-    st.subheader("最近一次实际推理结果")
-    metrics = st.columns(5)
-    metrics[0].metric("日期", str(payload.get("date", date_dir.name)))
-    metrics[1].metric("文件夹", int(payload.get("folder_count", 0)))
-    metrics[2].metric("成功", int(payload.get("succeeded_folder_count", 0)))
-    metrics[3].metric("失败", int(payload.get("failed_folder_count", 0)))
-    metrics[4].metric("仿射状态", str((payload.get("affine") or {}).get("status", "")))
+    st.subheader("上次保存的结果（本次推理失败）" if is_previous else "最近保存的推理结果", anchor=False)
+    saved_experiment = payload.get("experiment_dir")
+    if not isinstance(saved_experiment, str) or Path(saved_experiment) != experiment_dir.resolve():
+        st.warning("下方结果来自其他实验或缺少实验信息，不能视为当前所选实验的预测。")
+        level_display = {}
+    render_stats(
+        ("日期", "calendar_today", payload.get("date", date_dir.name), ""),
+        ("文件夹", "folder_open", int(payload.get("folder_count", 0)), "个"),
+        ("成功", "check_circle", int(payload.get("succeeded_folder_count", 0)), "个"),
+        ("失败", "error", int(payload.get("failed_folder_count", 0)), "个"),
+        ("仿射状态", "tune", (payload.get("affine") or {}).get("status", ""), ""),
+    )
     target_level = str(payload.get("target_level", ""))
     st.caption(
-        f"实验：{payload.get('experiment_dir', '')}  "
-        f"预测类别：{level_display.get(target_level, '类别')}  "
+        f"实验：{saved_experiment or '未知'}  "
+        f"生成时间：{payload.get('generated_at', '未知')}  "
+        f"预测类别：{level_display.get(target_level, target_level or '类别')}  "
         f"模型类别数：{payload.get('model_class_count', '')}"
     )
     folders = payload.get("folders") or []

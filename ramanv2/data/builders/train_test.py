@@ -13,9 +13,10 @@ from pathlib import Path
 import numpy as np
 
 from ramanv2.common.paths import resolve_path
+from ramanv2.data.builders.freshness import record_build_source, source_fingerprint, validate_source_split
 from ramanv2.data.hierarchy_spec import HierarchySpec
 from ramanv2.data.plots.train import render_train_plots
-from ramanv2.data.preprocessing import preprocess_source_spectrum, resolve_day_depth
+from ramanv2.data.preprocessing import preprocess_source_spectrum
 
 from ramanv2.core.config import DataBuildConfig, InputConfig, resolve_build_config
 from ramanv2.core.input_spec import build_preprocess_kwargs
@@ -43,14 +44,13 @@ def _physical_clean_group(folder: Path, filenames: list[str], options: dict):
     """在读取光谱的进程内完成清洗，避免跨进程传输整夹原始数组。"""
     cleaned = []
     prefix = f"{folder.name}_"
-    day_depth = resolve_day_depth(folder, options)
     for filename in filenames:
         path = folder / filename
         wavenumbers, intensities = read_arc_data(path)
         if not wavenumbers.size or not intensities.size:
             continue
         try:
-            axis, spectrum = preprocess_source_spectrum(path, wavenumbers, intensities, options, day_depth)
+            axis, spectrum = preprocess_source_spectrum(path, wavenumbers, intensities, options)
         except ValueError as error:
             raise ValueError(f"预处理文件失败：{filename}：{error}") from error
         if axis is not None:
@@ -81,9 +81,11 @@ def _iter_physical_clean_groups(folders, options: dict, worker_count: int):
             yield pending.popleft().result()
 
 
-def _iter_clean_groups(input_path, input_config, config, reference_wavenumbers, progress_callback, worker_count=1):
+def _iter_clean_groups(input_path, input_config, config, reference_wavenumbers, progress_callback, worker_count=1, *, other_dir):
     """训练和独测共用文件清单与参考轴，进度按原始文件数统计，包含清洗后被跳过的谱。"""
     folders = list(iter_arc_dirs(input_path))
+    if other_dir.is_dir():
+        validate_source_split({path.name for path, _ in folders}, {path.name for path, _ in iter_arc_dirs(other_dir)})
     total = sum(len(names) for _, names in folders)
     _report_build_progress(progress_callback, "预处理光谱", 0, total)
     if not folders:
@@ -142,6 +144,7 @@ def build_train(
     if not input_path.is_dir():
         raise FileNotFoundError(f"Missing init folder: {input_path}")
     output_path = resolve_path(profile.root_train_clean, base_dir)
+    fingerprint = source_fingerprint(input_path)
     temp_output = create_temporary_path(output_path)
     if temp_output.exists():
         raise FileExistsError("随机生成的临时构建路径已存在，请重试")
@@ -153,6 +156,7 @@ def build_train(
         print(f"- Preprocess workers: {workers}")
         for folder, samples in _iter_clean_groups(
             input_path, input_config, config, reference_wavenumbers, progress_callback, workers,
+            other_dir=resolve_path(profile.root_init_test, base_dir),
         ):
             target = hierarchy.init_class_relative(folder.relative_to(input_path), folder.name)
             merged.setdefault(target.as_posix(), []).extend(samples)
@@ -185,6 +189,7 @@ def build_train(
                 hierarchy=hierarchy,
                 progress_callback=progress_callback,
             )
+        record_build_source(temp_output, input_path, fingerprint)
         with publish_directories(staged_dirs):
             pass
     finally:
@@ -224,6 +229,7 @@ def build_test(
     output_path = resolve_path(profile.root_test, base_dir)
     if not input_path.is_dir():
         raise FileNotFoundError(f"Missing init_test folder: {input_path}")
+    fingerprint = source_fingerprint(input_path)
     temp_output = create_temporary_path(output_path)
     temp_output.mkdir(parents=True)
     groups_built = 0
@@ -232,6 +238,7 @@ def build_test(
     try:
         for folder, samples in _iter_clean_groups(
             input_path, input_config, config, reference_wavenumbers, progress_callback,
+            other_dir=resolve_path(profile.root_init, base_dir),
         ):
             if not samples:
                 continue
@@ -241,6 +248,7 @@ def build_test(
             spectra_built += len(samples)
         if groups_built == 0:
             raise RuntimeError("测试集构建未生成任何分组，拒绝发布空产物")
+        record_build_source(temp_output, input_path, fingerprint)
         publish_directory(temp_output, output_path)
     except Exception:
         shutil.rmtree(temp_output, ignore_errors=True)

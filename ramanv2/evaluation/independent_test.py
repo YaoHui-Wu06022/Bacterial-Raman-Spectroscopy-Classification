@@ -10,6 +10,7 @@ from typing import Any
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import publish_files, read_json
 from ramanv2.common.paths import build_natural_key
+from ramanv2.data.builders.freshness import validate_processed_dir
 from ramanv2.data.arc_data import iter_arc_data_paths, load_arc_intensity
 from ramanv2.data.profiles import resolve_selection
 from ramanv2.evaluation.metrics_report import (
@@ -192,6 +193,7 @@ def _scan_test_set(
 
     每个文件夹按 cell 分组随机抽取最多 ``sample_limit`` 条；``None`` 时使用全部光谱。
     """
+    validate_processed_dir(test_path)
     folder_names: list[str] = []
     sample_paths: list[Path] = []
     sample_folders: list[str] = []

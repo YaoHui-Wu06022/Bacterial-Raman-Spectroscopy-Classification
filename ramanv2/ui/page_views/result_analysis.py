@@ -26,6 +26,7 @@ from ramanv2.experiments.run_manifest import (
     load_hierarchy_meta,
     resolve_global_level,
 )
+from ramanv2.ui.components.workbench import render_stats
 from ramanv2.ui.read_cache import cached_json_file, cached_text_file, list_page_experiment_dirs, render_cached_image
 from ramanv2.ui.formatting import format_ratio, relative_label
 from ramanv2.ui.page_state import (
@@ -47,11 +48,11 @@ class ResultSection:
 
 def render_result_analysis_page(context) -> None:
     """直接读取选中实验的模型报告。"""
-    st.title("结果分析")
+    st.title("结果分析", anchor=False)
     root = context.experiment_root(context.profile())
     experiments = list_page_experiment_dirs(root, ui_cache_version("training"), for_results=True)
     if not experiments:
-        st.info("当前数据集的输出目录中没有可查看的实验。")
+        st.info("暂无实验。可在「训练配置」完成训练后查看结果。", icon=":material/bar_chart:")
         return
     experiment_dir = st.selectbox(
         "实验", experiments,
@@ -82,8 +83,13 @@ def _render_run_results(run_dir: Path, recompute_enable: bool, parent_display: s
         can_compute = recompute_enable and section.compute is not None
         if not result_path.exists() and not can_compute:
             continue
-        st.subheader(section.title)
-        if can_compute and st.button(f"重新计算{section.title}", key=f"recompute_{run_dir}_{section.relative_path}"):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.subheader(section.title, anchor=False, width="content")
+            recompute = can_compute and st.button(
+                f"重新计算{section.title}", key=f"recompute_{run_dir}_{section.relative_path}",
+                icon=":material/refresh:",
+            )
+        if recompute:
             try:
                 section.compute(run_dir)
                 invalidate_ui_cache(*INVALIDATE_ANALYSIS)
@@ -97,24 +103,29 @@ def _render_run_results(run_dir: Path, recompute_enable: bool, parent_display: s
 
 
 def _render_confusion(result_dir: Path) -> None:
+    metrics_path = result_dir / METRICS_FILE_NAME
+    payload = None
+    if metrics_path.is_file():
+        stat = metrics_path.stat()
+        payload = cached_json_file(str(metrics_path.absolute()), stat.st_mtime_ns, stat.st_size)
+    if isinstance(payload, dict):
+        summary = payload.get("summary", {})
+        cards = [
+            ("Accuracy", "target", format_ratio(summary.get("accuracy"), "—"), ""),
+            ("Macro F1", "analytics", format_ratio(summary.get("macro_f1"), "—"), ""),
+            ("Macro Recall", "troubleshoot", format_ratio(summary.get("macro_recall"), "—"), ""),
+        ]
+        folder = payload.get("folder")
+        if isinstance(folder, dict):
+            cards.append(("文件夹投票准确率", "folder_open", format_ratio(folder.get("folder_accuracy"), "—"), ""))
+        render_stats(*cards)
     image_path = result_dir / CONFUSION_MATRIX_FILE_NAME
     if image_path.is_file():
-        render_cached_image(image_path, "Confusion matrix")
-    metrics_path = result_dir / METRICS_FILE_NAME
-    if not metrics_path.is_file():
-        return
-    stat = metrics_path.stat()
-    payload = cached_json_file(str(metrics_path.absolute()), stat.st_mtime_ns, stat.st_size)
+        with st.expander("混淆矩阵", expanded=payload is None, key=f"matrix_{result_dir}", on_change="rerun") as panel:
+            if panel.open:
+                render_cached_image(image_path, "Confusion matrix")
     if not isinstance(payload, dict):
         return
-    summary = payload.get("summary", {})
-    folder_metrics = payload.get("folder")
-    columns = st.columns(4 if isinstance(folder_metrics, dict) else 3)
-    columns[0].metric("Accuracy", format_ratio(summary.get("accuracy"), "—"))
-    columns[1].metric("Macro F1", format_ratio(summary.get("macro_f1"), "—"))
-    columns[2].metric("Macro Recall", format_ratio(summary.get("macro_recall"), "—"))
-    if isinstance(folder_metrics, dict):
-        columns[3].metric("文件夹投票准确率", format_ratio(folder_metrics.get("folder_accuracy"), "—"))
     panel = st.expander("分类报告", key=f"classes_{result_dir}", on_change="rerun")
     if panel.open:
         panel.dataframe(payload.get("classes", []), width="stretch")

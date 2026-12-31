@@ -1,4 +1,5 @@
 import shutil
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -43,10 +44,17 @@ def _build_mapping(*labels):
     return DatasetMapping(("genus", "prefix"), "prefix", "genus", rows)
 
 
-def _fail_after_state_write(path, state):
-    """模拟状态已经落盘后失败，检验数据库和文件能否同时回滚。"""
-    write_pipeline_state(path, state)
-    raise RuntimeError("forced failure")
+@contextmanager
+def _expect_state_write_failure(module):
+    """模拟状态落盘后失败，退出时恢复写入，以便在同一份数据上重试。"""
+    def fail_after_write(path, state):
+        write_pipeline_state(path, state)
+        raise RuntimeError("forced failure")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module, "write_pipeline_state", fail_after_write)
+        with pytest.raises(RuntimeError, match="forced failure"):
+            yield
 
 
 @pytest.fixture
@@ -152,28 +160,31 @@ def test_regenerate_keeps_active_names_and_offset_and_rolls_back(init_paths, mon
     assert (raw / "cell1.arc_data").read_bytes() == original
 
 
-def test_identity_requires_current_folder_reviews(init_paths, monkeypatch):
+def test_identity_requires_current_folder_reviews(init_paths):
     spec, state, path, _ = init_paths
     root, shift, date = spec.cosmic_dir, spec.shift_dir, "20240101"
     report = shift / date / "shift/affine.json"
-    original = report.read_bytes()
+    report.unlink()
+    note = f"{date}/A1/notes.txt"
+    (root / note).write_text("sample", encoding="utf-8")
     folders = cleaning.scan_review_folders(root, [date])
     for folder in folders:
         result, = calibration.run_identity_affine(root, [date], shift)
         assert result["status"] == "error" and "审核" in result["error"]
-        assert report.read_bytes() == original
+        assert not report.exists()
         cleaning.complete_folder(state.cleaning, folder)
         lineage.mark_folders_reviewed(root, [folder.key])
         write_pipeline_state(path, state)
 
     result, = calibration.run_identity_affine(root, [date], shift)
-    assert result["status"] == "manual_approved" and result["spectrum_count"] == 2
+    assert result["mode"] == "identity" and result["status"] == "manual_approved"
+    assert result["spectrum_count"] == 2 and (shift / note).read_bytes() == (root / note).read_bytes()
+    sample = f"{date}/A1/cell1.arc_data"
+    assert (root / sample).read_bytes() == (shift / sample).read_bytes()
     original = report.read_bytes()
     database = path.read_bytes()
-    with monkeypatch.context() as patch:
-        patch.setattr(calibration, "write_pipeline_state", _fail_after_state_write)
-        with pytest.raises(RuntimeError, match="forced failure"):
-            calibration.run_date_rebuild(root, shift, state, path, date)
+    with _expect_state_write_failure(calibration):
+        calibration.run_date_rebuild(root, shift, state, path, date)
     assert path.read_bytes() == database and report.read_bytes() == original
     added = root / date / "A2/new.arc_data"
     write_arc_data(added, AXIS, AXIS)
@@ -184,6 +195,36 @@ def test_identity_requires_current_folder_reviews(init_paths, monkeypatch):
     write_pipeline_state(path, state)
     assert calibration.rebuild_shift_data(root, shift, [date])[0]["status"] == "error"
     assert report.read_bytes() == original
+
+
+def test_no_bead_reuses_approved_calibration_and_isolates_bad_reports(init_paths):
+    spec, state, path, _ = init_paths
+    root, shift, date = spec.cosmic_dir, spec.shift_dir, "20240101"
+    report = shift / date / "shift/affine.json"
+    write_json(report, {**APPROVED, "date": date, "scale": 1.002, "offset": -3.5, "approved_at": "2026-12-29"})
+    original = report.read_bytes()
+    rejected, = calibration.run_identity_affine(root, [date], shift)
+    assert rejected["status"] == "error" and "审核" in rejected["error"] and report.read_bytes() == original
+
+    for folder in cleaning.scan_review_folders(root, [date]):
+        cleaning.complete_folder(state.cleaning, folder)
+        lineage.mark_folders_reviewed(root, [folder.key])
+    write_pipeline_state(path, state)
+    write_json(shift / "20231231/shift/affine.json", [])
+    failed, result = calibration.run_identity_affine(root, ["20231231", date], shift)
+    assert failed["status"] == "error"
+    assert report.read_bytes() == original
+    assert result["status"] == "manual_approved" and result["reused"]
+    target = shift / date / "A1/cell1.arc_data"
+    axis, _ = read_arc_data(root / date / "A1/cell1.arc_data")
+    np.testing.assert_array_equal(read_arc_data(target)[0], axis * 1.002 - 3.5)
+
+    for invalid in ({"scale": 0.0}, {"mode": "identity", "offset": 2.0}):
+        write_json(report, {**APPROVED, **invalid})
+        before = report.read_bytes(), target.read_bytes()
+        result, = calibration.run_identity_affine(root, [date], shift)
+        assert result["status"] == "error"
+        assert (report.read_bytes(), target.read_bytes()) == before
 
 
 def test_review_and_lineage_commit_together(init_paths, monkeypatch):
@@ -458,56 +499,44 @@ def test_changed_beads_require_fresh_calibration(init_paths, monkeypatch, action
     analyze.assert_called_once_with(root / date, shift)
 
 
-def test_cleaning_snapshots_only_selected_spectra_and_rolls_back(init_paths, monkeypatch):
-    spec, state, state_path, _ = init_paths
-    relative = "20240101/A1/cell1.arc_data"
-    source = spec.cosmic_dir / relative
-    data = source.read_bytes()
-    original_database = state_path.read_bytes()
-
-    def forbid_folder_snapshot(*args, **kwargs):
-        pytest.fail("逐谱提交不应复制目录")
-
-    monkeypatch.setattr(file_ops.shutil, "copytree", forbid_folder_snapshot)
-    with monkeypatch.context() as patch:
-        patch.setattr(cleaning, "write_pipeline_state", _fail_after_state_write)
-        with pytest.raises(RuntimeError, match="forced failure"):
-            commit_paths(spec.cosmic_dir, state, state_path, [relative])
-    assert source.read_bytes() == data
-    assert state_path.read_bytes() == original_database
-    archive = spec.cosmic_dir / "delete" / "manual"
-    assert not archive.exists()
-    assert (spec.cosmic_dir / "20240101/B1/cell1.arc_data").is_file()
-
-    commit_paths(spec.cosmic_dir, state, state_path, [relative])
-    assert not source.parent.exists()
-    assert (archive / relative).read_bytes() == data
-
-
-def test_folder_removal_snapshots_once_and_rolls_back(init_paths, monkeypatch):
+@pytest.mark.parametrize("whole_folder", [False, True], ids=["spectrum", "folder"])
+def test_removal_snapshot_scope_and_rollback(init_paths, monkeypatch, whole_folder):
     spec, state, state_path, _ = init_paths
     root = spec.cosmic_dir
     folder = cleaning.ReviewFolder("20240101/A1", "20240101", "A1", ())
-    source = root / folder.key
-    manual = root / "delete/manual" / folder.key
-    archive = root / "delete/folder_delete" / folder.key
-    write_arc_data(manual / "cell2.arc_data", AXIS, AXIS)
-    originals = {p: p.read_bytes() for p in (source / "cell1.arc_data", manual / "cell2.arc_data", state_path)}
+    source = root / folder.key / "cell1.arc_data"
+    manual = root / "delete/manual" / folder.key / "cell2.arc_data"
+    archive = root / "delete/folder_delete" / folder.key if whole_folder else root / "delete/manual"
+    originals = {source: source.read_bytes(), state_path: state_path.read_bytes()}
+    if whole_folder:
+        write_arc_data(manual, AXIS, AXIS)
+        originals[manual] = manual.read_bytes()
+
+    def commit():
+        if whole_folder:
+            return cleaning.commit_folder_items(root, state, state_path, folder)
+        return commit_paths(root, state, state_path, [source.relative_to(root).as_posix()])
+
     before = state.to_payload()
     copytree = Mock(wraps=shutil.copytree)
-    with monkeypatch.context() as patch:
-        patch.setattr(shutil, "copytree", copytree)
-        patch.setattr(cleaning, "write_pipeline_state", _fail_after_state_write)
-        with pytest.raises(RuntimeError, match="forced failure"):
-            cleaning.commit_folder_items(root, state, state_path, folder)
+    monkeypatch.setattr(shutil, "copytree", copytree)
+    with _expect_state_write_failure(cleaning):
+        commit()
     assert state.to_payload() == before and not archive.exists()
     assert all(path.read_bytes() == content for path, content in originals.items())
-    assert copytree.call_count == 2  # 活动夹与人工移除夹各一次
+    # 逐谱移除不复制目录，整夹移除各备份一次活动夹和人工移除夹。
+    assert copytree.call_count == (2 if whole_folder else 0)
 
-    result = cleaning.commit_folder_items(root, state, state_path, folder)
-    assert len(result.moved_paths) == 2 and not source.exists() and not manual.exists()
-    assert {p.name for p in archive.iterdir()} == {"cell1.arc_data", "cell2.arc_data"}
-    assert load_pipeline_state(state_path).dataset_builds["full_init"]["pending_dates"] == [folder.date_name]
+    result = commit()
+    assert not source.parent.exists() and (root / "20240101/B1/cell1.arc_data").is_file()
+    target = archive if whole_folder else archive / folder.key
+    assert (target / source.name).read_bytes() == originals[source]
+    if whole_folder:
+        assert len(result.moved_paths) == 2 and not manual.parent.exists()
+        assert {p.name for p in target.iterdir()} == {source.name, manual.name}
+        assert load_pipeline_state(state_path).dataset_builds["full_init"]["pending_dates"] == [folder.date_name]
+    else:
+        copytree.assert_not_called()
 
 
 def _save_transfer_plot(_init_root, output_root, _groups):
@@ -516,11 +545,26 @@ def _save_transfer_plot(_init_root, output_root, _groups):
     return [target]
 
 
-def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypatch):
+def _approve_init_sources(spec, date):
+    payload = lineage.record_affine_approval(spec.cosmic_dir, date, 1, 1, 0, shift_dir=spec.shift_dir / date)
+    lineage.mark_folders_reviewed(spec.cosmic_dir, [key for key in payload["folders"] if key.startswith(f"{date}/")])
+
+
+def test_full_init_rollback_retry_and_test_transfers(init_paths, monkeypatch):
     spec, state, path, selection = init_paths
     source, = selection
     date = source.split("/")[0]
+    _approve_init_sources(spec, date)
     write_arc_data(spec.dataset_dir / "unrelated/A1/cell1.arc_data", AXIS, AXIS)
+    # 先模拟状态落盘失败，确认回滚后从原状态重试。
+    original = path.read_bytes()
+    with _expect_state_write_failure(init_builder):
+        init_builder.run_full_init(spec, state, path, None, selected_test_folders=selection)
+    for directory in (spec.init_dir, spec.init_test_dir):
+        assert (directory / "previous.txt").read_text(encoding="utf-8") == directory.name
+    assert path.read_bytes() == original and state.dataset_builds["full_init"] == {"previous": True}
+    assert not list(spec.dataset_dir.glob(".*.tmp"))
+
     report = init_builder.run_full_init(spec, state, path, None, selected_test_folders=selection)
     assert report["count"]["file_count"] == report["init_output_files"] == 1
     assert report["test_files"] == 1
@@ -542,10 +586,8 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
     original_config = spec.config_path.read_bytes()
     original = path.read_bytes()
     test_group = spec.init_test_dir / report["test_exports"][0]["target"]
-    with monkeypatch.context() as patch:
-        patch.setattr(dataset_sync, "write_pipeline_state", _fail_after_state_write)
-        with pytest.raises(RuntimeError, match="forced failure"):
-            dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
+    with _expect_state_write_failure(dataset_sync):
+        dataset_sync.run_test_to_init(spec.cosmic_dir, spec.init_dir, mapping, state, path, source, spec.hierarchy)
     assert path.read_bytes() == original and (test_group / "cell2.arc_data").is_file()
     assert spec.config_path.read_bytes() == original_config
     assert not (spec.init_dir / "G" / test_group.name).exists()
@@ -573,6 +615,7 @@ def test_full_init_and_test_transfers_keep_counts_and_state(init_paths, monkeypa
 
 def test_transfer_persists_empty_defaults_and_rolls_back_config_failure(init_paths, monkeypatch):
     spec, state, path, selection = init_paths
+    _approve_init_sources(spec, selection[0].split("/")[0])
     init_builder.run_full_init(spec, state, path, None, selected_test_folders=selection)
     args = spec.cosmic_dir, spec.init_dir, _build_mapping("B"), state, path, selection[0], spec.hierarchy
     monkeypatch.setattr(dataset_sync, "build_prefix_plots_for_groups", _save_transfer_plot)
@@ -594,26 +637,11 @@ def test_transfer_persists_empty_defaults_and_rolls_back_config_failure(init_pat
     assert file_ops.read_json(spec.config_path)["default_test_folders"] == []
 
 
-def test_full_init_failure_keeps_previous_directories_and_database(init_paths, monkeypatch):
-    spec, state, state_path, selection = init_paths
-    original_database = state_path.read_bytes()
-
-    monkeypatch.setattr(init_builder, "write_pipeline_state", _fail_after_state_write)
-    with pytest.raises(RuntimeError, match="forced failure"):
-        init_builder.run_full_init(spec, state, state_path, None, selected_test_folders=selection)
-    assert (spec.init_dir / "previous.txt").read_text(encoding="utf-8") == "init"
-    assert (spec.init_test_dir / "previous.txt").read_text(encoding="utf-8") == "init_test"
-    assert state_path.read_bytes() == original_database
-    assert state.dataset_builds["full_init"] == {"previous": True}
-    assert not list(spec.dataset_dir.glob(".*.tmp"))
-
-
 def test_default_test_sources_only_use_available_folders():
     candidates = [f"2024010{i}/A1" for i in range(1, 6)] + ["20240101/B1"]
     assert init_builder.resolve_default_test_sources(None, candidates) == ["20240103/A1"]
     assert init_builder.resolve_default_test_sources((), candidates) == []
     assert init_builder.resolve_default_test_sources(("20240101/B1", "20240102/B1"), candidates) == ["20240101/B1"]
-
 
 
 @pytest.mark.parametrize("init_paths", ["20190101"], indirect=True)
@@ -631,7 +659,7 @@ def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatc
     axis = heterogeneity.expected_wavenumbers(heterogeneity.INPUT_CONFIG)
     base = np.sin(axis / 15) + np.cos(axis / 25)
     bump = 3.6 * np.exp(-0.5 * ((axis - 755) / 6) ** 2)
-    preprocess = Mock(side_effect=lambda p, cfg, **kw: base + bump if p.name == names[0] else base.copy())
+    preprocess = Mock(side_effect=lambda p, cfg: base + bump if p.name == names[0] else base.copy())
     monkeypatch.setattr(heterogeneity, "preprocess_sample", preprocess)
 
     def scan():
@@ -641,9 +669,7 @@ def test_analysis_refresh_and_archive_only_confirmed_peak(init_paths, monkeypatc
     assert report.scanned_samples == 21 and report.folders[0].auto_candidate_count == 1
     selected = [f"{key}/{names[0]}"]
     write_arc_data(spec.shift_dir / "20190101/B1/cell2.arc_data", AXIS, AXIS)
-    with pytest.raises(ValueError, match="重新分析"):
-        build_removal_targets(spec.cosmic_dir, spec.shift_dir, report, selected)
-    report = scan()
+    assert len(build_removal_targets(spec.cosmic_dir, spec.shift_dir, report, selected)) == 1
     calls = preprocess.call_count
     (spec.shift_dir / key / names[1]).write_text("1 200", encoding="utf-8")
     args = spec.cosmic_dir, spec.shift_dir, state, state_path
@@ -674,7 +700,8 @@ def test_source_suffix_numbering_stays_stable_after_deleting_01(tmp_path):
     state = PipelineState(affine_completed_dates=set(dates))
     state_path = pipeline_state_path_for_spec(spec)
     write_pipeline_state(state_path, state)
-    initialize_folder_lineage(spec.cosmic_dir)
+    for date in dates:
+        _approve_init_sources(spec, date)
 
     def rebuild():
         init_builder.run_full_init(spec, state, state_path, mapping, selected_test_folders=[])

@@ -3,6 +3,7 @@ from unittest.mock import Mock
 from zipfile import ZipFile
 
 import numpy as np
+import pytest
 
 from ramanv2.cli.main import main
 from ramanv2.data import profiles
@@ -46,6 +47,12 @@ def test_cli_and_incremental_archive_with_unicode_data_root(tmp_path, monkeypatc
     for stage, cell, offset in (("init", 1, 1), ("init", 2, 5), ("init_test", 1, 1)):
         data = read_arc_data(restored / stage / "A" / f"cell{cell}.arc_data")
         np.testing.assert_array_equal(data, np.stack([axis, axis + offset]))
+
+    for stage in ("init", "init_test"):
+        write_arc_data(dataset / stage / "A20250101_01" / f"{stage}.arc_data", axis, axis)
+    with pytest.raises(ValueError, match="A20250101_01"):
+        build_platform_bundle("PB", bundle_base / "overlap", bundle_root)
+    assert not (bundle_base / "overlap/data.npz").exists()
 
     monkeypatch.setattr(profiles, "_load_registry", lambda root: load_dataset_registry(restored.parent))
     assert main(["pipeline", "clean-status", "--dataset", "PB"]) == 0

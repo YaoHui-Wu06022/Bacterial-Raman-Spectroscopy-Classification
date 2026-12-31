@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
 
 from ramanv2.data.arc_data import count_arc_data, has_arc_data
+from ramanv2.data.calibration.affine import BEAD_INVALIDATION_REASONS
 from ramanv2.data.naming import BEAD_FOLDER_NAME, MANUAL_DELETE_RELATIVE
 from ramanv2.pipeline.calibration import (
     record_affine_reports,
@@ -16,7 +17,9 @@ from ramanv2.pipeline.calibration import (
     run_date_rebuild,
     run_identity_affine,
 )
+from ramanv2.pipeline.init_builder import is_shift_change_pending, parse_change_time
 from ramanv2.pipeline.lineage import has_active_source_folders, lineage_path, load_folder_lineage
+from ramanv2.ui.components.workbench import render_stats
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.read_cache import cached_calibration_reports, render_cached_image
 from ramanv2.ui.page_context import PageContext
@@ -28,7 +31,6 @@ from ramanv2.ui.page_state import (
     render_action_error,
     render_flash,
     set_flash,
-    write_page_state,
 )
 
 
@@ -101,12 +103,6 @@ def _render_analyze_reports(reports: dict[str, list[dict[str, object]]] | None) 
             st.error(f"{item.get('date')}：{item.get('error')}")
 
 
-def _parse_change_time(value: str) -> datetime:
-    """统一操作记录的时区，兼容旧记录中的无时区 UTC 时间。"""
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-
-
 def _collect_source_date_names(data_root: Path) -> set[str]:
     """一次性列出活动区与两个删除归档中仍有内容的日期。"""
     names: set[str] = set()
@@ -137,7 +133,7 @@ def _report_fingerprint(shift_root: Path, date_names: list[str]) -> tuple[tuple[
     return tuple(fingerprint)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _collect_folder_changes(data_root: str, lineage_modified_ns: int) -> list[dict[str, object]]:
     """按日期和文件夹展示影响 shift 的源谱变更。"""
     del lineage_modified_ns
@@ -158,62 +154,48 @@ def _collect_folder_changes(data_root: str, lineage_modified_ns: int) -> list[di
             continue
         # 同一批次逐谱写入的历史只展示一行，删除与恢复批次分别保留。
         events = {
-            (_parse_change_time(event["recorded_at"]), operation_labels[event["operation"]])
+            (parse_change_time(event["recorded_at"]), event["operation"])
             for event in record.get("history", [])
             if event.get("operation") in operation_labels and event.get("recorded_at")
         }
-        if not events:
-            continue
-        shift_times = [
-            _parse_change_time(value) for value in (
-                record.get("outputs", {}).get("shift_updated_at"),
-                record.get("affine", {}).get("approved_at"),
-            ) if value
-        ]
-        shift_time = max(shift_times, default=None)
         for changed_at, operation in events:
             rows.append({
                 "source_id": f"{record['date']}/{record['folder']}",
                 "date": str(record["date"]),
                 "folder": str(record["folder"]),
-                "operation": operation,
+                "operation": operation_labels[operation],
                 "changed_at": changed_at,
-                "is_shift_pending": shift_time is None or changed_at > shift_time,
+                "is_shift_pending": is_shift_change_pending(record, operation, changed_at),
             })
     return sorted(rows, key=lambda row: row["changed_at"], reverse=True)
 
 
-def _publish_identity(context: PageContext, state, dates: list[str]) -> tuple[int, list[dict]]:
+def _publish_identity(context: PageContext, state, dates: list[str]) -> None:
     """两个入口共用发布流程。只登记成功日期，失败项留给原页面提示。"""
-    with st.spinner("正在复制 cosmic 光谱并发布 identity 校准……"):
+    with st.spinner("正在按日期校准并重建 shift 数据……"):
         results = run_identity_affine(context.data_root, dates, context.shift_root)
     approved = [item for item in results if item.get("status") == "manual_approved"]
     changed = record_affine_reports(state, context.state_file, approved) if approved else []
     invalidate_ui_cache(*INVALIDATE_CLEANING_AFFINE_DATASET)
-    return len(changed), [item for item in results if item.get("status") == "error"]
+    failed = [f"{item['date']}：{item.get('error')}" for item in results if item.get("status") == "error"]
+    set_flash(
+        "affine_identity",
+        f"已更新 {len(changed)} 个日期的 shift 数据"
+        + (f"；失败 {len(failed)} 个：{'；'.join(failed)}" if failed else ""),
+        kind="warning" if failed else "success",
+    )
+    st.rerun()
 
 
-def _render_date_rebuild_section(context: PageContext, state, reviewed_dates: set[str]) -> None:
+def _render_date_rebuild_section(
+    context: PageContext, state, reviewed_dates: set[str], dates: list[str], changes: list[dict],
+) -> None:
     """按日期复用已有参数，只更新对应 shift 数据。"""
     panel = st.expander("按日期更新 shift_data", key="affine_date_rebuild_panel", on_change="rerun")
     if not panel.open:
         return
     with panel:
         render_flash("affine_date_rebuild")
-        shift_date_names = [
-            path.name for path in sorted(context.shift_root.glob("*"))
-            if path.is_dir() and len(path.name) == 8 and path.name.isascii() and path.name.isdigit()
-            and (context.data_root / path.name).is_dir()
-        ]
-        date_reports = cached_calibration_reports(
-            str(context.shift_root.resolve()),
-            _report_fingerprint(context.shift_root, shift_date_names),
-        )
-        dates = [
-            date_name for date_name in shift_date_names
-            if (date_reports.get(date_name) or {}).get("status") == "manual_approved"
-            and (date_name in reviewed_dates or has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME))
-        ]
         approved_dates = set(dates)
         compute_candidates = [
             date_name for date_name in sorted(reviewed_dates)
@@ -262,11 +244,6 @@ def _render_date_rebuild_section(context: PageContext, state, reviewed_dates: se
                     render_action_error("仿射系数计算", error)
         else:
             st.caption("没有待计算的日期")
-        lineage_file = lineage_path(context.data_root)
-        changes = _collect_folder_changes(
-            str(context.data_root.resolve()),
-            lineage_file.stat().st_mtime_ns if lineage_file.is_file() else 0,
-        )
         pending = list(dict.fromkeys(row["date"] for row in changes if row["is_shift_pending"]))
         if pending:
             st.warning("源谱变更后待更新 shift 的日期：" + "、".join(pending))
@@ -285,44 +262,22 @@ def _render_date_rebuild_section(context: PageContext, state, reviewed_dates: se
         else:
             st.caption("暂无源谱变更记录")
         # 保留变更时间顺序，每个待更新日期只探测一次普通源文件夹。
-        update_targets, identity_targets, uncalibrated_targets, skipped_targets, unreviewed = [], [], [], [], []
+        update_targets, uncalibrated_targets, skipped_targets, unreviewed = [], [], [], []
         for date_name in pending:
             if date_name in approved_dates:
                 update_targets.append(date_name)
             elif not has_active_source_folders(context.data_root, date_name):
                 skipped_targets.append(date_name)
-            elif has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME):
-                uncalibrated_targets.append(date_name)
             elif date_name not in reviewed_dates:
                 unreviewed.append(date_name)
-            else:
-                identity_targets.append(date_name)
+            elif has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME):
+                uncalibrated_targets.append(date_name)
         if unreviewed:
             st.caption("需先完成清洗审核：" + "、".join(unreviewed))
         if uncalibrated_targets:
             st.caption("需先完成仿射校准后才能更新 shift：" + "、".join(uncalibrated_targets))
         if skipped_targets:
             st.caption("缺少 cosmic 数据，暂无法更新：" + "、".join(skipped_targets))
-        if identity_targets:
-            st.caption(
-                "以下日期无小球，可发布 identity 校准（scale=1/offset=0）后更新 shift："
-                + "、".join(identity_targets)
-            )
-            if st.button(
-                f"发布 identity 并更新 shift（{len(identity_targets)} 个）",
-                key="affine_identity_rebuild_confirm",
-                width="stretch",
-            ):
-                count, errors = _publish_identity(context, state, identity_targets)
-                failures = [f"{item['date']}：{item.get('error')}" for item in errors]
-                set_flash(
-                    "affine_date_rebuild",
-                    f"已发布 {count} 个日期的 identity；"
-                    "init 可到「数据集获取」更新"
-                    + (f"；失败：{'；'.join(failures)}" if failures else ""),
-                    kind="warning" if failures else "success",
-                )
-                st.rerun()
         if not dates:
             st.info("没有可复用的日期")
             return
@@ -386,9 +341,10 @@ def _render_date_rebuild_section(context: PageContext, state, reviewed_dates: se
             render_action_error("日期更新", error)
 
 
-def _render_identity_affine_page(context: PageContext, state, reviewed_dates: set[str]) -> None:
-    """无小球数据集的 identity 校准页：直接按字节复制并发布 scale=1/offset=0。"""
-    st.title("仿射校准")
+def _render_identity_affine_page(
+    context: PageContext, state, reviewed_dates: set[str], current_dates: set[str],
+) -> None:
+    """无小球日期复用已批准的仿射参数，缺少参数时发布恒等校准。"""
     eligible_dates = sorted(reviewed_dates)
     reports = cached_calibration_reports(
         str(context.shift_root.resolve()),
@@ -397,29 +353,24 @@ def _render_identity_affine_page(context: PageContext, state, reviewed_dates: se
     approved = {
         date_name
         for date_name, report in reports.items()
-        if report is not None and report.get("status") == "manual_approved"
+        if date_name in current_dates and report is not None and report.get("status") == "manual_approved"
     }
-    metrics = st.columns(3)
-    metrics[0].metric("可选日期", f"{len(eligible_dates)} 个")
-    metrics[1].metric("已发布", f"{len(approved)} 个")
-    metrics[2].metric("待发布", f"{len(eligible_dates) - len(approved)} 个")
+    render_stats(
+        ("可选日期", "calendar_today", len(eligible_dates), "个"),
+        ("已发布", "check_circle", len(approved), "个"),
+        ("待更新", "schedule", len(eligible_dates) - len(approved), "个"),
+    )
 
+    st.subheader("无小球校准", anchor=False)
     render_flash("affine_identity")
+    st.caption("复用已批准的仿射参数。没有参数的日期按原样复制光谱（scale=1，offset=0）。")
     if st.button(
-        "发布 identity 校准并重建 shift",
+        "按日期校准并重建 shift",
         type="primary",
         disabled=not eligible_dates,
-        width="stretch",
+        icon=":material/tune:",
     ):
-        count, errors = _publish_identity(context, state, eligible_dates)
-        failed = [f"{item['date']}: {item.get('error')}" for item in errors]
-        set_flash(
-            "affine_identity",
-            f"已发布 {count} 个日期的 identity 校准"
-            + (f"；失败 {len(failed)} 个：{'; '.join(failed)}" if failed else ""),
-            kind="warning" if failed else "success",
-        )
-        st.rerun()
+        _publish_identity(context, state, eligible_dates)
 
     if not eligible_dates:
         st.info("暂无可发布的日期，请先在「数据清洗」完成审核。")
@@ -427,7 +378,7 @@ def _render_identity_affine_page(context: PageContext, state, reviewed_dates: se
     rows = [
         {
             "日期": date_name,
-            "状态": (reports[date_name] or {}).get("status", "待发布"),
+            "状态": "已发布" if date_name in approved else "待更新",
             "scale": (reports[date_name] or {}).get("scale", 1.0),
             "offset": (reports[date_name] or {}).get("offset", 0.0),
             "光谱数": (reports[date_name] or {}).get("spectrum_count", "-"),
@@ -438,18 +389,24 @@ def _render_identity_affine_page(context: PageContext, state, reviewed_dates: se
 
 
 def render_affine_calibration_page(context: PageContext) -> None:
+    st.title("仿射校准", anchor=False)
     state, catalog = load_checked_page_state(context)
     reviewed_dates = {
         date for date, names in catalog.items()
         if names - {BEAD_FOLDER_NAME} and state.cleaning.is_reviewed_date(date, names)
     }
-    has_bead = any(
-        has_arc_data(date_dir / BEAD_FOLDER_NAME, recursive=True)
-        for date_dir in context.data_root.iterdir()
-        if date_dir.is_dir()
-    ) if context.data_root.is_dir() else False
-    if not has_bead:
-        _render_identity_affine_page(context, state, reviewed_dates)
+    lineage_file = lineage_path(context.data_root)
+    changes = _collect_folder_changes(
+        str(context.data_root.resolve()),
+        lineage_file.stat().st_mtime_ns if lineage_file.is_file() else 0,
+    )
+    current_dates = state.affine_completed_dates - {row["date"] for row in changes if row["is_shift_pending"]}
+    bead_dates = {
+        date_dir.name for date_dir in context.data_root.iterdir()
+        if date_dir.is_dir() and has_arc_data(date_dir / BEAD_FOLDER_NAME, recursive=True)
+    } if context.data_root.is_dir() else set()
+    if not bead_dates:
+        _render_identity_affine_page(context, state, reviewed_dates, current_dates)
         return
     cleaned_dates = sorted(reviewed_dates)
     all_reports = cached_calibration_reports(
@@ -459,10 +416,6 @@ def render_affine_calibration_page(context: PageContext) -> None:
     eligible_dates = [
         date_name for date_name in cleaned_dates
         if has_active_source_folders(context.data_root, date_name)
-        and (
-            all_reports.get(date_name) is not None
-            or has_arc_data(context.data_root / date_name / BEAD_FOLDER_NAME)
-        )
     ]
     reports = {date_name: all_reports.get(date_name) for date_name in eligible_dates}
     report_affine_dates = {
@@ -471,28 +424,38 @@ def render_affine_calibration_page(context: PageContext) -> None:
         if report is not None and str(report.get("status", "")) == "manual_approved"
     }
     affine_dates = sorted(report_affine_dates)
-    if state.affine_completed_dates != report_affine_dates:
-        state.affine_completed_dates = set(report_affine_dates)
-        write_page_state(context, state)
+    rebuild_dates = sorted(report_affine_dates - current_dates)
     # 失败日期也要展示，但不能在一键校准时自动重试。
-    pending_dates = [date for date in eligible_dates if date not in report_affine_dates]
+    identity_dates = [
+        date for date in eligible_dates
+        if date not in bead_dates and (
+            reports[date] is None or (
+                reports[date].get("status") == "pending"
+                and reports[date].get("invalidated_reason") in BEAD_INVALIDATION_REASONS
+            )
+        )
+    ]
+    pending_dates = [date for date in eligible_dates if date not in report_affine_dates and date not in identity_dates]
     pending_affine = [
         date for date in pending_dates
-        if str((reports[date] or {}).get("status", "")) not in {"needs_review", "error"}
+        if date in bead_dates and str((reports[date] or {}).get("status", "")) not in {"needs_review", "error"}
     ]
 
-    st.title("仿射校准")
-    metrics = st.columns(3)
-    metrics[0].metric("清洗完成日期", f"{len(cleaned_dates)} 个")
-    metrics[1].metric("可校准日期", f"{len(eligible_dates)} 个")
-    metrics[2].metric("待校准日期", f"{len(pending_affine)} 个")
+    render_stats(
+        ("清洗完成日期", "event_available", len(cleaned_dates), "个"),
+        ("可校准日期", "calendar_today", len(eligible_dates), "个"),
+        ("待更新日期", "schedule", len(pending_affine) + len(identity_dates) + len(rebuild_dates), "个"),
+    )
 
+    st.subheader("小球校准", anchor=False)
+    if rebuild_dates:
+        st.info("已有校准参数，待重建 shift：" + "、".join(rebuild_dates))
     if st.button(
         "一键分析并校准",
         type="primary",
         disabled=not (pending_affine or affine_dates),
         help="缺参数的分析小球算参数，已有参数的直接复用",
-        width="stretch",
+        icon=":material/tune:",
     ):
         with st.spinner("正在分析小球并从 cosmic_data 重建 shift 数据……"):
             reports = _run_analyze_and_rebuild(context, pending_affine, affine_dates)
@@ -511,16 +474,29 @@ def render_affine_calibration_page(context: PageContext) -> None:
         st.session_state["affine_analyze_reports"] = reports
         st.rerun()
     _render_analyze_reports(st.session_state.pop("affine_analyze_reports", None))
-    _render_date_rebuild_section(context, state, reviewed_dates)
+    render_flash("affine_identity")
+    if identity_dates:
+        st.subheader("无小球校准", anchor=False)
+        selected = st.multiselect("已审核且无可复用参数的日期", identity_dates, default=identity_dates)
+        st.caption("按原样复制所选日期的光谱（scale=1，offset=0）。")
+        if st.button(
+            f"发布恒等校准并更新 shift（{len(selected)} 个）",
+            key="affine_identity_rebuild_confirm",
+            disabled=not selected,
+        ):
+            _publish_identity(context, state, selected)
+    _render_date_rebuild_section(context, state, reviewed_dates, affine_dates, changes)
 
     if not eligible_dates:
-        st.info("没有满足清洗和小球门禁的日期")
+        st.info("暂无可校准的日期，请先在「数据清洗」完成审核。")
         return
 
     if not pending_dates:
-        st.success("所有日期已校准，可建立 init")
+        if not identity_dates and not rebuild_dates:
+            st.success("所有日期已校准，可建立 init")
         return
 
+    st.subheader("待处理日期", anchor=False)
     for date_name in pending_dates:
         report = reports.get(date_name)
         status = "待分析" if report is None else str(report.get("status", "unknown"))

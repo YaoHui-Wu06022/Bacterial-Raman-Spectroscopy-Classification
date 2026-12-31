@@ -8,9 +8,30 @@ from pathlib import Path
 import numpy as np
 
 from ramanv2.common.paths import normalize_relpath
+from ramanv2.data.builders.freshness import validate_processed_dir
 from ramanv2.data.labels import parts_to_key
 from ramanv2.data.arc_data import iter_arc_dirs, load_arc_intensity
 from ramanv2.data.hierarchy_spec import HierarchySpec
+
+
+def _iter_training_folders(root: Path, depth: int):
+    """训练和页面预检共用目录校验，类别键包含父级路径。"""
+    for folder, filenames in iter_arc_dirs(root):
+        parts = folder.relative_to(root).parts
+        if len(parts) != depth:
+            raise ValueError(f"训练目录层级不符：{folder}，预期 {depth} 层，实际 {len(parts)} 层")
+        yield folder, filenames, tuple(parts_to_key(parts[:i]) for i in range(1, depth + 1))
+
+
+def summarize_training_dir(root: Path, depth: int) -> tuple[int, tuple[int, ...]]:
+    """只统计光谱数和各层类别数，不构造逐谱路径及标签矩阵。"""
+    classes = [set() for _ in range(depth)]
+    total = 0
+    for _, filenames, keys in _iter_training_folders(root.resolve(), depth):
+        total += len(filenames)
+        for group, key in zip(classes, keys):
+            group.add(key)
+    return total, tuple(map(len, classes))
 
 
 class DatasetIndex:
@@ -27,14 +48,8 @@ class DatasetIndex:
         if not self.root_dir.is_dir():
             raise FileNotFoundError(f"训练目录不存在：{self.root_dir}")
 
-        self.samples: np.ndarray
-        self.level_labels: np.ndarray
-        self.hier_names: np.ndarray
-        self.head_names: list[str] = []
-        self.head_name_to_idx: dict[str, int] = {}
-        self.label_maps_by_level: list[dict[str, int]] = []
+        validate_processed_dir(self.root_dir)
         self._scan_samples()
-        # 页面预检只需要目录层级和样本数量，避免无谓读取全部光谱数值。
         self._raw_intensities: dict[Path, np.ndarray] = {}
         if load_intensity_enable:
             self.load_missing_raw_intensities()
@@ -123,23 +138,15 @@ class DatasetIndex:
         samples: list[Path] = []
         labels: list[list[int]] = []
         hierarchies: list[dict[str, str]] = []
-        for leaf_dir, filenames in iter_arc_dirs(self.root_dir):
-            parts = leaf_dir.relative_to(self.root_dir).parts
-            if len(parts) != depth:
-                raise ValueError(f"训练目录层级不符：{leaf_dir}，预期 {depth} 层，实际 {len(parts)} 层")
-            row = []
-            hierarchy = {}
-            for level_index, level_name in enumerate(self.head_names):
-                level_key = parts_to_key(parts[: level_index + 1])
-                level_map = self.label_maps_by_level[level_index]
-                row.append(level_map.setdefault(level_key, len(level_map)))
-                hierarchy[level_name] = level_key
+        for leaf_dir, filenames, keys in _iter_training_folders(self.root_dir, depth):
+            row = [m.setdefault(key, len(m)) for m, key in zip(self.label_maps_by_level, keys)]
+            hierarchy = dict(zip(self.head_names, keys))
             for filename in filenames:
                 samples.append(leaf_dir / filename)
                 labels.append(row)
                 hierarchies.append(hierarchy.copy())
         if not samples:
             raise RuntimeError(f"训练目录中没有 .arc_data 光谱：{self.root_dir}")
-        self.samples = np.asarray(samples, dtype=object)
+        self.samples = np.fromiter(samples, dtype=object, count=len(samples))
         self.level_labels = np.asarray(labels, dtype=np.int64)
-        self.hier_names = np.asarray(hierarchies, dtype=object)
+        self.hier_names = np.fromiter(hierarchies, dtype=object, count=len(samples))

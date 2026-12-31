@@ -25,12 +25,13 @@ from ramanv2.pipeline.dataset_sync import (
 )
 from ramanv2.pipeline.init_builder import resolve_default_test_sources, run_full_init
 from ramanv2.pipeline.state import PipelineState
+from ramanv2.ui.components.workbench import render_stats
 from ramanv2.ui.formatting import progress_ratio
 from ramanv2.ui.page_context import PageContext
 from ramanv2.ui.read_cache import (
-    cached_dataset_hierarchy_summary,
+    cached_build_issue,
+    cached_dataset_counts,
     cached_dataset_summary,
-    cached_dataset_taxon_counts,
     render_cached_image,
 )
 from ramanv2.ui.page_state import (
@@ -52,7 +53,7 @@ from ramanv2.ui.page_state import (
 SOURCE_RESERVED_NAMES = SPECIAL_FOLDER_NAMES
 
 
-def _render_taxon_counts(init_root: Path, hierarchy, version: tuple[int, str, str]) -> None:
+def _render_taxon_counts(init_root: Path, hierarchy, counts: dict) -> None:
     """展示分类汇总与各类别明细，普通交互复用缓存。"""
     if hierarchy.is_flat:
         if not init_root.is_dir() or not st.checkbox("查看类别数量统计", key="show_flat_label_counts"):
@@ -63,11 +64,6 @@ def _render_taxon_counts(init_root: Path, hierarchy, version: tuple[int, str, st
         if not container.open:
             return
     with container:
-        counts = cached_dataset_taxon_counts(
-            str(init_root.resolve()),
-            json.dumps(hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
-            version,
-        )
         rows = counts["rows"]
         if hierarchy.is_flat:
             st.dataframe([
@@ -83,25 +79,16 @@ def _render_taxon_counts(init_root: Path, hierarchy, version: tuple[int, str, st
         detail_label = levels[-1]
         summary_label = levels[-2] if len(levels) >= 2 else "分类"
         summary_tab, detail_tab = st.tabs([f"各{summary_label}汇总", f"各{detail_label}明细"])
-        with summary_tab:
-            st.dataframe([
-                {
-                    **{label: value for label, value in zip(levels[:-1], row["values"])},
-                    f"{detail_label}数": row["species_count"],
-                    "来源文件夹数": row["folder_count"],
-                    "光谱数": row["file_count"],
-                }
-                for row in counts["summaries"]
-            ], hide_index=True, width="stretch")
-        with detail_tab:
-            st.dataframe([
-                {
-                    **{label: value for label, value in zip(levels, row["values"])},
-                    "来源文件夹数": row["folder_count"],
-                    "光谱数": row["file_count"],
-                }
-                for row in counts["rows"]
-            ], hide_index=True, width="stretch")
+        for tab, items in ((summary_tab, counts["summaries"]), (detail_tab, rows)):
+            table = []
+            for item in items:
+                row = dict(zip(levels, item["values"]))
+                if "species_count" in item:
+                    row[f"{detail_label}数"] = item["species_count"]
+                row["来源文件夹数"] = item["folder_count"]
+                row["光谱数"] = item["file_count"]
+                table.append(row)
+            tab.dataframe(table, hide_index=True, width="stretch")
 
 
 def _render_prefix_plot_section(
@@ -159,8 +146,6 @@ def _render_prefix_plot_section(
             group_name = path.parent.relative_to(figure_root).as_posix()
             if group_name != ".":
                 group_paths.setdefault(group_name, []).append(path)
-        for paths in group_paths.values():
-            paths.sort(key=lambda item: build_natural_key(item.name))
         if not group_paths:
             st.info("暂无可查看的 prefix-plot")
             return
@@ -169,13 +154,13 @@ def _render_prefix_plot_section(
             sorted(group_paths, key=build_natural_key),
             key=f"{key}_genus",
         )
-        plot_paths = group_paths[group_name]
+        paths = sorted(group_paths[group_name], key=lambda path: build_natural_key(path.name))
+        stems = [path.stem for path in paths]
         if flat:
-            stems = [path.stem for path in plot_paths]
             prefix_name = group_name if group_name in stems else stems[0]
             caption = group_name
         else:
-            prefix_name = st.selectbox("选择查看的类别前缀", [path.stem for path in plot_paths], key=f"{key}_prefix")
+            prefix_name = st.selectbox("选择查看的类别前缀", stems, key=f"{key}_prefix")
             caption = f"{group_name} / {prefix_name}"
         selected = figure_root / group_name / f"{prefix_name}.png"
         if selected.is_file():
@@ -206,7 +191,7 @@ def _cached_init_export_sources(
 
 _DATE_UPDATE_STATUS_LABELS = {
     "new": "新增",
-    "shift_missing": "shift 待更新",
+    "shift_missing": "待审核或更新 shift",
     "changed": "待更新",
     "ready": "已最新",
 }
@@ -260,7 +245,7 @@ def _render_date_dataset_update(
                     "光谱": item["file_count"],
                     "待同步": len(item["pending_folders"]),
                     "文件变化": len(item["drifted_folders"]),
-                    "shift 缺失": len(item["shift_missing_folders"]),
+                    "shift 未就绪": len(item["shift_missing_folders"]),
                 }
                 for item in candidates
             ],
@@ -269,19 +254,22 @@ def _render_date_dataset_update(
         )
         available = [str(item["date"]) for item in candidates if item["status"] != "shift_missing"]
         if not available:
-            st.info("请先在「仿射校准」更新所选日期的 shift_data。")
+            st.info("请先完成清洗审核，再到「仿射校准」更新所选日期的 shift_data。")
             return
         detected = [str(item["date"]) for item in candidates if item["status"] in {"new", "changed"}]
         signature = tuple((item["date"], item["status"]) for item in candidates)
         selection_scope = (str(context.init_root), signature)
-        if "date_update_dates" not in st.session_state or st.session_state.get("date_update_signature") != selection_scope:
+        draft = st.session_state.get("date_update_draft")
+        if draft is None or draft[0] != selection_scope:
             st.session_state["date_update_dates"] = detected
-            st.session_state["date_update_signature"] = selection_scope
+        elif "date_update_dates" not in st.session_state:
+            st.session_state["date_update_dates"] = draft[1]
         selected_dates = st.multiselect(
             "选择要更新的日期",
             available,
             key="date_update_dates",
         )
+        st.session_state["date_update_draft"] = (selection_scope, selected_dates)
         new_date_names = {str(item["date"]) for item in candidates if item["is_new"]}
         selected_new_dates = [date_name for date_name in selected_dates if date_name in new_date_names]
         selected_test: list[str] = []
@@ -479,60 +467,35 @@ def _list_test_sources(context: PageContext, date_names: list[str] | set[str]) -
             if source in shift]
 
 
-# 默认选择逻辑版本号，修改逻辑时递增以强制重新初始化
-_TEST_SELECTION_LOGIC_VERSION = 16
-
-
-def _sync_test_selection(
-    context: PageContext,
-    candidates: list[str],
-    default_sources: list[str],
-    selection_key: str,
-) -> None:
-    """按当前候选集补齐默认选择，同时保留用户显式移除的默认项。"""
-    version_key = f"{selection_key}_version"
-    defaults_key = f"{selection_key}_defaults"
-    suppressed_key = f"{selection_key}_suppressed_defaults"
-    scope = (str(context.state_file), _TEST_SELECTION_LOGIC_VERSION)
-    defaults = set(default_sources)
-
-    # 首次初始化或默认规则升级时直接采用当前规则的默认选择。
-    if st.session_state.get(version_key) != scope:
-        selected = defaults
-        suppressed_defaults: set[str] = set()
-    else:
-        previous_defaults = set(st.session_state.get(defaults_key, []))
-        selected = set(st.session_state.get(selection_key, [])).intersection(candidates)
-        selected.difference_update(previous_defaults - defaults)
-        # 手工取消的旧默认项不能自动勾回，首次出现的默认项仍要补上。
-        suppressed = set(st.session_state.get(suppressed_key, []))
-        suppressed_defaults = ((suppressed | previous_defaults) & defaults) - selected
-
-    st.session_state[selection_key] = sorted(selected | (defaults - suppressed_defaults), key=build_natural_key)
-    st.session_state[defaults_key] = sorted(defaults, key=build_natural_key)
-    st.session_state[suppressed_key] = sorted(suppressed_defaults, key=build_natural_key)
-    st.session_state[version_key] = scope
-
-
 def _render_test_selection(
     context: PageContext,
     candidates: list[str],
     selection_key: str,
     label: str,
 ) -> list[str]:
-    """同步默认来源，提供多选和恢复入口。"""
-    defaults = resolve_default_test_sources(context.dataset_spec.default_test_folders, candidates)
-    _sync_test_selection(context, candidates, defaults, selection_key)
-    if st.button(
-        "恢复默认选择",
+    """草稿仅记用户改过的来源。切页会销毁控件，临时隐藏的日期仍保留选择。"""
+    defaults = set(resolve_default_test_sources(context.dataset_spec.default_test_folders, candidates))
+    draft_key = f"{selection_key}_draft"
+    scope = str(context.state_file)
+    draft = st.session_state.get(draft_key)
+    if draft is None or draft["scope"] != scope:
+        draft = {"scope": scope, "overrides": {}}
+    elif selection_key in st.session_state:
+        current = set(st.session_state[selection_key])
+        for source in current ^ draft["selected"]:
+            draft["overrides"][source] = source in current
+    selection, actions = st.columns([4, 1], vertical_alignment="bottom")
+    if actions.button(
+        "恢复默认选择", icon=":material/restart_alt:",
         key=f"{selection_key}_reset_defaults",
         help="按当前数据集的默认名单重新选择",
     ):
-        st.session_state[selection_key] = defaults
-        st.session_state[f"{selection_key}_defaults"] = defaults
-        st.session_state[f"{selection_key}_suppressed_defaults"] = []
-        st.rerun()
-    return st.multiselect(
+        for source in candidates:
+            draft["overrides"].pop(source, None)
+    draft["selected"] = {source for source in candidates if draft["overrides"].get(source, source in defaults)}
+    st.session_state[draft_key] = draft
+    st.session_state[selection_key] = sorted(draft["selected"], key=build_natural_key)
+    return selection.multiselect(
         label,
         candidates,
         format_func=lambda value: value.replace("/", " / "),
@@ -540,13 +503,15 @@ def _render_test_selection(
     )
 
 
-def _render_processed_dataset_build(context: PageContext, train_source_count: int, test_source_count: int) -> None:
+def _render_processed_dataset_build(
+    context: PageContext, train_source_count: int, test_source_count: int, *, can_build: bool,
+) -> None:
     """使用现有构建器将已分流的光谱预处理到训练和独测读取的目录。"""
     profile = context.profile()
     base_dir = context.profile_dir(profile)
     input_config = InputConfig(bad_bands=context.bad_bands)
     fit_min, fit_max = resolve_baseline_fit_range(input_config.cut_min, input_config.cut_max)
-    st.subheader("生成训练集与独立测试集")
+    st.subheader("生成训练集与独立测试集", anchor=False)
     st.caption(
         f"{profile.root_init} → {profile.root_train_clean}（同步更新 {profile.root_train_fig}），"
         f"{profile.root_init_test} → {profile.root_test}。"
@@ -555,12 +520,20 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
         f"插值网格 {input_config.target_points} 点。"
     )
     render_flash("processed_build")
+    if not can_build:
+        st.warning("请先完成母本同步，再生成训练集和独立测试集。")
     columns = st.columns(2)
     for column, (label, target, source_count) in zip(columns, (
         ("生成训练集", profile.root_train_clean, train_source_count),
         ("生成独立测试集", profile.root_test, test_source_count),
     )):
-        if not column.button(f"{label}（{target}）", key=f"build_processed_{target}", disabled=not source_count, width="stretch"):
+        directory = base_dir / target
+        if can_build and directory.is_dir() and (issue := cached_build_issue(directory, ui_cache_version("training"))):
+            column.warning(issue)
+        if not column.button(
+            f"{label}（{target}）", key=f"build_processed_{target}",
+            icon=":material/play_arrow:", disabled=not can_build or not source_count, width="stretch",
+        ):
             continue
         try:
             with st.status(f"正在{label}…", expanded=True) as status:
@@ -596,7 +569,7 @@ def _render_processed_dataset_build(context: PageContext, train_source_count: in
 
 def render_dataset_acquisition_page(context: PageContext) -> None:
     state, _ = load_checked_page_state(context)
-    st.title("数据集获取")
+    st.title("数据集获取", anchor=False)
     render_flash("dataset")
 
     try:
@@ -605,11 +578,10 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
         catalog = None
         render_action_error("数据集映射加载", error)
 
-    st.subheader("全量 init")
     revision = pipeline_lineage_revision(context)
     report_json = _report_cache_key(state)
     version = (ui_cache_version("dataset"), revision, report_json)
-    full_summary = cached_dataset_hierarchy_summary(
+    full_summary, taxon_counts = cached_dataset_counts(
         str(context.init_root.resolve()),
         json.dumps(context.hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
         version,
@@ -637,16 +609,15 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     test_summary = cached_dataset_summary(str(context.init_test_root.resolve()), version)
     hierarchy_levels = full_summary.get("levels") or []
     class_count = int(hierarchy_levels[-1]["count"]) if hierarchy_levels else 0
-    metrics = st.columns(6)
-    metrics[0].metric(
-        "状态",
-        "已生成" if full_init_ready else "待重建" if full_summary["exists"] else "未生成",
+    status_label = "已生成" if full_init_ready else "待重建" if full_summary["exists"] else "未生成"
+    render_stats(
+        ("状态", "check_circle" if full_init_ready else "schedule", status_label, ""),
+        ("类别数", "category", class_count, "个"),
+        ("init 来源组", "folder_open", full_summary["folder_count"], "个"),
+        ("init_test 来源组", "folder_open", test_summary["folder_count"], "个"),
+        ("init 光谱", "monitor_heart", full_summary["file_count"], "条"),
+        ("init_test 光谱", "monitor_heart", test_summary["file_count"], "条"),
     )
-    metrics[1].metric("类别数", f"{class_count} 个")
-    metrics[2].metric("init 来源组", f"{full_summary['folder_count']} 个")
-    metrics[3].metric("init_test 来源组", f"{test_summary['folder_count']} 个")
-    metrics[4].metric("init 光谱", f"{full_summary['file_count']} 条")
-    metrics[5].metric("init_test 光谱", f"{test_summary['file_count']} 条")
     if has_report and not full_init_ready:
         if pending_dates:
             st.caption("待同步日期：" + "、".join(sorted(pending_dates)) + "。在下方「按日期更新 init / init_test」处理。")
@@ -657,7 +628,8 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             "分类统计："
             + "；".join(f"{level['name']} {level['count']} 个" for level in hierarchy_levels)
         )
-    _render_taxon_counts(context.init_root, context.hierarchy, version)
+    st.subheader("全量 init", anchor=False)
+    _render_taxon_counts(context.init_root, context.hierarchy, taxon_counts)
     test_candidates = _list_test_sources(context, state.affine_completed_dates)
     test_selection_key = "full_init_test_selection"
     returned_source = st.session_state.pop("test_return_removed_source", None)
@@ -673,7 +645,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     if st.button(
         "从 shift_data 重建全量 init",
         disabled=catalog is None,
-        width="stretch",
+        type="primary", icon=":material/dataset:",
         key="rebuild_full_init",
     ):
         try:
@@ -713,7 +685,7 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
     _render_dataset_transfer(context, state, catalog, True)
 
     if catalog is None:
-        st.info("请先修复分类 Excel")
+        st.info("请先检查数据集配置中的分类表。")
     else:
         _render_prefix_plot_section(
             context.init_root,
@@ -724,5 +696,8 @@ def render_dataset_acquisition_page(context: PageContext) -> None:
             hierarchy=context.hierarchy,
         )
         _render_affine_compensation(context, state, catalog)
-    _render_processed_dataset_build(context, full_summary["file_count"], test_summary["file_count"])
+    _render_processed_dataset_build(
+        context, full_summary["file_count"], test_summary["file_count"],
+        can_build=catalog is not None and (not has_report or full_init_ready),
+    )
 

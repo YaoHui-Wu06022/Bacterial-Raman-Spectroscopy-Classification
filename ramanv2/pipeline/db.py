@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import shutil
-from collections.abc import Iterable
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from itertools import zip_longest
 from pathlib import Path
 from typing import Iterator
 
-from ramanv2.common.file_ops import create_temporary_path, publish_file
+from ramanv2.common.file_ops import create_temporary_path, fingerprint_paths, publish_file
 from ramanv2.data.arc_data import list_arc_data_paths
 
 
@@ -294,18 +292,6 @@ def load_state_payload(path: Path | str) -> dict[str, object] | None:
         return None
     payload = json.loads(str(row["payload_json"]))
     return payload if isinstance(payload, dict) else None
-
-
-def fingerprint_paths(paths: Iterable[Path], root: Path) -> str:
-    """按相对名、大小和 mtime 生成稳定指纹，不读取光谱内容。"""
-    digest = hashlib.sha256()
-    relative_paths = ((path.relative_to(root).as_posix(), path) for path in paths)
-    for name, path in sorted(relative_paths):
-        stat = path.stat()
-        digest.update(name.encode("utf-8"))
-        digest.update(str(stat.st_size).encode("ascii"))
-        digest.update(str(stat.st_mtime_ns).encode("ascii"))
-    return digest.hexdigest()
 
 
 def refresh_fingerprints(

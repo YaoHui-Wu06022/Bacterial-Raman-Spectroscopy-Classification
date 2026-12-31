@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from ramanv2.data.builders.freshness import validate_processed_dir
 from ramanv2.data.runtime.input import InputPreprocessor
 from ramanv2.common.device import resolve_device
 from ramanv2.common.file_ops import stage_directory
@@ -72,6 +73,7 @@ def run_independent_inference(
         predictor = load_predictor(source_dir, resolve_device(device))
     preprocessor = InputPreprocessor(predictor.input_spec, predictor.device)
     test_dir = _resolve_test_dir(predictor, input_dir)
+    validate_processed_dir(test_dir)
     input_dirs = resolve_input_dirs(test_dir, one_dir)
     available_names = [path.name for path in input_dirs]
     selected_names, selection_rows = build_test_input_selection(

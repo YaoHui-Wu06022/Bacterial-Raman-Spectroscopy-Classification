@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ramanv2.common import file_ops
-from ramanv2.data.arc_data import count_arc_data, has_arc_data
+from ramanv2.data.arc_data import count_arc_data, has_arc_data, is_arc_data_name
 from ramanv2.data.count import summarize_dataset
 from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_directories, write_json
 from ramanv2.data.naming import BEAD_FOLDER_NAME, CANONICAL_FOLDER_PATTERN, FOLDER_DELETE_RELATIVE, MANUAL_DELETE_RELATIVE, SPECIAL_FOLDER_NAMES
@@ -47,16 +47,13 @@ def run_affine_calibration(
     reports = []
     for date_name in sorted(set(date_names)):
         try:
-            existing = load_calibration_report(output, date_name)
+            existing = _load_date_report(output, date_name)
             ready = existing is not None and existing.get("status") in {"ready", "limited_replicates"}
-            parameters = None if ready else load_date_affine_parameters(output, date_name)
+            parameters = None if ready else _parse_affine_parameters(existing, date_name)
             if parameters is not None:
-                rebuilt = rebuild_shift_data(source, output, [date_name])[0]
-                if rebuilt["status"] != "rebuilt":
-                    reports.append(rebuilt)
-                    continue
-                report = load_calibration_report(output, date_name)
-                reports.append({**report, **rebuilt, "status": "manual_approved", "reused": True})
+                with _publish_shift_date(source, output, date_name, parameters) as (rebuilt, _):
+                    result = {**existing, **rebuilt, "status": "manual_approved", "reused": True}
+                reports.append(result)
                 continue
             date_dir = source / date_name
             if not ready and not has_arc_data(date_dir / BEAD_FOLDER_NAME):
@@ -205,11 +202,14 @@ def run_folder_offset(
     return result
 
 
-def load_date_affine_parameters(shift_root: Path | str, date_name: str) -> tuple[float, float] | None:
-    """缺参数返回 None；已有报告不合格则报错，不能静默重算或使用坏参数。"""
+def _load_date_report(shift_root: Path | str, date_name: str) -> dict[str, object] | None:
     if len(date_name) != 8 or not date_name.isascii() or not date_name.isdigit():
         raise ValueError("日期必须是八位数字")
-    report = load_calibration_report(shift_root, date_name)
+    return load_calibration_report(shift_root, date_name)
+
+
+def _parse_affine_parameters(report: dict[str, object] | None, date_name: str) -> tuple[float, float] | None:
+    """缺参数返回 None，已有报告不合格则报错，不能静默重算或使用坏参数。"""
     if report is None:
         return None
     if report.get("status") == "pending" and report.get("invalidated_reason") in BEAD_INVALIDATION_REASONS:
@@ -220,7 +220,14 @@ def load_date_affine_parameters(shift_root: Path | str, date_name: str) -> tuple
     offset = float(report.get("offset", float("nan")))
     if not math.isfinite(scale) or scale <= 0 or not math.isfinite(offset):
         raise ValueError(f"日期仿射参数无效：{date_name}")
+    if report.get("mode") == "identity" and (scale, offset) != (1.0, 0.0):
+        raise ValueError(f"恒等校准的参数应为 scale=1、offset=0：{date_name}")
     return scale, offset
+
+
+def load_date_affine_parameters(shift_root: Path | str, date_name: str) -> tuple[float, float] | None:
+    """读取日期已批准的仿射系数，缺失或因小球变更失效时返回 None。"""
+    return _parse_affine_parameters(_load_date_report(shift_root, date_name), date_name)
 
 
 def run_identity_affine(
@@ -228,16 +235,16 @@ def run_identity_affine(
     date_names: list[str] | tuple[str, ...] | set[str],
     output_root: Path | str,
 ) -> list[dict[str, object]]:
-    """无小球数据集：发布 scale=1/offset=0 的已确认报告，并按字节复制 shift。"""
+    """无小球日期优先复用已批准的仿射，缺少参数时才按原字节发布恒等校准。"""
     return _run_shift_batch(source_root, output_root, date_names, identity_enable=True)
 
 
 @contextmanager
 def _publish_shift_date(
-    root: Path, output: Path, date: str, parameters: tuple[float, float], *,
-    identity_enable: bool = False, state_file: Path | None = None,
+    root: Path, output: Path, date: str, parameters: tuple[float, float] | None, *,
+    no_bead_only: bool = False, state_file: Path | None = None,
 ):
-    """验证实际来源后生成临时目录，走向与状态登记成功后才释放旧目录。"""
+    """无小球入口可用空参数请求原轴复制。走向与状态登记成功后才释放旧目录。"""
     source, target = (root / date).resolve(), (output / date).resolve()
     if source.parent != root or target.parent != output:
         raise ValueError("日期目录超出数据根目录")
@@ -245,7 +252,7 @@ def _publish_shift_date(
         raise FileNotFoundError(f"cosmic 日期不存在：{date}")
     # 旧报告只证明参数有效。无小球日期复用参数时也必须重新核对审核记录。
     has_bead = has_arc_data(source / BEAD_FOLDER_NAME, recursive=True)
-    if identity_enable and has_bead:
+    if no_bead_only and has_bead:
         raise ValueError(f"{date} 含小球，需按小球校准")
     if not has_bead:
         cleaning = load_pipeline_state(lineage_path(root)).cleaning
@@ -255,7 +262,8 @@ def _publish_shift_date(
     temporary = create_temporary_path(target)
     temporary.mkdir()
     try:
-        if identity_enable:
+        if parameters is None:
+            parameters = (1.0, 0.0)
             count = _copy_identity_date(source, temporary)
             approved_at = datetime.now(timezone.utc).isoformat()
             result = dict(date=date, status="manual_approved", mode="identity", scale=1.0, offset=0.0, spectrum_count=count)
@@ -295,7 +303,7 @@ def _copy_identity_date(source_date: Path, temporary_date: Path) -> int:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
-        count += 1
+        count += is_arc_data_name(source.name)
     return count
 
 
@@ -314,14 +322,17 @@ def _run_shift_batch(data_root, shift_root, date_names, *, identity_enable: bool
     reports = []
     for date in sorted(set(map(str, date_names)), key=build_natural_key):
         try:
-            if len(date) != 8 or not date.isascii() or not date.isdigit():
-                raise ValueError("日期必须是八位数字")
-            parameters = (1.0, 0.0) if identity_enable else load_date_affine_parameters(output, date)
-            if parameters is None:
+            existing = _load_date_report(output, date)
+            parameters = _parse_affine_parameters(existing, date)
+            if parameters is None and not identity_enable:
                 reports.append({"date": date, "status": "needs_calibration", "spectrum_count": 0, "folders": []})
                 continue
-            with _publish_shift_date(root, output, date, parameters, identity_enable=identity_enable) as (report, _):
-                pass
+            # 无小球日期也可能有人工批准的非恒等系数，只有恒等报告可继续逐字节复制。
+            if identity_enable and existing and existing.get("mode") == "identity":
+                parameters = None
+            with _publish_shift_date(root, output, date, parameters, no_bead_only=identity_enable) as (report, _):
+                if identity_enable and parameters is not None:
+                    report = {**existing, **report, "status": "manual_approved", "reused": True}
         except (OSError, RuntimeError, ValueError, TypeError) as error:
             report = {"date": date, "status": "error", "error": str(error)}
             if not identity_enable:

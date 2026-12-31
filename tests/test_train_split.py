@@ -6,8 +6,9 @@ import pytest
 from ramanv2.common.file_ops import write_json
 from ramanv2.core.config import build_config
 from ramanv2.data.arc_data import write_arc_data
+from ramanv2.data.count import collect_dataset_counts
 from ramanv2.data.hierarchy_spec import HierarchySpec
-from ramanv2.data.runtime.index import DatasetIndex
+from ramanv2.data.runtime.index import DatasetIndex, summarize_training_dir
 from ramanv2.experiments.run_context import open_experiment_context
 from ramanv2.experiments.split import load_split_files, save_split_files
 from ramanv2.experiments.train_archive import save_or_validate_train_archive
@@ -122,6 +123,20 @@ def test_incomplete_split_is_never_regenerated(tmp_path):
         with pytest.raises(FileNotFoundError, match="train_split"):
             resolve_train_split(dataset, 0.5, 42, tmp_path)
         artifact.unlink()
+
+
+def test_training_summary_counts_classes_by_full_path(tmp_path):
+    for name in ["A/X/1", "A/X/2", "A/Y/1", "B/X/1"]:
+        path = tmp_path / f"{name}.arc_data"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert summarize_training_dir(tmp_path, 2) == (4, (2, 3))
+    assert summarize_training_dir(tmp_path / "A", 1) == (3, (2,))
+    overview, details = collect_dataset_counts(tmp_path, HierarchySpec.flat())
+    assert overview["folder_count"] == 3 and overview["file_count"] == 4
+    assert [(r["values"], r["file_count"]) for r in details["rows"]] == [(("A",), 3), (("B",), 1)]
+    with pytest.raises(ValueError, match="训练目录层级不符"):
+        summarize_training_dir(tmp_path, 1)
 
 
 def test_archive_checks_cached_spectra_by_path_not_row_number(tmp_path):

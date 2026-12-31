@@ -217,6 +217,8 @@ def _remove_candidate_runs(
 ) -> SpectrumCosmicStats:
     """原位修复异常段。两种检测共用保护区、插值和停止条件。"""
     guard = reference.guard_mask
+    profile = reference.normalized_median
+    margin = options.plateau_run_max
     guarded_hit = np.zeros_like(guard)
     removed_points = removed_runs = edge_skipped = iterations = repaired = 0
     max_z = 0.0
@@ -240,7 +242,8 @@ def _remove_candidate_runs(
             if z is None:
                 break
             above = z > options.z_threshold
-            runs = collect_candidate_runs(above & ~guard, gap=options.run_gap, blocked_mask=guard)
+            candidates = above & ~guard
+            runs = collect_candidate_runs(candidates, gap=options.run_gap, blocked_mask=guard)
             anchors = cleaned
 
         guarded_hit |= above & guard
@@ -248,6 +251,12 @@ def _remove_candidate_runs(
             break
         iterations += 1
         changed = False
+        # 在本轮填补前固定缩放比例，避免相邻异常段互相影响。
+        scales = np.divide(cleaned, profile, out=np.full_like(cleaned, np.nan), where=profile > _EPS)
+        high = scales > options.plateau_outside_ratio * np.median(cleaned)
+        guarded_high = guard & high
+        scales[candidates] = np.nan
+        clean_scales = np.where(high, np.nan, scales)
         for start, stop in runs:
             band = slice(start, stop + 1)
             width = stop - start + 1
@@ -258,17 +267,26 @@ def _remove_candidate_runs(
                 # 禁止用直线削平真实峰，也不对缺少异常证据的保护点插值。
                 if not np.any((ratio[band] > _GUARD_REPAIR_RATIO) & (z[band] > _GUARD_REPAIR_Z)):
                     continue
-                template = reference.normalized_median
-                scales = np.full_like(anchors, np.nan)
-                np.divide(anchors, template, out=scales, where=template > _EPS)
-                filled = _fill_run(cleaned, start, stop, scales, _GUARD_REPAIR_WINDOW, template)
+                filled = _fill_run(cleaned, start, stop, scales, _GUARD_REPAIR_WINDOW, profile)
                 if filled:
                     repaired += width
             else:
-                filled = _fill_run(
-                    cleaned, start, stop, anchors, options.neighbor_points,
-                    edge_enable=not plateau_enable or width <= 2 * options.neighbor_points,
-                )
+                neighbors = np.concatenate(_run_neighbors(clean_scales, start, stop, options.neighbor_points))
+                usable = neighbors[np.isfinite(neighbors)]
+                # 只在邻点受污染时按参考谱还原。附近有异常高的保护峰时保留原插值，避免切断平台。
+                if (
+                    2 <= usable.size < neighbors.size
+                    and start > 0 and stop < cleaned.size - 1
+                    and not guarded_high[max(0, start - margin):stop + 1 + margin].any()
+                    and np.all(profile[band] > _EPS)
+                ):
+                    cleaned[band] = np.median(usable) * profile[band]
+                    filled = True
+                else:
+                    filled = _fill_run(
+                        cleaned, start, stop, anchors, options.neighbor_points,
+                        edge_enable=not plateau_enable or width <= 2 * options.neighbor_points,
+                    )
             if not filled:
                 edge_skipped += 1
                 continue

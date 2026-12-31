@@ -3,24 +3,55 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    body { margin: 0; background: transparent; color: #172033; }
-    #grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-    .card { border: 2px solid #d7dce5; border-radius: 10px; padding: 8px; background: #fff; cursor: pointer; min-height: 196px; box-sizing: border-box; }
-    .card.selected { border-color: #2563eb; background: #eff6ff; }
-    .card.marked { border-color: #dc2626; background: #fff1f2; }
-    .card.error { border-color: #d97706; background: #fffbeb; }
-    .card-head { display: flex; align-items: flex-start; gap: 7px; }
-    .card-head input { margin-top: 3px; accent-color: #2563eb; }
-    .label { flex: 1; min-width: 0; font-size: 12px; line-height: 1.3; overflow-wrap: anywhere; }
-    .status { color: #b91c1c; font-weight: 600; white-space: nowrap; }
-    .plot { display: block; width: 100%; height: 150px; object-fit: contain; margin-top: 5px; background: #fff; }
-    .error-text { padding: 36px 6px; font-size: 12px; color: #92400e; }
-    @media (max-width: 780px) { #grid { grid-template-columns: 1fr; } }
+    body { margin: 0; color: #171e24; font: 14px/1.45 "Segoe UI", "Microsoft YaHei", sans-serif; }
+    #grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .card { --accent: #117866; --tint: #ecf8f4; border: 1px solid #e4e7e9; border-radius: 12px; padding: 15px; background: white; cursor: pointer; }
+    .card:not(.expanded) { box-sizing: border-box; height: 200px; }
+    .card:hover, .card:focus-within, .card.selected { border-color: var(--accent); }
+    .card.marked { --accent: #bb502b; --tint: #fff7f3; border-color: #dd8a6e; }
+    .card.selected { background: var(--tint); color: var(--accent); }
+    .card.error { cursor: default; color: #92400e; border-color: #e7c78d; background: #fffbeb; }
+    .card-head { display: flex; align-items: center; gap: 8px; height: 20px; }
+    input { appearance: none; margin: 0; width: 17px; height: 17px; flex: none; border: 1px solid #65717e; border-radius: 5px; cursor: pointer; }
+    input:checked { border-color: var(--accent); background: var(--accent); }
+    input:checked::after { content: ""; display: block; width: 4px; height: 8px; margin: 1px 5px; border: solid white; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+    input:disabled { opacity: .4; cursor: default; }
+    .label { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+    .status { color: var(--accent); font-size: 12px; font-weight: 600; white-space: nowrap; }
+    .zoom { display: flex; align-items: center; gap: 5px; padding: 4px 6px; border: 1px solid #dce3e3; border-radius: 7px; background: white; color: #48605e; font: inherit; cursor: pointer; }
+    @media (hover: hover) and (pointer: fine) {
+      .card:not(:hover, :focus-within, .expanded) .zoom { opacity: 0; }
+    }
+    @media (any-pointer: coarse) { .card .zoom { opacity: 1 !important; } }
+    .zoom:hover, .zoom:focus-visible { color: #117866; border-color: currentColor; }
+    .plot { display: block; width: 100%; height: 139px; margin-top: 9px; }
+    .error-text { margin-top: 15px; max-height: 130px; overflow: auto; overflow-wrap: anywhere; }
+    #grid.enlarged { display: block; }
+    .enlarged .card:not(.expanded), .expanded .plus { display: none; }
+    .expanded { cursor: default; }
+    .expanded .plot { height: clamp(300px, 36vw, 510px); }
+    .expanded .zoom::after { content: "返回网格"; white-space: nowrap; }
+    @media (max-width: 770px) { #grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { #grid { grid-template-columns: minmax(0, 1fr); } }
   </style>
 </head>
 <body>
   <div id="grid"></div>
+  <template id="spectrum">
+    <div class="card">
+      <div class="card-head">
+        <span class="label"></span>
+        <span class="status" hidden></span>
+        <button type="button" class="zoom" title="放大光谱" aria-label="放大光谱">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="7"/><path d="M15 15l6 6M7 10h6"/><path class="plus" d="M10 7v6"/>
+          </svg>
+        </button>
+        <input type="checkbox">
+      </div>
+      <canvas class="plot" role="img"></canvas>
+    </div>
+  </template>
   <script>
     const grid = document.getElementById("grid");
     let args = {cards: [], selected_paths: []};
@@ -40,23 +71,28 @@
     }
 
     function resize() {
-      window.parent.postMessage({isStreamlitMessage: true, type: "streamlit:setFrameHeight", height: document.body.scrollHeight + 4}, "*");
+      window.parent.postMessage({isStreamlitMessage: true, type: "streamlit:setFrameHeight", height: grid.offsetHeight + 4}, "*");
     }
 
     function renderSelection() {
       for (const card of grid.children) {
         const path = card.dataset.path;
         const chosen = selected.has(path);
+        const status = card.querySelector(".status");
+        const marked = chosen && !status.textContent;
+        const recolor = marked !== card.classList.contains("marked");
         card.classList.toggle("selected", chosen);
-        card.classList.toggle("marked", chosen);
+        card.classList.toggle("marked", marked);
         card.querySelector("input").checked = chosen;
-        card.querySelector(".status").hidden = !chosen;
+        status.hidden = !chosen || marked;
+        const canvas = card.querySelector("canvas");
+        if (recolor && canvas?.spectrum.decoded) drawSpectrum(canvas, canvas.spectrum);
       }
     }
 
     function toggle(path) {
       if (selected.has(path)) selected.delete(path); else selected.add(path);
-      // 点击先在本地反馈，不等待 Python 保存，也不重建光谱图片。
+      // 先在本地反馈，只重绘颜色发生变化的卡片。
       renderSelection();
       pendingSelection = send("selection", {selected_paths: Array.from(selected)});
     }
@@ -65,38 +101,49 @@
       const cards = args.cards || [];
       const signature = JSON.stringify(cards.map(({relative_path, label, status_text, plot_version, error}) =>
         [relative_path, label, status_text, plot_version, error]));
+      if (signature !== lastCardsSignature) {
+        lastCardsSignature = signature;
+        pendingSelection = null;
+        renderCards(cards);
+      }
       // 连续点选时，较早的服务端回复不能覆盖仍在等待保存的本地选择。
       if (pendingSelection === null || pendingSelection === args.selection_event_id) {
         selected = new Set(args.selected_paths || []);
         pendingSelection = null;
       }
-      if (signature !== lastCardsSignature) {
-        lastCardsSignature = signature;
-        renderCards(cards);
-      }
       renderSelection();
-      resize();
     }
 
-    function drawSpectrum(canvas, card) {
-      const ctx = canvas.getContext("2d");
-      const bytes = Uint8Array.from(atob(card.points), char => char.charCodeAt(0));
-      const points = new DataView(bytes.buffer);
-      const [xMin, xMax, yMin, yMax] = card.extent;
-      const left = 62, top = 12, width = 536, height = 160;
-      const bottom = top + height;
+    function drawAxes(ctx, extent, w, h, large) {
+      const [xMin, xMax, yMin, yMax] = extent;
+      const left = large ? 70 : 0, top = 4, width = w - left - (large ? 22 : 0);
+      const bottom = h - (large ? 36 : 20);
       const xPos = x => left + (xMax === xMin ? 0.5 : (x - xMin) / (xMax - xMin)) * width;
-      const yPos = y => bottom - (yMax === yMin ? 0.5 : 0.04 + 0.92 * (y - yMin) / (yMax - yMin)) * height;
-      const label = value => String(Number(value.toPrecision(4)));
-      ctx.fillStyle = "#172033";
-      ctx.font = "13px sans-serif";
+      const yPos = y => bottom - (yMax === yMin ? 0.5 : 0.04 + 0.92 * (y - yMin) / (yMax - yMin)) * (bottom - top);
+      const label = v => String(Number(v.toPrecision(4)));
+      ctx.fillStyle = "#65717e";
+      ctx.font = large ? "13px sans-serif" : "11px 'Segoe UI', sans-serif";
       ctx.textBaseline = "middle";
-      ctx.strokeStyle = "#e1e5ec";
+      if (!large) {
+        // 缩略图按实际波数范围布置刻度，给右端单位留白。
+        if (xMax !== xMin) ctx.fillText(label(xMin), 0, h - 6);
+        ctx.textAlign = "right";
+        ctx.fillText(label(xMax) + " cm⁻¹", w, h - 6);
+        ctx.textAlign = "center";
+        const span = (xMax - xMin) / 4 || 1;
+        const unit = 10 ** Math.floor(Math.log10(span));
+        const step = Math.ceil(span / unit) * unit;
+        for (let x = Math.ceil(xMin / step) * step; x < xMax; x += step) {
+          if (xPos(x) > 54 && xPos(x) < w - 88) ctx.fillText(label(x), xPos(x), h - 6);
+        }
+        return {xPos, yPos, bottom};
+      }
+      ctx.strokeStyle = "#e4e7e9";
       ctx.beginPath();
       for (let i = 0; i <= 4; i++) {
         const x = left + i * width / 4;
         const yValue = yMin + i * (yMax - yMin) / 4;
-        const y = yMax === yMin ? top + height / 2 : yPos(yValue);
+        const y = yPos(yValue);
         ctx.moveTo(x, top);
         ctx.lineTo(x, bottom);
         ctx.moveTo(left, y);
@@ -108,72 +155,112 @@
       }
       ctx.stroke();
       ctx.textAlign = "center";
-      ctx.fillText("Wavenumber (cm⁻¹)", left + width / 2, 205);
+      ctx.fillText("波数 (cm⁻¹)", left + width / 2, h - 7);
       ctx.save();
-      ctx.translate(12, top + height / 2);
+      ctx.translate(8, (top + bottom) / 2);
       ctx.rotate(-Math.PI / 2);
-      ctx.fillText("Intensity", 0, 0);
+      ctx.fillText("强度", 0, 0);
       ctx.restore();
+      return {xPos, yPos, bottom};
+    }
 
-      ctx.beginPath();
-      ctx.strokeStyle = "#2563eb";
-      ctx.lineWidth = 1.5;
+    function drawSpectrum(canvas, card) {
+      const w = canvas.clientWidth, h = canvas.clientHeight, scale = window.devicePixelRatio || 1;
+      if (!w || !h) return;
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(scale, scale);
+      const points = card.decoded ??= new DataView(Uint8Array.from(atob(card.points), ch => ch.charCodeAt(0)).buffer);
+      const large = grid.classList.contains("enlarged");
+      const {xPos, yPos, bottom} = drawAxes(ctx, card.extent, w, h, large);
+      const color = getComputedStyle(canvas).getPropertyValue("--accent").trim();
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color + "14";
+      ctx.lineWidth = large ? 1.5 : 1.25;
       let previousX = NaN;
+      let startX;
+      // 每一段单独闭合填充，避免跨缺测区连线。
+      function finishSegment() {
+        if (!Number.isFinite(previousX)) return;
+        ctx.stroke();
+        if (!large) {
+          ctx.lineTo(xPos(previousX), bottom);
+          ctx.lineTo(startX, bottom);
+          ctx.fill();
+        }
+        previousX = NaN;
+      }
       for (let offset = 0; offset < points.byteLength; offset += 8) {
         const x = points.getFloat32(offset, true);
         const y = points.getFloat32(offset + 4, true);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) {
-          previousX = NaN;
-          continue;
-        }
-        if (!Number.isFinite(previousX) || (card.gap !== null && Math.abs(x - previousX) > card.gap)) {
-          ctx.moveTo(xPos(x), yPos(y));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) { finishSegment(); continue; }
+        if (card.gap !== null && Math.abs(x - previousX) > card.gap) finishSegment();
+        if (!Number.isFinite(previousX)) {
+          ctx.beginPath();
+          startX = xPos(x);
+          ctx.moveTo(startX, yPos(y));
         } else {
           ctx.lineTo(xPos(x), yPos(y));
         }
         previousX = x;
       }
-      ctx.stroke();
+      finishSegment();
     }
 
+    // 放大只调整当前卡片的布局，不向 Streamlit 回传选择事件。
+    function toggleZoom(wrapper) {
+      const expanded = wrapper.classList.toggle("expanded");
+      grid.classList.toggle("enlarged", expanded);
+      const button = wrapper.querySelector(".zoom");
+      button.title = expanded ? "返回网格 (Esc)" : "放大光谱";
+      button.setAttribute("aria-label", button.title);
+      button.focus();
+      button.scrollIntoView({block: "nearest"});
+    }
+
+    window.addEventListener("keydown", event => {
+      const expanded = grid.querySelector(".expanded");
+      if (event.key === "Escape" && expanded) toggleZoom(expanded);
+    });
+    const plots = new ResizeObserver(entries => {
+      for (const {target} of entries) drawSpectrum(target, target.spectrum);
+    });
+    new ResizeObserver(resize).observe(grid);
+
     function renderCards(cards) {
+      plots.disconnect();
+      grid.classList.remove("enlarged");
       grid.replaceChildren();
       cards.forEach((card) => {
-        const wrapper = document.createElement("div");
+        const wrapper = document.getElementById("spectrum").content.firstElementChild.cloneNode(true);
+        const checkbox = wrapper.querySelector("input");
+        const zoom = wrapper.querySelector(".zoom");
+        const canvas = wrapper.querySelector("canvas");
+        const label = card.label || card.relative_path;
         wrapper.dataset.path = card.relative_path;
-        wrapper.className = card.error ? "card error" : "card";
-        const head = document.createElement("div");
-        head.className = "card-head";
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
+        wrapper.querySelector(".label").title = card.relative_path;
+        wrapper.querySelector(".label").textContent = label;
+        if (card.status_text === "待恢复") wrapper.querySelector(".status").textContent = card.status_text;
+        checkbox.setAttribute("aria-label", label);
         checkbox.disabled = Boolean(card.error);
-        checkbox.addEventListener("click", (event) => { event.stopPropagation(); if (!card.error) toggle(card.relative_path); });
-        const label = document.createElement("div");
-        label.className = "label";
-        label.textContent = card.label || card.relative_path;
-        head.appendChild(checkbox);
-        head.appendChild(label);
-        const status = document.createElement("span");
-        status.className = "status";
-        status.textContent = card.status_text || "待移除";
-        head.appendChild(status);
-        wrapper.appendChild(head);
         if (card.error) {
+          wrapper.classList.add("error");
+          zoom.remove();
           const error = document.createElement("div");
           error.className = "error-text";
           error.textContent = card.error;
-          wrapper.appendChild(error);
+          canvas.replaceWith(error);
         } else {
-          const canvas = document.createElement("canvas");
-          canvas.className = "plot";
-          canvas.width = 612;
-          canvas.height = 216;
-          canvas.setAttribute("role", "img");
-          canvas.setAttribute("aria-label", card.label || card.relative_path);
-          drawSpectrum(canvas, card);
-          wrapper.appendChild(canvas);
+          canvas.spectrum = card;
+          canvas.setAttribute("aria-label", label);
+          plots.observe(canvas);
+          zoom.onclick = event => { event.stopPropagation(); toggleZoom(wrapper); };
+          checkbox.onchange = () => toggle(card.relative_path);
+          wrapper.onclick = event => {
+            if (event.target !== checkbox && !wrapper.classList.contains("expanded")) checkbox.click();
+          };
         }
-        if (!card.error) wrapper.addEventListener("click", () => toggle(card.relative_path));
         grid.appendChild(wrapper);
       });
     }

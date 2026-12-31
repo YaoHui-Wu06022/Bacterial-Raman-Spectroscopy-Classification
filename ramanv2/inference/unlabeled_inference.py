@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import csv
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from ramanv2.data.arc_data import has_arc_data, read_arc_data
-from ramanv2.common.file_ops import stage_directory, write_json
+from ramanv2.common.file_ops import publish_directories, publish_directory, write_json
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.data.calibration.affine import analyze_date, build_corrected_folder
@@ -72,6 +72,7 @@ def run_unlabeled_inference(
     每个 CS 文件夹从 raw_data 或已有 cosmic_data 开始，生成 shift_data。
     日期级仿射由当天小球拟合，只接受 ready /
     limited_replicates。预测只读取 shift_data，文件夹结果取 top-1 多数票。
+    仅发布预测成功的样本派生目录。全失败时将诊断写入 result/.failed/<日期>。
     """
     from ramanv2.common.device import resolve_device
     from ramanv2.data.runtime.input import InputPreprocessor
@@ -89,33 +90,37 @@ def run_unlabeled_inference(
         predictor = load_predictor(experiment_dir, resolve_device(device))
     parent_labels = predictor.parent_labels
 
-    affine = analyze_date(source, result_root)
-    status = str(affine.get("status", ""))
-    if status not in AFFINE_VALID_STATUSES:
-        raise RuntimeError(
-            f"{source.name} 小球仿射未通过验收：{status or 'unknown'}；"
-            f"详情见 {result_root / source.name / 'shift' / 'affine.json'}"
-        )
-    scale = affine.get("scale")
-    offset = affine.get("offset")
-    if scale is None or offset is None:
-        raise RuntimeError(f"{source.name} 仿射参数缺失")
     cosmic_options = dataset_spec.cosmic_removal if dataset_spec is not None else FolderCosmicOptions()
 
     top_k = max(int(top_k), 1)
     options = build_inference_options(predictor.input_config)
     preprocessor = InputPreprocessor(predictor.input_spec, predictor.device)
 
-    result_dir = result_root / source.name
-    with stage_directory(result_dir) as temporary:
-        shift_dir = result_dir / "shift"
-        if shift_dir.is_dir():
-            shutil.copytree(shift_dir, temporary / "shift")
+    failed_dir = result_root / ".failed" / source.name
+    result_root.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix=".inference_", dir=result_root) as workspace:
+        temporary = Path(workspace) / UNLABELED_RESULT_DIR_NAME / source.name
+        temporary.mkdir(parents=True)
+        affine = analyze_date(source, temporary.parent)
+        status = str(affine.get("status", ""))
+        scale = affine.get("scale")
+        offset = affine.get("offset")
+        if status not in AFFINE_VALID_STATUSES or scale is None or offset is None:
+            publish_directory(temporary, failed_dir)
+            reason = "仿射参数缺失"
+            if status not in AFFINE_VALID_STATUSES:
+                reason = f"小球仿射未通过验收：{status or 'unknown'}"
+            raise RuntimeError(f"{source.name} {reason}。详情见 {failed_dir / 'shift' / 'affine.json'}")
+
+        staged_dirs: dict[Path, Path | None] = {}
         folder_reports = []
         for input_dir in input_dirs:
             folder = input_dir.parent
+            # 单谱预处理从 <日期>/<样本>/shift_data 识别采集日。
+            staged_folder = Path(workspace) / "samples" / source.name / folder.name
             derived_shift_dir = _build_folder_derived(
                 input_dir,
+                staged_folder,
                 cosmic_options,
                 float(scale),
                 float(offset),
@@ -129,9 +134,14 @@ def run_unlabeled_inference(
                 top_k=top_k,
             )
             _write_folder_outputs(temporary / folder.name, report)
+            if report["status"] == "ok":
+                staged_dirs[folder / SHIFT_DATA_DIR_NAME] = derived_shift_dir
+                if input_dir.name == RAW_DATA_DIR_NAME:
+                    staged_dirs[folder / COSMIC_DATA_DIR_NAME] = staged_folder / COSMIC_DATA_DIR_NAME
             # 日期汇总保留投票结果，逐谱明细和失败原因只写入样本目录。
             folder_reports.append({k: v for k, v in report.items() if k not in ("rows", "failures")})
         succeeded = sum(report["status"] == "ok" for report in folder_reports)
+        result_dir = result_root / source.name if succeeded else failed_dir
         summary = {
             "date": source.name,
             "experiment_dir": str(Path(experiment_dir).resolve()),
@@ -152,6 +162,9 @@ def run_unlabeled_inference(
         if parent_labels is not None:
             summary["mapped_parent_level"] = parent_labels.level_name
         _write_summary(temporary, summary)
+        staged_dirs[result_dir] = temporary
+        with publish_directories(staged_dirs):
+            pass
     return summary
 
 
@@ -174,25 +187,24 @@ def _sample_input_dirs(date_dir: Path) -> list[Path]:
 
 def _build_folder_derived(
     input_dir: Path,
+    staged_folder: Path,
     cosmic_options: FolderCosmicOptions,
     scale: float,
     offset: float,
 ) -> Path:
-    """按需生成 cosmic_data，再统一校准并发布 shift_data。"""
-    folder = input_dir.parent
-    cosmic_dir = folder / COSMIC_DATA_DIR_NAME
-    shift_dir = folder / SHIFT_DATA_DIR_NAME
+    """在临时样本目录中按需生成 cosmic_data，再校准到 shift_data。"""
+    cosmic_dir = input_dir
     if input_dir.name == RAW_DATA_DIR_NAME:
-        spectrum_folder = read_spectrum_folder(input_dir, folder_key=folder.name)
+        spectrum_folder = read_spectrum_folder(input_dir, folder_key=staged_folder.name)
         cleaned, report = clean_spectrum_folder(spectrum_folder, cosmic_options)
         if report["status"] != "applied":
-            raise RuntimeError(f"{folder.name} 去宇宙射线未完成：{report['status']}")
+            raise RuntimeError(f"{staged_folder.name} 去宇宙射线未完成：{report['status']}")
+        cosmic_dir = staged_folder / COSMIC_DATA_DIR_NAME
+        write_spectrum_folder(spectrum_folder, cleaned, cosmic_dir)
 
-        with stage_directory(cosmic_dir) as temporary:
-            write_spectrum_folder(spectrum_folder, cleaned, temporary)
-
-    with stage_directory(shift_dir) as temporary:
-        build_corrected_folder(cosmic_dir, temporary, scale, offset)
+    shift_dir = staged_folder / SHIFT_DATA_DIR_NAME
+    shift_dir.mkdir(parents=True)
+    build_corrected_folder(cosmic_dir, shift_dir, scale, offset)
     return shift_dir
 
 
@@ -208,15 +220,14 @@ def _predict_folder(
     """推理一个样本文件夹的 shift_data 全部光谱，并聚合 top-1 多数票。"""
     from ramanv2.inference.predictor import predict_spectrum
     from ramanv2.inference.spectrum_input import list_spectrum_paths
-    from ramanv2.data.preprocessing import preprocess_source_spectrum, resolve_day_depth
+    from ramanv2.data.preprocessing import preprocess_source_spectrum
 
     rows: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
-    day_depth = resolve_day_depth(shift_dir, options)
     for path in list_spectrum_paths(shift_dir):
         try:
             wavenumbers, intensity = read_arc_data(path)
-            output_axis, spectrum = preprocess_source_spectrum(path, wavenumbers, intensity, options, day_depth)
+            output_axis, spectrum = preprocess_source_spectrum(path, wavenumbers, intensity, options)
             if output_axis is None or spectrum is None:
                 raise ValueError("预处理未产生有效光谱")
             inputs = preprocessor.preprocess_intensity(spectrum)

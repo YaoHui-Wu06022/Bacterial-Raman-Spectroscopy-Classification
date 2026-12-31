@@ -11,6 +11,7 @@ import os
 import shutil
 import stat
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -277,6 +278,18 @@ def read_json(path: Path | str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def fingerprint_paths(paths: Iterable[Path], root: Path) -> str:
+    """按相对名、大小和 mtime 生成稳定指纹，不读取光谱内容。"""
+    digest = hashlib.sha256()
+    relative_paths = ((path.relative_to(root).as_posix(), path) for path in paths)
+    for name, path in sorted(relative_paths):
+        stat = path.stat()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(stat.st_size).encode("ascii"))
+        digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    return digest.hexdigest()
+
+
 def file_sha256(path: Path | str) -> str:
     """分块计算文件 sha256，避免大文件整体读入内存。"""
     digest = hashlib.sha256()
@@ -304,6 +317,7 @@ __all__ = [
     "append_json_line",
     "create_temporary_path",
     "file_sha256",
+    "fingerprint_paths",
     "publish_directory",
     "publish_directories",
     "publish_file",

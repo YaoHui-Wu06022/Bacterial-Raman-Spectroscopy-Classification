@@ -69,86 +69,70 @@ def summarize_dataset(root_dir: Path | str) -> dict[str, int | bool]:
     }
 
 
-def summarize_dataset_hierarchy(root_dir: Path | str, hierarchy: HierarchySpec) -> dict[str, object]:
-    """按层级配置统计每个业务层级的类别数量、文件夹数与光谱数。"""
-    root_path = Path(root_dir)
-    if not root_path.is_dir():
-        return {"exists": False, "levels": [], "folder_count": 0, "file_count": 0}
-    leaves = [
-        (directory.relative_to(root_path).parts, len(filenames))
-        for directory, filenames in iter_arc_dirs(root_path)
-    ]
-    levels: list[dict[str, object]] = []
-    for depth, level in enumerate(hierarchy.levels):
-        if level.directory:
-            values = {parts[depth] for parts, _ in leaves if len(parts) > depth}
-        else:
-            mapping = hierarchy.mappings.get(level.name, {})
-            prefixes = {
-                parse_folder_prefix(parts[-1], uppercase_enable=True)
-                for parts, _ in leaves
-                if parts
-            }
-            values = {mapping.get(prefix, prefix) for prefix in prefixes}
-        levels.append({"name": level.display_name, "count": len(values)})
-    return {
-        "exists": True,
-        "levels": levels,
-        "folder_count": len(leaves),
-        "file_count": sum(count for _, count in leaves),
-    }
-
-
-def collect_taxon_counts(
-    root_dir: Path | str,
-    hierarchy: HierarchySpec | None = None,
-) -> dict[str, object]:
-    """按 init 层级统计类别、来源文件夹与光谱数，不读取谱内容。
-
-    叶子目录的目录层级取自相对路径，非目录层级按文件夹前缀映射；同一类别
-    跨日期合并。返回每个层级的显示名、各类别明细，以及按父层级汇总的行。
-    """
-    hierarchy = hierarchy or HierarchySpec.flat()
-    root_path = Path(root_dir)
-    levels = list(hierarchy.levels)
+def collect_dataset_counts(root_dir: Path | str, hierarchy: HierarchySpec) -> tuple[dict, dict]:
+    """一次扫描生成 init 概览和分类明细。目录层级不完整的谱只计入概览。"""
+    root = Path(root_dir)
+    levels = hierarchy.levels
     depth = hierarchy.directory_depth
-    grouped: dict[tuple[str, ...], dict[str, object]] = {}
-    for leaf_dir, filenames in iter_arc_dirs(root_path):
-        relative = leaf_dir.relative_to(root_path)
-        if len(relative.parts) != depth + 1:
+    classes = [set() for _ in levels]
+    grouped = {}
+    folders = total = 0
+    for directory, filenames in iter_arc_dirs(root):
+        parts = directory.relative_to(root).parts
+        folders += 1
+        total += len(filenames)
+        if not parts:
             continue
-        prefix = parse_folder_prefix(leaf_dir.name, uppercase_enable=True)
-        values = list(relative.parts[:depth])
-        for level in levels[depth:]:
-            mapping = hierarchy.mappings.get(level.name, {})
-            values.append(mapping.get(prefix, prefix))
-        key = tuple(values)
-        row = grouped.setdefault(
-            key,
-            {"values": key, "folder_count": 0, "file_count": 0},
-        )
-        row["folder_count"] = int(row["folder_count"]) + 1
-        row["file_count"] = int(row["file_count"]) + len(filenames)
+        prefix = parse_folder_prefix(parts[-1], uppercase_enable=True)
+        values = []
+        for i, level in enumerate(levels):
+            if level.directory and i >= len(parts):
+                continue
+            value = parts[i] if level.directory else hierarchy.mappings.get(level.name, {}).get(prefix, prefix)
+            classes[i].add(value)
+            values.append(value)
+        if len(parts) == depth + 1:
+            key = tuple(values)
+            row = grouped.setdefault(key, {"values": key, "folder_count": 0, "file_count": 0})
+            row["folder_count"] += 1
+            row["file_count"] += len(filenames)
 
-    def sort_key(item: dict[str, object]) -> tuple[str, ...]:
+    exists = root.is_dir()
+    overview = {
+        "exists": exists,
+        "levels": [
+            {"name": level.display_name, "count": len(group)}
+            for level, group in zip(levels, classes)
+        ] if exists else [],
+        "folder_count": folders,
+        "file_count": total,
+    }
+    summaries = {}
+    for values, row in grouped.items():
+        parent = values[:-1]
+        summary = summaries.setdefault(
+            parent, {"values": parent, "species_count": 0, "folder_count": 0, "file_count": 0},
+        )
+        summary["species_count"] += 1
+        summary["folder_count"] += row["folder_count"]
+        summary["file_count"] += row["file_count"]
+
+    def sort_key(item):
         return tuple(build_natural_key(value) for value in item["values"])
 
-    rows = sorted(grouped.values(), key=sort_key)
-    summaries: dict[tuple[str, ...], dict[str, object]] = {}
-    for row in rows:
-        parent = tuple(row["values"][:-1])
-        summary = summaries.setdefault(
-            parent,
-            {"values": parent, "species_count": 0, "folder_count": 0, "file_count": 0},
-        )
-        summary["species_count"] = int(summary["species_count"]) + 1
-        summary["folder_count"] = int(summary["folder_count"]) + int(row["folder_count"])
-        summary["file_count"] = int(summary["file_count"]) + int(row["file_count"])
-    return {
+    return overview, {
         "levels": [level.display_name for level in levels],
-        "rows": rows,
+        "rows": sorted(grouped.values(), key=sort_key),
         "summaries": sorted(summaries.values(), key=sort_key),
     }
+
+
+def summarize_dataset_hierarchy(root_dir: Path | str, hierarchy: HierarchySpec) -> dict[str, object]:
+    return collect_dataset_counts(root_dir, hierarchy)[0]
+
+
+def collect_taxon_counts(root_dir: Path | str, hierarchy: HierarchySpec | None = None) -> dict[str, object]:
+    return collect_dataset_counts(root_dir, hierarchy or HierarchySpec.flat())[1]
 
 
 def _print_tree(node: dict, level: int = 0, name: str | None = None) -> None:

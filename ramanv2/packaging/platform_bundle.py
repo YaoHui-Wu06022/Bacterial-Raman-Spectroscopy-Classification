@@ -26,6 +26,7 @@ from ramanv2.common.file_ops import (
     publish_files,
 )
 from ramanv2.common.paths import PROJECT_ROOT
+from ramanv2.data.builders.freshness import validate_source_split
 from ramanv2.data.profiles import DatasetProfile, DatasetSelection, resolve_selection
 from ramanv2.packaging.archive import build_package_archive
 
@@ -409,22 +410,27 @@ def _build_data_archive(
     file_mtimes_ns: list[int] = []
     scanned_items: list[tuple[str, Path, str, int, int]] = []
     sample_counts: dict[str, int] = {}
+    sources: dict[str, set[str]] = {}
     for stage_name, (stage_root, source_dir) in stage_dirs.items():
         files = _scan_stage_files(source_dir)
         if not files:
             if stage_name == STAGE_INIT:
                 raise RuntimeError(f"init 目录中没有 .arc_data 光谱：{source_dir}")
             continue
+        sources[stage_name] = set()
         stage_index = len(stage_names)
         stage_names.append(stage_name)
         stage_roots.append(stage_root.as_posix())
         for source_path, rel_path, size, mtime_ns in files:
+            sources[stage_name].add(source_path.parent.name)
             scanned_items.append((stage_name, source_path, rel_path, size, mtime_ns))
             sample_stages.append(stage_index)
             sample_paths.append(rel_path)
             file_sizes.append(size)
             file_mtimes_ns.append(mtime_ns)
         sample_counts[stage_name] = len(files)
+    if STAGE_INIT_TEST in sources:
+        validate_source_split(sources[STAGE_INIT], sources[STAGE_INIT_TEST])
     if not sample_paths:
         raise RuntimeError("数据包没有可打包的光谱")
 

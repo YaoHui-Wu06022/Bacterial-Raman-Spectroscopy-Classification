@@ -1,4 +1,4 @@
-"""3×3 光谱选择组件，负责点击选择事件回传。"""
+"""光谱选择组件，负责点击选择事件回传。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import streamlit.components.v1 as components
 from ramanv2.data.arc_data import read_arc_data
 
 
-PAGE_SIZE = 9
+PAGE_SIZE = 6
 
 
 _COMPONENT = components.declare_component(
@@ -48,21 +48,12 @@ def resolve_page_bounds(total: int, index: int) -> tuple[int, int]:
 
 def render_page_controls(page_index: int, page_count: int, *, key_prefix: str, page_key: str) -> None:
     """渲染统一的上一页/下一页/页码控件。"""
-    previous, following, page = st.columns(3)
-    previous.button(
-        "上一页", disabled=page_index == 0, key=f"{key_prefix}_previous", width="stretch",
-        on_click=_store_session_page, args=(page_key, page_index - 1),
-    )
-    following.button(
-        "下一页", disabled=page_index >= page_count - 1, key=f"{key_prefix}_next", width="stretch",
-        on_click=_store_session_page, args=(page_key, page_index + 1),
-    )
-    page.metric("当前页", f"{page_index + 1} / {page_count}")
-
-
-def _store_session_page(key: str, index: int) -> None:
-    """在局部重跑前保存会话页码。"""
-    st.session_state[key] = index
+    with st.container(key=f"{key_prefix}_pager", horizontal=True, vertical_alignment="center", width="content"):
+        st.button(":material/chevron_left:", help="上一页", disabled=page_index == 0,
+                  key=f"{key_prefix}_previous", on_click=st.session_state.__setitem__, args=(page_key, page_index - 1))
+        st.caption(f"{page_index + 1} / {page_count}", width="content")
+        st.button(":material/chevron_right:", help="下一页", disabled=page_index >= page_count - 1,
+                  key=f"{key_prefix}_next", on_click=st.session_state.__setitem__, args=(page_key, page_index + 1))
 
 
 @st.cache_data(show_spinner=False, max_entries=256)
@@ -72,15 +63,19 @@ def _build_spectrum_plot(path_string: str, version: str) -> dict[str, object]:
     valid = np.isfinite(wavenumbers) & np.isfinite(intensities)
     if not valid.any():
         raise ValueError("文件没有可读取的两列光谱数据")
-    points = np.column_stack((wavenumbers, intensities)).astype("<f4")
-    points[~valid] = np.nan
-    x, y = points[valid].T
+    points = np.empty((wavenumbers.size, 2), dtype="<f4")
+    points[:, 0], points[:, 1] = wavenumbers, intensities
+    if valid.all():
+        x, y = points.T
+    else:
+        points[~valid] = np.nan
+        x, y = points[valid].T
     steps = np.abs(np.diff(x))
     steps = steps[steps > 0]
     # 实际缺测的宽间隔断开，已测到的坏段仍保留供人工审谱。
     gap = float(5.0 * np.median(steps)) if steps.size >= 3 else None
     return {
-        "points": base64.b64encode(points.tobytes()).decode("ascii"),
+        "points": base64.b64encode(points).decode("ascii"),
         "extent": [float(x.min()), float(x.max()), float(y.min()), float(y.max())],
         "gap": gap,
         "plot_version": version,

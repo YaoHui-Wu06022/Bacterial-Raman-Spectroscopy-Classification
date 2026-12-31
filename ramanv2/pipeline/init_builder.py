@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
@@ -30,6 +31,7 @@ from ramanv2.pipeline.lineage import (
     apply_output_path,
     has_active_source_folders,
     initialize_folder_lineage,
+    is_folder_reviewed,
     lineage_path,
     load_folder_lineage,
     write_folder_lineage,
@@ -130,6 +132,51 @@ def collect_init_dates(init_root: Path) -> set[str]:
     }
 
 
+def collect_active_cosmic_folders(data_root: Path, date_name: str) -> dict[str, set[str]]:
+    """列出日期下活动源文件夹与光谱名，移除的光谱不再要求有对应的 shift。"""
+    date_dir = data_root / date_name
+    active: dict[str, set[str]] = {}
+    if not date_dir.is_dir():
+        return active
+    with os.scandir(date_dir) as folders:
+        for folder in folders:
+            if not folder.is_dir() or folder.name in SPECIAL_FOLDER_NAMES or folder.name.startswith("."):
+                continue
+            with os.scandir(folder.path) as entries:
+                names = {entry.name for entry in entries if is_arc_data_name(entry.name) and entry.is_file()}
+            if names:
+                active[folder.name] = names
+    return active
+
+
+def parse_change_time(value: str) -> datetime:
+    """统一操作记录的时区，兼容旧记录中的无时区 UTC 时间。"""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def is_shift_change_pending(record: dict, operation: str, changed_at: datetime) -> bool:
+    """普通谱重算后只认 shift 发布记录，重新载入旧参数不代表光谱已重建。"""
+    updated_at = record.get("outputs", {}).get("shift_updated_at")
+    if updated_at and parse_change_time(updated_at) >= changed_at:
+        return False
+    approved_at = record.get("affine", {}).get("approved_at")
+    return operation == "cosmic_regenerated" or not approved_at or parse_change_time(approved_at) < changed_at
+
+
+def is_shift_ready(record: dict, active_names: set[str], shift_names: set[str]) -> bool:
+    """只校验活动来源，删除多余光谱无需强制重建整日 shift。"""
+    if not active_names <= shift_names or not is_folder_reviewed(record):
+        return False
+    if record.get("folder_status") != "active" or record.get("affine", {}).get("status") != "approved":
+        return False
+    return not any(
+        event.get("operation") == "cosmic_regenerated"
+        and is_shift_change_pending(record, event["operation"], parse_change_time(event["recorded_at"]))
+        for event in record.get("history", [])
+    )
+
+
 def build_full_init(
     shift_root: Path | str,
     init_root: Path | str,
@@ -150,8 +197,13 @@ def build_full_init(
     供界面显示构建进度。
     """
     cosmic_root = Path(shift_root).resolve().parent / "cosmic_data"
-    # 既有 init 日期若仍有活动源谱，必须继续通过门禁，不能重建时静默丢失。
-    required_dates = collect_init_dates(Path(init_root))
+    resolved_test_root = (
+        Path(test_root).resolve()
+        if test_root is not None
+        else Path(init_root).resolve().parent / TEST_ROOT_NAME
+    )
+    # 仅有独测来源的日期也不能因重建时尚未就绪而静默丢失。
+    required_dates = collect_init_dates(Path(init_root)) | collect_init_dates(resolved_test_root)
     allowed_dates = set(completed_dates)
     blocked = [
         date for date in required_dates
@@ -159,12 +211,7 @@ def build_full_init(
         and has_active_source_folders(cosmic_root, date)
     ]
     if blocked:
-        raise ValueError(f"已有 init 日期尚未通过重建门禁：{sorted(blocked)}")
-    resolved_test_root = (
-        Path(test_root).resolve()
-        if test_root is not None
-        else Path(init_root).resolve().parent / TEST_ROOT_NAME
-    )
+        raise ValueError(f"已有 init 或 init_test 日期的 shift 尚未就绪：{sorted(blocked)}")
     return build_init_datasets(
         shift_root,
         init_root,
@@ -248,10 +295,11 @@ def build_init_datasets(
     }
     cosmic_root = source_root.parent / "cosmic_data"
     has_cosmic = cosmic_root.is_dir()
+    records = load_folder_lineage(cosmic_root)["folders"] if has_cosmic else {}
     for date_name in eligible_dates:
         groups.extend(_collect_source_groups(
-            source_root / date_name, hierarchy, selected_keys,
-            cosmic_date=cosmic_root / date_name if has_cosmic else None,
+            source_root / date_name, hierarchy, selected_keys, records,
+            active=collect_active_cosmic_folders(cosmic_root, date_name) if has_cosmic else None,
         ))
     if not groups and (mode != "replace_dates" or not eligible_dates):
         raise ValueError("没有可发布的来源组：请检查 shift、affine 与测试集选择")
@@ -264,7 +312,7 @@ def build_init_datasets(
         test_targets = previous_test_targets or {}
         training_targets = {
             source_id: Path(path).name
-            for source_id, record in load_folder_lineage(cosmic_root)["folders"].items()
+            for source_id, record in records.items()
             if record["date"] in eligible_dates and (path := record.get("outputs", {}).get("init"))
         }
         groups = _keep_target_names(groups, {**training_targets, **test_targets})
@@ -474,22 +522,27 @@ def _collect_source_groups(
     date_dir: Path,
     hierarchy: HierarchySpec,
     selected_test_folders: set[str],
+    records: dict,
     *,
-    cosmic_date: Path | None = None,
+    active: dict[str, set[str]] | None,
 ) -> list[_SourceGroup]:
     """收集日期下活动来源组；优先使用源目录数字后缀生成派生编号，无后缀时顺序回退。"""
     entries: list[tuple[Path, tuple[Path, ...], dict[str, str], str, int | None]] = []
     used_indices: dict[str, set[int]] = {}
-    for source_dir in sorted(date_dir.iterdir(), key=lambda path: build_natural_key(path.name)):
-        if not source_dir.is_dir() or source_dir.name in SPECIAL_FOLDER_NAMES or source_dir.name.startswith("."):
-            continue
-        files = tuple(
-            path for path in list_arc_data_paths(source_dir, key=lambda path: build_natural_key(path.name))
-            if cosmic_date is None or (cosmic_date / source_dir.name / path.name).is_file()
-        )
+    folders = active if active is not None else [
+        path.name for path in date_dir.iterdir()
+        if path.is_dir() and path.name not in SPECIAL_FOLDER_NAMES and not path.name.startswith(".")
+    ]
+    for folder in sorted(folders, key=build_natural_key):
+        source_dir = date_dir / folder
+        source_key = f"{date_dir.name}/{folder}"
+        files = tuple(list_arc_data_paths(source_dir, key=lambda path: build_natural_key(path.name)))
+        if active is not None:
+            if not is_shift_ready(records.get(source_key, {}), active[folder], {path.name for path in files}):
+                raise ValueError(f"{source_key} 的 shift 尚未就绪，请完成清洗审核后按日期更新 shift")
+            files = tuple(path for path in files if path.name in active[folder])
         if not files:
             continue
-        source_key = f"{date_dir.name}/{source_dir.name}"
         try:
             level_values = hierarchy.resolve_values(source_dir.name)
         except ValueError as error:
@@ -608,7 +661,11 @@ def _is_manual_approved(path: Path) -> bool:
 __all__ = [
     "InitBuildConflictError",
     "build_full_init",
+    "collect_active_cosmic_folders",
     "collect_init_dates",
+    "is_shift_change_pending",
+    "is_shift_ready",
+    "parse_change_time",
     "build_spectrum_folder",
     "build_init_datasets",
     "resolve_default_test_sources",

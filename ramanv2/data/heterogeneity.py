@@ -19,7 +19,7 @@ from scipy.spatial.distance import squareform
 
 from ramanv2.data.arc_data import iter_arc_data_paths, read_arc_data
 from ramanv2.data.naming import SPECIAL_FOLDER_NAMES, parse_folder_prefix, parse_training_source
-from ramanv2.data.preprocessing import collect_2019_day_files, compute_day_depth, preprocess_source_spectrum
+from ramanv2.data.preprocessing import preprocess_source_spectrum
 from ramanv2.common.paths import build_natural_key
 from ramanv2.core.config import InputConfig
 from ramanv2.data.dataset_mapping import DatasetMapping
@@ -87,7 +87,6 @@ class SampleReport:
     peak_delta: float | None = None
     peer_name: str = ""
     source_version: tuple[Path, int, int, int] | None = None
-    day_files: tuple = ()
 
 
 @dataclass
@@ -227,13 +226,11 @@ def _sample_input(input_config: InputConfig):
     return build_input_spec(input_config), build_preprocess_kwargs(input_config)
 
 
-def preprocess_sample(
-    path: Path, input_config: InputConfig = INPUT_CONFIG, *, day_depth: float | None = None,
-) -> np.ndarray | None:
+def preprocess_sample(path: Path, input_config: InputConfig = INPUT_CONFIG) -> np.ndarray | None:
     """按训练同一链路得到 SNV 特征；无效光谱返回 None。"""
     wavenumbers, intensities = read_arc_data(path)
     spec, options = _sample_input(input_config)
-    axis, corrected = preprocess_source_spectrum(path, wavenumbers, intensities, options, day_depth)
+    axis, corrected = preprocess_source_spectrum(path, wavenumbers, intensities, options)
     if axis is None or corrected is None:
         return None
     smooth = np.concatenate([
@@ -250,9 +247,9 @@ def spectrum_version(path: Path) -> tuple[Path, int, int, int]:
 
 
 @lru_cache(maxsize=16384)
-def _cached_features(version: tuple[Path, int, int, int], input_config: InputConfig, day_depth: float) -> np.ndarray:
-    """文件、输入规格或同日谷深变化时重新计算特征。"""
-    features = preprocess_sample(version[0], input_config, day_depth=day_depth)
+def _cached_features(version: tuple[Path, int, int, int], input_config: InputConfig) -> np.ndarray:
+    """文件或输入规格改变时重新计算特征。"""
+    features = preprocess_sample(version[0], input_config)
     if features is None or not np.isfinite(features).all() or not features.any():
         raise ValueError("预处理后没有有效数据")
     features.setflags(write=False)
@@ -271,18 +268,13 @@ def _build_samples(
     ]
     samples: list[SampleReport] = []
     errors: list[str] = []
-    day_inputs = {}
     for index, (folder, file_name) in enumerate(jobs):
         if progress_callback is not None and index % 100 == 0:
             progress_callback("预处理光谱", index, len(jobs))
         path = folder.source_dir / file_name
         try:
             version = spectrum_version(path)
-            if folder.date_name not in day_inputs:
-                files = collect_2019_day_files(path.parent)
-                day_inputs[folder.date_name] = files, compute_day_depth(files, _sample_input(input_config)[1])
-            day_files, day_depth = day_inputs[folder.date_name]
-            features = _cached_features(version, input_config, day_depth)
+            features = _cached_features(version, input_config)
         except (OSError, ValueError, RuntimeError, TypeError) as error:
             errors.append(f"{path}: {error}")
             continue
@@ -297,7 +289,6 @@ def _build_samples(
                 file_name=file_name,
                 features=features,
                 source_version=version,
-                day_files=day_files,
             )
         )
     if progress_callback is not None:

@@ -40,7 +40,7 @@ def build_windows_launcher() -> Path:
             raise ValueError("uv 下载文件的 SHA-256 校验失败")
         zip_path = build_package_archive(root / "ramanv2", stage / output.name)
         with ZipFile(wheel) as uv, ZipFile(zip_path, "a", compression=ZIP_DEFLATED) as archive:
-            for name in ("app.py", "requirements-ui.txt", "使用手册.md"):
+            for name in ("app.py", "requirements-ui.txt", "使用手册.md", ".streamlit/config.toml"):
                 archive.write(root / name, name)
             archive.write(stage / "RamanUI.exe", "RamanUI.exe")
             archive.write(root / "windows/launch_ui.py", "_launcher/launch_ui.py")

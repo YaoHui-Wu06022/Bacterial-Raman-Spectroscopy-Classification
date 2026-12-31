@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import json
 import os
 import re
 import time
@@ -16,8 +15,8 @@ import streamlit as st
 
 from ramanv2.core.config import build_config
 from ramanv2.packaging.platform_bundle import DATA_ARCHIVE_NAME, build_platform_bundle
-from ramanv2.data.runtime.index import DatasetIndex
-from ramanv2.ui.read_cache import cached_dataset_index
+from ramanv2.ui.components.workbench import render_stats
+from ramanv2.ui.read_cache import cached_build_issue, cached_training_summary
 from ramanv2.ui.page_state import (
     INVALIDATE_TRAINING,
     UI_ACTION_ERRORS,
@@ -72,9 +71,17 @@ class _LogStream(io.TextIOBase):
 
 def render_training_page(context) -> None:
     """渲染本地训练与数据包导出两个相互独立的操作区。"""
-    st.title("训练配置")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        with st.container(width="content"):
+            st.title("训练配置", anchor=False)
+        if st.button("重新扫描", key="scan_training", icon=":material/refresh:"):
+            invalidate_ui_cache("training")
     state = load_page_state(context)
-    if context.is_build_report_stale(state.dataset_builds.get("full_init")):
+    report = state.dataset_builds.get("full_init")
+    if report and report.get("status") == "pending":
+        st.warning("母本有待同步的日期，请先在「数据集获取」更新 init 和 init_test。")
+        return
+    if context.is_build_report_stale(report):
         st.warning("分类配置已变化，请先在「数据集获取」重建 init 和 train")
         return
     profile = context.profile()
@@ -85,24 +92,29 @@ def render_training_page(context) -> None:
     except FileNotFoundError as error:
         st.info(str(error))
         return
-    index = cached_dataset_index(
-        str(train_dir.resolve()),
-        ui_cache_version("training"),
-        json.dumps(profile_hierarchy.to_payload(), ensure_ascii=False, sort_keys=True),
-    )
-    if index is None:
+    levels = profile_hierarchy.levels
+    version = ui_cache_version("training")
+    issue = cached_build_issue(train_dir, version)
+    try:
+        summary = None if issue else cached_training_summary(str(train_dir.resolve()), version, len(levels))
+    except UI_ACTION_ERRORS as error:
+        summary, issue = None, str(error)
+    if issue:
+        st.warning(issue)
+    elif summary is None:
         st.info(f"未找到可训练数据：{train_dir}")
     else:
-        _render_dataset_summary(
-            index,
-            train_dir,
-            level_display_names=tuple(level.display_name for level in profile_hierarchy.levels),
+        total, counts = summary
+        render_stats(
+            ("训练光谱", "monitor_heart", total, "条"),
+            ("分类层级", "account_tree", len(levels), "层"),
+            *((f"第{i}层 · {level.display_name}", "category", count, "个")
+              for i, (level, count) in enumerate(zip(levels, counts), 1)),
         )
-
-    st.caption(f"训练目标：{profile_hierarchy.levels[-1].display_name}（全类别）")
+        st.caption(f"训练目录：{train_dir}　·　目标：{levels[-1].display_name}（全类别，跨日期合并统计）")
     values = _render_config_controls(profile_id, context, profile_hierarchy)
 
-    if st.button("开始本地训练", type="primary", disabled=index is None, width="stretch"):
+    if st.button("开始本地训练", type="primary", disabled=summary is None, icon=":material/play_arrow:"):
         import torch
         from ramanv2.training.workflow import TrainRequest, run_training
 
@@ -135,36 +147,18 @@ def render_training_page(context) -> None:
     )
 
 
-def _render_dataset_summary(
-    index: DatasetIndex,
-    train_dir: Path,
-    *,
-    level_display_names: tuple[str, ...],
-) -> None:
-    st.caption(f"训练目录：{train_dir}")
-    metrics = st.columns(2 + len(index.level_names))
-    metrics[0].metric("数量", f"{len(index)} 条")
-    metrics[1].metric("层数", f"{len(index.level_names)} 层")
-    class_counts = index.num_classes_by_level
-    for number, level_name in enumerate(index.level_names, 1):
-        metrics[number + 1].metric(f"第{number}层总类别数", f"{class_counts[level_name]} 个")
-    layers = "、".join(
-        f"第{number}层按{name}"
-        for number, name in enumerate(level_display_names, 1)
-    )
-    st.caption(f"{layers}统计，跨日期合并")
+def _select_number(column, label, choices, default, key, *, slider=False):
+    """保留配置中的非预设值，避免页面覆盖实际训练参数。"""
+    options = sorted({*choices, default})
+    if slider:
+        return column.select_slider(label, options=options, value=default, key=key)
+    return column.selectbox(label, options, index=options.index(default), key=key)
 
 
-def _select_loader_worker_count(label: str, configured: int, *, key: str) -> int:
+def _select_loader_worker_count(column, label: str, configured: int, *, key: str) -> int:
     # Windows 的 Streamlit 训练默认在当前进程加载，避免自动启动 spawn worker。
     default = max(0, configured) if os.name == "nt" else max(-1, configured)
-    options = sorted({*WORKER_COUNTS, default})
-    return st.selectbox(
-        f"{label}（-1=按 CPU 自动，0=当前进程）",
-        options,
-        index=options.index(default),
-        key=key,
-    )
+    return _select_number(column, f"{label}（-1=按 CPU 自动，0=当前进程）", WORKER_COUNTS, default, key)
 
 
 @st.fragment(parallel=True)
@@ -194,16 +188,25 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
     execution = defaults.execution
     weight_decays = (0.0, 1e-5, 1e-4, 1e-3, 3e-3)
 
-    use_gpu = st.checkbox("使用显卡", value=execution.use_gpu, key="training_gpu")
-    if use_gpu:
-        _render_gpu_status()
+    params, network, losses = st.tabs(["训练参数", "输入与网络", "损失与增强"])
+    with params.container(horizontal=True, vertical_alignment="center"):
+        use_gpu = st.checkbox("使用显卡", value=execution.use_gpu, key="training_gpu")
+        use_amp = st.checkbox("使用混合精度", value=bool(execution.use_amp), key="training_amp")
+        deterministic = st.checkbox("启用确定性训练", value=execution.deterministic, key="training_deterministic")
+        if use_gpu:
+            _render_gpu_status()
+    epochs, patience, split = params.columns(3)
+    batch, seed, rate, decay = params.columns(4)
+    train_workers, val_workers = params.columns(2)
+    norm, backbone = network.columns(2)
+    points, block, encoder, pooling = network.columns(4)
     values: dict[str, Any] = {
         **dataset_values,
-        "epochs": st.slider("训练轮数", 1, 300, int(training.epochs), key="training_epochs"),
-        "patience": st.slider("早停等待轮数", 1, 150, int(training.patience), key="training_patience"),
-        "train_split": st.slider("训练集比例", 0.50, 0.95, float(training.train_split), 0.05, key="training_split"),
-        "batch_size": st.selectbox("批大小", BATCH_SIZES, index=BATCH_SIZES.index(int(training.batch_size)), key="training_batch"),
-        "seed": st.number_input(
+        "epochs": epochs.slider("训练轮数", 1, 300, int(training.epochs), key="training_epochs"),
+        "patience": patience.slider("早停等待轮数", 1, 150, int(training.patience), key="training_patience"),
+        "train_split": split.slider("训练集比例", 0.50, 0.95, float(training.train_split), 0.05, key="training_split"),
+        "batch_size": _select_number(batch, "批大小", BATCH_SIZES, training.batch_size, "training_batch"),
+        "seed": seed.number_input(
             "随机种子",
             min_value=0,
             max_value=999_999,
@@ -211,64 +214,61 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
             step=1,
             key="training_seed",
         ),
-        "learning_rate": st.selectbox("学习率", (1e-5, 5e-5, 1e-4, 2e-4, 4e-4, 1e-3), index=4, key="training_lr"),
-        "weight_decay": st.selectbox(
-            "权重衰减",
-            weight_decays,
-            index=weight_decays.index(training.weight_decay) if training.weight_decay in weight_decays else 3,
-            key="training_decay",
-        ),
+        "learning_rate": _select_number(rate, "学习率", (1e-5, 5e-5, 1e-4, 2e-4, 4e-4, 1e-3), training.learning_rate, "training_lr"),
+        "weight_decay": _select_number(decay, "权重衰减", weight_decays, training.weight_decay, "training_decay"),
         "train_loader_num_workers": _select_loader_worker_count(
-            "数据加载进程数", training.train_loader_num_workers, key="training_workers",
+            train_workers, "数据加载进程数", training.train_loader_num_workers, key="training_workers",
         ),
         "val_loader_num_workers": _select_loader_worker_count(
-            "验证加载进程数", training.val_loader_num_workers, key="validation_workers",
+            val_workers, "验证加载进程数", training.val_loader_num_workers, key="validation_workers",
         ),
         "use_gpu": use_gpu,
-        "use_amp": st.checkbox("使用混合精度", value=bool(execution.use_amp), key="training_amp"),
-        "deterministic": st.checkbox("启用确定性训练", value=execution.deterministic, key="training_deterministic"),
-        "norm_method": st.radio("输入归一化", ("SNV 标准化", "不归一化"), index=0 if input_config.norm_method == "snv" else 1, key="training_norm"),
-        "target_points": st.selectbox("输入点数", TARGET_POINTS, index=TARGET_POINTS.index(input_config.target_points), key="training_points"),
-        "backbone_type": st.radio("模型主干", ("卷积网络", "直接输入"), index=0 if model.backbone_type == "cnn" else 1, key="training_backbone"),
-        "cnn_block_type": st.selectbox("卷积模块", ("ResNet", "ResNeXt"), index=1 if model.cnn_block_type == "resnext" else 0, key="training_block"),
-        "encoder_type": st.selectbox("序列编码器", ("Transformer", "LSTM", "不使用"), index={"transformer": 0, "lstm": 1, "none": 2}.get(model.encoder_type, 0), key="training_encoder"),
-        "pooling_type": st.selectbox("特征池化", ("注意力池化", "统计池化"), index=0 if model.pooling_type == "attn" else 1, key="training_pooling"),
+        "use_amp": use_amp,
+        "deterministic": deterministic,
+        "norm_method": norm.radio("输入归一化", ("SNV 标准化", "不归一化"), index=0 if input_config.norm_method == "snv" else 1, horizontal=True, key="training_norm"),
+        "target_points": _select_number(points, "输入点数", TARGET_POINTS, input_config.target_points, "training_points"),
+        "backbone_type": backbone.radio("模型主干", ("卷积网络", "直接输入"), index=0 if model.backbone_type == "cnn" else 1, horizontal=True, key="training_backbone"),
+        "cnn_block_type": block.selectbox("卷积模块", ("ResNet", "ResNeXt"), index=1 if model.cnn_block_type == "resnext" else 0, key="training_block"),
+        "encoder_type": encoder.selectbox("序列编码器", ("Transformer", "LSTM", "不使用"), index={"transformer": 0, "lstm": 1, "none": 2}.get(model.encoder_type, 0), key="training_encoder"),
+        "pooling_type": pooling.selectbox("特征池化", ("注意力池化", "统计池化"), index=0 if model.pooling_type == "attn" else 1, key="training_pooling"),
     }
-    dual_view_use = st.checkbox("双塔双视角（SNV+Smooth / SNV+D1）", value=input_config.dual_view_use, key="training_dual_view")
+    dual_view_use = network.checkbox("双塔双视角（SNV+Smooth / SNV+D1）", value=input_config.dual_view_use, key="training_dual_view")
     values["dual_view_use"] = dual_view_use
+    smooth, derivative = network.columns(2)
     if dual_view_use:
-        st.checkbox("加入平滑谱（双塔自动启用）", value=True, disabled=True, key="training_smooth_locked")
-        st.checkbox("加入一阶导谱（双塔自动启用）", value=True, disabled=True, key="training_d1_locked")
+        smooth.checkbox("加入平滑谱（双塔自动启用）", value=True, disabled=True, key="training_smooth_locked")
+        derivative.checkbox("加入一阶导谱（双塔自动启用）", value=True, disabled=True, key="training_d1_locked")
         values["smooth_use"] = True
         values["d1_use"] = True
     else:
-        values["smooth_use"] = st.checkbox("加入平滑谱", value=input_config.smooth_use, key="training_smooth")
-        values["d1_use"] = st.checkbox("加入一阶导谱", value=input_config.d1_use, key="training_d1")
-    with st.expander("更多训练设置", expanded=False):
-        values["loader_pin_memory"] = st.checkbox("固定内存加载", value=training.loader_pin_memory, key="training_pin")
-        values["loader_persistent_workers"] = st.checkbox("保持加载进程", value=bool(training.loader_persistent_workers), key="training_persistent")
-        values["loader_prefetch_factor"] = st.selectbox("预取批次数", (1, 2, 4, 8), index=1, key="training_prefetch")
-        values["grad_clip_norm"] = st.select_slider("梯度裁剪", options=(0.0, 1.0, 2.0, 5.0, 10.0), value=training.grad_clip_norm, key="training_clip")
-        values["scheduler_eta_min"] = st.select_slider("最低学习率", options=(0.0, 1e-6, 1e-5, 1e-4), value=training.scheduler_eta_min, key="training_eta")
-        values["gamma"] = st.select_slider("Focal Loss 权重", options=(0.0, 0.5, 1.0, 1.2, 2.0), value=training.gamma, key="training_gamma")
-        values["head_dropout"] = st.select_slider("分类头特征 Dropout", options=(0.0, 0.1, 0.2, 0.3, 0.4), value=model.head_dropout, key="training_head_dropout")
-        values["cosine_head"] = st.checkbox("使用余弦分类头 (Cosine Head)", value=model.cosine_head, key="training_cosine_head")
-        values["early_stop_w_f1"] = st.select_slider("早停 F1 权重", options=(0.0, 0.25, 0.5, 0.6, 0.75, 1.0), value=training.early_stop_w_f1, key="training_stop_f1")
-        values["early_stop_w_acc"] = st.select_slider("早停准确率权重", options=(0.0, 0.25, 0.4, 0.5, 0.75, 1.0), value=training.early_stop_w_acc, key="training_stop_acc")
-        values["se_use"] = st.checkbox("启用通道注意力", value=model.se_use, key="training_se")
-    align, supcon, ema = st.columns(3)
+        values["smooth_use"] = smooth.checkbox("加入平滑谱", value=input_config.smooth_use, key="training_smooth")
+        values["d1_use"] = derivative.checkbox("加入一阶导谱", value=input_config.d1_use, key="training_d1")
+    with params.expander("更多训练设置", expanded=False):
+        left, right = st.columns(2)
+        values["loader_pin_memory"] = left.checkbox("固定内存加载", value=training.loader_pin_memory, key="training_pin")
+        values["loader_persistent_workers"] = right.checkbox("保持加载进程", value=bool(training.loader_persistent_workers), key="training_persistent")
+        values["loader_prefetch_factor"] = _select_number(st, "预取批次数", (1, 2, 4, 8), training.loader_prefetch_factor, "training_prefetch")
+        values["grad_clip_norm"] = _select_number(left, "梯度裁剪", (0.0, 1.0, 2.0, 5.0, 10.0), training.grad_clip_norm, "training_clip", slider=True)
+        values["scheduler_eta_min"] = _select_number(right, "最低学习率", (0.0, 1e-6, 1e-5, 1e-4), training.scheduler_eta_min, "training_eta", slider=True)
+        values["gamma"] = _select_number(left, "Focal Loss 权重", (0.0, 0.5, 1.0, 1.2, 2.0), training.gamma, "training_gamma", slider=True)
+        values["head_dropout"] = _select_number(right, "分类头特征 Dropout", (0.0, 0.1, 0.2, 0.3, 0.4), model.head_dropout, "training_head_dropout", slider=True)
+        values["cosine_head"] = left.checkbox("使用余弦分类头 (Cosine Head)", value=model.cosine_head, key="training_cosine_head")
+        values["early_stop_w_f1"] = _select_number(left, "早停 F1 权重", (0.0, 0.25, 0.5, 0.6, 0.75, 1.0), training.early_stop_w_f1, "training_stop_f1", slider=True)
+        values["early_stop_w_acc"] = _select_number(right, "早停准确率权重", (0.0, 0.25, 0.4, 0.5, 0.75, 1.0), training.early_stop_w_acc, "training_stop_acc", slider=True)
+        values["se_use"] = right.checkbox("启用通道注意力", value=model.se_use, key="training_se")
+    align, supcon, ema = losses.columns(3)
     values["use_align_loss"] = align.checkbox("Align Loss", value=training.use_align_loss, key="training_align")
     values["use_supcon_loss"] = supcon.checkbox("SupCon Loss", value=training.use_supcon_loss, key="training_supcon")
     values["use_ema"] = ema.checkbox("EMA", value=training.use_ema, key="training_ema")
     if len(hierarchy.level_names) == 2:
-        values["parent_loss_weight"] = st.number_input(
+        values["parent_loss_weight"] = losses.number_input(
             f"{hierarchy.levels[0].display_name}分类辅助损失权重",
             min_value=0.0,
             value=training.parent_loss_weight,
             step=0.05,
             key="training_parent_loss_weight",
         )
-    mixup_columns = st.columns([1, 2])
+    mixup_columns = losses.columns([1, 2], vertical_alignment="center")
     mixup_enable = mixup_columns[0].checkbox(
         "同标签 Mixup",
         value=training.use_mixup,
@@ -293,12 +293,14 @@ def _render_config_controls(profile_id: str, context, hierarchy) -> dict[str, An
 
 
 def _render_platform_export(profile_id: str, display_name: str, bundle_root: Path) -> None:
-    st.divider()
-    st.subheader("远程平台数据包")
     base_dir = bundle_root / profile_id
     report_key = f"platform_bundle_report_{profile_id}"
-    st.caption(f"当前数据集：{display_name}；输出目录：{base_dir}/<日期时间>")
-    if st.button(f"生成 {DATA_ARCHIVE_NAME} 和 ramanv2.zip", width="stretch"):
+    with st.container(horizontal=True, vertical_alignment="center", key="export_panel"):
+        with st.container(width="content", gap="xsmall"):
+            st.subheader("远程平台数据包", anchor=False)
+            st.caption(f"{display_name}　·　输出目录：{base_dir}/<日期时间>")
+        export = st.button(f"生成 {DATA_ARCHIVE_NAME} 和 ramanv2.zip", icon=":material/inventory_2:")
+    if export:
         output_dir = base_dir / datetime.now().strftime("%Y%m%d_%H%M%S")
         try:
             with st.spinner("正在生成数据包…"):

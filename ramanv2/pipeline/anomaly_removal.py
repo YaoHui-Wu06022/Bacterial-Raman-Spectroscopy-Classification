@@ -18,7 +18,6 @@ from ramanv2.data.heterogeneity import (
     spectrum_version,
 )
 from ramanv2.data.arc_data import iter_arc_data_paths
-from ramanv2.data.preprocessing import collect_2019_day_files
 from ramanv2.data.naming import ANALYSIS_DELETE_RELATIVE, BEAD_FOLDER_NAME, NON_TRAINING_FOLDER_NAMES
 from ramanv2.common.paths import build_natural_key
 from ramanv2.common.plotting import load_pyplot
@@ -173,8 +172,6 @@ def build_removal_targets(
             source_dir = target.shift_source.parent
             if _arc_data_names(source_dir) != set(target.folder.source_names):
                 raise ValueError(f"{target.folder.folder_key} 光谱清单已变化，请重新分析")
-            if target.sample.day_files != collect_2019_day_files(source_dir):
-                raise ValueError(f"{target.sample.date_name} 当日校正数据已变化，请重新分析")
             for sample in target.folder.samples:
                 if sample.source_version != spectrum_version(source_dir / sample.file_name):
                     raise ValueError(f"{target.folder.folder_key} 数据已变化，请重新分析")

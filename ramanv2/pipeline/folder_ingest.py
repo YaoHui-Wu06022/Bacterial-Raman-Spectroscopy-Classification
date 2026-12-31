@@ -14,9 +14,11 @@ from typing import Callable, Mapping
 import numpy as np
 
 from ramanv2.data.arc_data import iter_arc_dirs, list_arc_data_paths, read_arc_data
-from ramanv2.common.file_ops import create_temporary_path, preserve_paths, publish_file, rename_directory, write_json
+from ramanv2.common.file_ops import (
+    create_temporary_path, fingerprint_paths, preserve_paths, publish_file, rename_directory, write_json,
+)
 from ramanv2.data.calibration.affine import SHIFT_DIR_NAME, invalidate_calibration_report
-from ramanv2.data.naming import BEAD_FOLDER_NAME, is_date_name
+from ramanv2.data.naming import BEAD_FOLDER_NAME, FOLDER_DELETE_RELATIVE, is_date_name
 from ramanv2.data.datasets import DATASET_RAW_DIR_NAME, DatasetSpec
 from ramanv2.data.folder_cosmic import (
     SpectrumFolder,
@@ -26,7 +28,7 @@ from ramanv2.data.folder_cosmic import (
     read_spectrum_folder,
     write_spectrum_folder,
 )
-from ramanv2.pipeline.db import fingerprint_paths, refresh_fingerprints
+from ramanv2.pipeline.db import refresh_fingerprints
 from ramanv2.pipeline.state import (
     invalidate_downstream,
     load_pipeline_state,
@@ -51,6 +53,7 @@ RAW_BATCH_BLOCKED_NESTED = "blocked_nested"
 RAW_BATCH_BLOCKED_EMPTY = "blocked_empty"
 WARNING_INVALID_DATE = "invalid_date"
 WARNING_INVALID_PREFIX = "invalid_prefix"
+WARNING_ARCHIVED = "archived"
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,9 @@ def scan_raw_batches(
             is_bead = folder.name == BEAD_FOLDER_NAME
             if not is_bead and not is_valid_prefix(folder.name):
                 warnings.append((WARNING_INVALID_PREFIX, f"{date_dir.name}/{folder.name}"))
+                continue
+            if (cosmic / FOLDER_DELETE_RELATIVE / date_dir.name / folder.name).is_dir():
+                warnings.append((WARNING_ARCHIVED, f"{date_dir.name}/{folder.name}"))
                 continue
             direct_count = nested_count = 0
             for directory, filenames in iter_arc_dirs(folder):
@@ -275,6 +281,9 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
     )
     source = _resolve_source(spec, request.source_dir, date_text, prefix_text)
     target = spec.cosmic_dir / date_text / prefix_text
+    archive = spec.cosmic_dir / FOLDER_DELETE_RELATIVE / date_text / prefix_text
+    if archive.is_dir():
+        raise ValueError(f"{date_text}/{prefix_text} 已整夹归档，请到数据清洗页恢复")
     target_exists = target.exists()
     if request.regenerate:
         if not target.is_dir() or source != (spec.raw_dir / date_text / prefix_text).resolve():
@@ -357,6 +366,8 @@ def run_folder_ingest(request: FolderIngestRequest) -> dict:
         if request.regenerate:
             if target_fingerprint != fingerprint_paths(list_arc_data_paths(target), target):
                 raise ValueError("在库光谱已变化，请刷新后重试")
+        elif archive.is_dir():
+            raise ValueError(f"{folder.folder_key} 已整夹归档，取消入库")
         elif target.exists():
             raise ValueError(f"目标已存在，不覆盖：{target}")
         _notify(request.progress_callback, "生成 cosmic_data", 3, 3)

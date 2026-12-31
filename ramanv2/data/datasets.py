@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -99,6 +99,28 @@ class DatasetSpec:
         return from_folder_prefix(source, "class", label_root=self.init_dir)
 
 
+def _dataset_directories(root: Path) -> Iterator[Path]:
+    """源目录存在即可先配置，远程训练包可直接用 dataset.json 注册。"""
+    if root.is_dir():
+        for directory in sorted(root.iterdir(), key=lambda path: path.name):
+            if directory.is_dir() and (
+                (directory / "cosmic_data").is_dir()
+                or (directory / DATASET_RAW_DIR_NAME).is_dir()
+                or (directory / DATASET_CONFIG_FILE_NAME).is_file()
+            ):
+                yield directory
+
+
+def _validate_identifiers(entries: Iterable[tuple[Path, str]]) -> None:
+    """注册和保存共用同一命名空间，避免 ID 遮蔽另一个数据集的目录名。"""
+    owners: dict[str, Path] = {}
+    for directory, identifier in entries:
+        for name in (directory.name, identifier):
+            previous = owners.setdefault(name.casefold(), directory)
+            if previous != directory:
+                raise ValueError(f"数据集标识 {name} 冲突，请检查 {previous.name} 和 {directory.name} 的 dataset.json")
+
+
 @dataclass(frozen=True)
 class DatasetRegistry:
     """扫描 ``dataset`` 目录得到的数据集集合。"""
@@ -112,18 +134,12 @@ class DatasetRegistry:
         dataset_root: Path | str | None = None,
     ) -> "DatasetRegistry":
         root = _resolve_dataset_root(dataset_root)
-        specs: list[DatasetSpec] = []
-        if root.is_dir():
-            for directory in sorted(root.iterdir(), key=lambda path: path.name):
-                if not directory.is_dir():
-                    continue
-                # 源目录存在即可先配置，远程训练包可直接用 dataset.json 注册。
-                if (
-                    (directory / "cosmic_data").is_dir()
-                    or (directory / DATASET_RAW_DIR_NAME).is_dir()
-                    or (directory / DATASET_CONFIG_FILE_NAME).is_file()
-                ):
-                    specs.append(_build_spec(directory, root))
+        specs = []
+        for directory in _dataset_directories(root):
+            try:
+                specs.append(_build_spec(directory, root))
+            except (ValueError, TypeError, KeyError) as error:
+                raise ValueError(f"{directory} 配置异常。{error}") from error
         if not specs:
             raise FileNotFoundError(
                 f"dataset 下没有包含 cosmic_data、raw_data 或 dataset.json 的数据集：{root}"
@@ -144,19 +160,18 @@ class DatasetRegistry:
         if key == "":
             key = self.default_dataset_id
         for spec in self.datasets:
-            if spec.dataset_id == key or spec.directory.name == key:
+            if spec.dataset_id == key:
+                return spec
+        for spec in self.datasets:
+            if spec.directory.name == key:
                 return spec
         raise KeyError(f"未知数据集：{key}")
 
     def validate(self) -> None:
         if not self.datasets:
             raise ValueError("没有可用数据集")
-        ids: set[str] = set()
-        for spec in self.datasets:
-            if spec.dataset_id in ids:
-                raise ValueError(f"dataset_id 重复：{spec.dataset_id}")
-            ids.add(spec.dataset_id)
-        if self.default_dataset_id not in ids:
+        _validate_identifiers((spec.directory, spec.dataset_id) for spec in self.datasets)
+        if not any(spec.dataset_id == self.default_dataset_id for spec in self.datasets):
             raise ValueError(f"默认数据集未注册：{self.default_dataset_id}")
 
 
@@ -195,9 +210,15 @@ def write_dataset_config(
 ) -> Path:
     """保存数据集配置；传入分类映射时一并发布，空路径解除分类表关联。"""
     directory = Path(dataset_dir).resolve()
+    identifier = str(dataset_id or "").strip() or directory.name
+    entries = [(directory, identifier)]
+    for other in _dataset_directories(directory.parent):
+        if other != directory:
+            entries.append((other, str(load_dataset_config(other).get("dataset_id", "")).strip() or other.name))
+    _validate_identifiers(entries)
     payload = load_dataset_config(directory)
     payload.update({
-        "dataset_id": str(dataset_id).strip() if dataset_id else directory.name,
+        "dataset_id": identifier,
         "display_name": str(display_name).strip() or directory.name,
         "bad_bands": [[float(start), float(end)] for start, end in bad_bands],
     })

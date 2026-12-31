@@ -80,14 +80,12 @@ def _parse_taxonomy_table(table: pd.DataFrame, mapping: DatasetMapping | None) -
 
 def render_dataset_config_page(context: PageContext) -> None:
     """选择数据集目录并维护配置。"""
-    st.title("数据集配置")
+    with st.container(horizontal=True, vertical_alignment="center", key="config_title"):
+        st.title("数据集配置", anchor=False, width="content")
+        if st.button("刷新数据集列表", icon=":material/refresh:", key="dataset_config_refresh"):
+            st.rerun()
     render_flash("dataset_config")
-    st.caption(
-        "数据放在 cosmic_data，或放 raw_data 后到「宇宙射线去除」生成；"
-        "显示名默认用文件夹名"
-    )
-    if st.button("刷新数据集列表", key="dataset_config_refresh"):
-        st.rerun()
+    st.caption("数据可放在 cosmic_data，或放入 raw_data 后到「宇宙射线去除」生成。显示名默认为文件夹名。")
 
     registry = context.registry
     specs = registry.list_datasets()
@@ -99,7 +97,8 @@ def render_dataset_config_page(context: PageContext) -> None:
     current_id = context.dataset_spec.dataset_id
     if current_id not in dataset_ids:
         current_id = dataset_ids[0]
-    selected_id = st.selectbox(
+    folder, levels = st.columns([2, 1])
+    selected_id = folder.selectbox(
         "数据集文件夹",
         dataset_ids,
         index=dataset_ids.index(current_id),
@@ -115,14 +114,14 @@ def render_dataset_config_page(context: PageContext) -> None:
         key="dataset_config_folder",
     )
     spec = registry.resolve(selected_id)
-    st.caption(f"文件夹路径：{spec.dataset_dir}")
+    folder.caption(f"文件夹路径：{spec.dataset_dir}")
 
     configured = spec.config_path.is_file()
     default_display_name = spec.display_name if configured else spec.directory.name
     default_dataset_id = spec.dataset_id if configured else spec.directory.name
     default_bands = _format_bad_bands(spec.bad_bands)
     current_levels = spec.hierarchy.levels
-    level_count = st.radio(
+    level_count = levels.radio(
         "分类层级",
         (1, 2),
         index=len(current_levels) - 1,
@@ -152,11 +151,18 @@ def render_dataset_config_page(context: PageContext) -> None:
         level_defaults = tuple(mapping.labels.get(level, default) for level, default in zip(mapping.levels, fallback_names))
     form_key = f"dataset_config_form_{selected_id}_{level_count}"
     with st.form(form_key):
-        display_name = st.text_input("显示名", value=default_display_name)
-        dataset_id = st.text_input(
+        st.subheader("基本信息", anchor=False)
+        name, identifier = st.columns(2)
+        display_name = name.text_input("显示名", value=default_display_name)
+        dataset_id = identifier.text_input(
             "数据集 ID（ASCII，用于命令与配置）",
             value=default_dataset_id,
         )
+        bad_bands_text = st.text_input(
+            "坏区（多个用逗号分隔，留空表示无）",
+            value=default_bands,
+        )
+        st.subheader("分类设置", anchor=False)
         if level_count == 2:
             level_columns = st.columns(2)
             top_level_name = level_columns[0].text_input(
@@ -186,11 +192,7 @@ def render_dataset_config_page(context: PageContext) -> None:
                 value=level_defaults[0],
             )
             level_name_inputs = (leaf_level_name,)
-        bad_bands_text = st.text_input(
-            "坏区（多个用逗号分隔，留空表示无）",
-            value=default_bands,
-        )
-        submitted = st.form_submit_button("保存数据集配置", width="stretch")
+        submitted = st.form_submit_button("保存数据集配置", type="primary", icon=":material/save:")
 
     if submitted:
         try:
